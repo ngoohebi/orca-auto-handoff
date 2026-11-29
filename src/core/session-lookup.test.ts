@@ -186,6 +186,10 @@ test('the resume command quotes a folder only when it must', () => {
   assert.equal(resumeCommand({ sessionId: ID, cwd: '/work/font', source: 'process' }), `cd /work/font && claude --resume ${ID}`)
   assert.equal(resumeCommand({ sessionId: ID, cwd: "/a b/it's", source: 'process' }), `cd '/a b/it'\\''s' && claude --resume ${ID}`)
   assert.equal(resumeCommand({ sessionId: ID, source: 'statusline' }), `claude --resume ${ID}`)
+  assert.equal(
+    resumeCommand({ sessionId: ID, cwd: '/work/font', source: 'process' }, '/Users/me/Library/Application Support/orca/claude-profiles/a/home/'),
+    `cd /work/font && CLAUDE_CONFIG_DIR='/Users/me/Library/Application Support/orca/claude-profiles/a/home' command claude --resume ${ID}`
+  )
 })
 
 test('the transcript copy on the active account: made, brought up to date, never replaced once it went on alone', () => {

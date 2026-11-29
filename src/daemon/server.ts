@@ -165,7 +165,7 @@ export class OahDaemon {
         const target = typeof active?.home === 'string' ? active.home
           : block && block.activeAccountId === null ? (typeof block.systemDefaultHome === 'string' ? block.systemDefaultHome : join(homedir(), '.claude'))
           : undefined
-        return { ...found, ready: shareTranscript(found, target), command: resumeCommand(found) }
+        return { ...found, ready: shareTranscript(found, target), command: resumeCommand(found, target) }
       }
     }
 

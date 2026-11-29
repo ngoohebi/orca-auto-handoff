@@ -62,7 +62,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Global Claude status line (`console_statusline`, on by default):** One switch in Settings shows live multi-account usage bars at the bottom of Claude Code across every workspace on this computer (~40 ms), keeping any existing status line above OAH's rows and matching launcher config dirs (such as ClaudeBar) automatically.
 - **Instant `StopFailure` hook:** Optional zero-regex Claude limit trigger for Terminal and Chat sessions. When the hook sends only a folder, OAH acts only if exactly one Claude pane runs in that worktree.
 - **Sessions parked at a limit** keep waiting through `/clear` or `/compact`, which give the session a new ID.
-- **Sessions Orca has no record of** (e.g. started with another launcher's login, such as ClaudeBar): at a limit OAH leaves the tab open, finds the session itself (from the Claude status line, or the tab's `claude` process), copies its transcript to the active account, and shows the one command that resumes it there: `cd <folder> && claude --resume <session id>`.
+- **Sessions Orca has no record of** (e.g. started with another launcher's login, such as ClaudeBar): at a limit OAH leaves the tab open, finds the session itself (from the Claude status line, or the tab's `claude` process), copies its transcript to the active account, and shows the one command that resumes it there: `cd <folder> && CLAUDE_CONFIG_DIR=<active account> command claude --resume <session id>` (naming the account, so a launcher's `claude` shell function cannot send it to another login).
 
 ---
 

@@ -267,9 +267,14 @@ export function shareTranscript(found: FoundSession, targetDir: string | undefin
 /** One shell word that is `text` exactly. */
 const shellWord = (text: string) => (/^[A-Za-z0-9_./-]+$/.test(text) ? text : `'${text.split("'").join("'\\''")}'`)
 
-/** The command that resumes the session in a new tab: `cd <folder> && claude --resume <id>`. */
-export function resumeCommand(found: FoundSession): string {
-  return `${found.cwd ? `cd ${shellWord(found.cwd)} && ` : ''}claude --resume ${found.sessionId}`
+/** The command that resumes the session in a new tab: `cd <folder> && claude --resume <id>`.
+ *  With `targetDir` (the config dir of the account new sessions start on) the command names it,
+ *  and `command` skips a shell function named `claude`: a launcher's (live: ClaudeBar's) sets its
+ *  own `CLAUDE_CONFIG_DIR`, where the session is not, and Claude says "No conversation found". */
+export function resumeCommand(found: FoundSession, targetDir?: string): string {
+  const dir = targetDir?.replace(/\/+$/, '')
+  const claude = dir ? `CLAUDE_CONFIG_DIR=${shellWord(dir)} command claude` : 'claude'
+  return `${found.cwd ? `cd ${shellWord(found.cwd)} && ` : ''}${claude} --resume ${found.sessionId}`
 }
 
 /** `promise`, or `fallback` once `ms` have passed. */
