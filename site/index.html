@@ -268,7 +268,7 @@ footer a{color:var(--fg-2)}
       </div>
       <div class="tile">
         <h3>Codex, Antigravity, OpenCode, Devin <span class="tag">summary</span></h3>
-        <p>Hand off at real limits (or via <b>Early hand off</b>) into a fresh session with a ≤4,096-character summary: reason, branch, <code>git status</code>, <code>git diff --stat</code>, and last 40 lines.</p>
+        <p>Hand off at real limits (or via <b>Early hand off</b>) into a fresh session with a ≤4,096-character summary: reason, branch, <code>git status</code>, <code>git diff --stat</code>, and last 40 lines. The old pane closes only once the new session has the summary; a trust or sign-in prompt keeps it open until you answer.</p>
       </div>
       <div class="tile">
         <h3>3-State Circuit Breaker</h3>
@@ -276,15 +276,15 @@ footer a{color:var(--fg-2)}
       </div>
       <div class="tile">
         <h3>Nested-Window Pacing</h3>
-        <p>Combines 2-sample burn-rate runway with whole-window projection (<code>usedPercent / elapsedFraction</code>) across 5h, weekly, and model windows, and spends expiring weekly quota first.</p>
+        <p>Combines 2-sample burn-rate runway with whole-window projection (<code>usedPercent / elapsedFraction</code>) across 5h, weekly, monthly, and model windows, and spends expiring weekly quota first.</p>
       </div>
       <div class="tile">
         <h3>Per-Model Cap Policy</h3>
         <p>Choose how model weekly caps (like Claude Fable) behave: try <code>/model</code> fallback first, proactively rotate away and avoid 0% buckets, or ignore model-only limits.</p>
       </div>
       <div class="tile">
-        <h3>Global Claude Status Line</h3>
-        <p>One switch in Settings (on by default) shows live multi-account bars at the bottom of Claude Code across every workspace (~40 ms), keeping any existing status line above OAH's rows.</p>
+        <h3>Status Lines for Every Agent</h3>
+        <p>One switch in Settings (on by default) shows live multi-account bars at the bottom of Claude Code across every workspace (~40 ms), keeping any existing status line above OAH's rows. Codex and Antigravity get the same rows, in the panel's order, via <code>oah statusline codex|antigravity</code>; <code>▶</code> marks the account in use.</p>
       </div>
     </div>
   </div>
@@ -303,8 +303,8 @@ footer a{color:var(--fg-2)}
         <tbody>
           <tr><td>Claude</td><td>OAuth profile verification → Anthropic usage API</td><td>At most every 15 min. Expired sign-ins run Claude Code's own <code>claude -p /usage</code> so Claude Code renews them cleanly.</td></tr>
           <tr><td>Codex</td><td>Direct Codex usage API per managed profile</td><td>Verified by account ID; gates on <code>ordinaryUsageAllowed</code> (ignoring the <code>codex_bengalfox</code> Spark bucket).</td></tr>
-          <tr><td>Antigravity</td><td>Google identity verification → Cloud Code quota API</td><td>Direct check for the account signed in on this Mac; falls back to Orca's cached readings for other saved profiles.</td></tr>
-          <tr><td>OpenCode Go</td><td>OpenCode Go usage API</td><td>Reports rolling, weekly, and monthly windows.</td></tr>
+          <tr><td>Antigravity</td><td>Google identity verification → Cloud Code quota API</td><td>Direct check for the account signed in on this Mac; falls back to Orca's cached readings for other saved profiles. The Gemini 5h bucket is the session window; the Claude/GPT pool is the model window.</td></tr>
+          <tr><td>OpenCode Go</td><td>OpenCode Go usage API</td><td>Reports rolling, weekly, and monthly windows (shown as a <b>Month</b> bar).</td></tr>
           <tr><td>Devin</td><td>Devin status API</td><td>Reports daily (<code>day</code>) and weekly (<code>week</code>) windows.</td></tr>
         </tbody>
       </table>
@@ -418,6 +418,7 @@ orca plugin install . --json             # install from a local git checkout (ap
           <tr><td><code>oah clear</code> / <code>order</code></td><td><code>&lt;account&gt;</code> / <code>up|down</code></td><td>End cooldown &amp; reset circuit breaker, or reorder Custom order</td></tr>
           <tr><td><code>oah pin</code> / <code>unpin</code> / <code>pins</code></td><td><code>&lt;id&gt; &lt;account&gt;</code></td><td>Pin a workspace or terminal out of automatic rotation</td></tr>
           <tr><td><code>oah config</code></td><td><code>[get [k]] | set &lt;k&gt; &lt;v&gt;</code></td><td>Read or update <code>~/.orca/oah/config.json</code></td></tr>
+          <tr><td><code>oah statusline</code></td><td><code>status|install|remove</code> / <code>codex|antigravity</code></td><td>Manage the Claude status line, or print the Codex or Antigravity footer</td></tr>
           <tr><td><code>oah sync</code> / <code>daemon</code></td><td><code>export|import|status|logs</code></td><td>Portable config export/import and background helper control</td></tr>
         </tbody>
       </table>

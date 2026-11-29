@@ -27,7 +27,7 @@ Product page: <https://ngoohebi.github.io/orca-auto-handoff/>
 
 ### Same-Service Account Pooling & Hand-off
 - **Claude (exact resume):** Cools down the limited account, selects the next healthy Claude account (`orca account select`), safely closes the old pane, resumes the exact same session (`agent.resume`), types `"Continue."` (only after a limit or API error interruption), restores plain unsent text via bracketed paste, and adopts the new pane into a real tab.
-- **Codex, Antigravity, OpenCode, Devin (summary hand-off):** These providers cannot resume a session by ID on another account, so OAH hands them off only at a real limit (or when you click **Early hand off**) into a new session with a structured summary (≤4,096 chars: reason, branch, `git status`, `git diff --stat`, and the last 40 lines of output).
+- **Codex, Antigravity, OpenCode, Devin (summary hand-off):** These providers cannot resume a session by ID on another account, so OAH hands them off only at a real limit (or when you click **Early hand off**) into a new session with a structured summary (≤4,096 chars: reason, branch, `git status`, `git diff --stat`, and the last 40 lines of output). The old pane closes only once the new session has the summary. If the new session stops on a trust or sign-in prompt, the old pane stays open and OAH asks you to answer the prompt instead of launching again.
 - **When every account is used up:** Sessions wait for the earliest reset and continue automatically (or stop if *When everything is used up* is set to *Stop*). If a waiting session's own account resets first, it continues right where it is.
 
 ### Direct Live Quota (on by default)
@@ -37,15 +37,15 @@ Orca is the primary source of usage (OAH reads Orca's local socket in ~1 ms, usi
 |---|---|---|
 | **Claude** | OAuth profile check → Anthropic usage API | If a saved sign-in is expired, OAH runs Claude Code's own `claude -p /usage` for that profile (at most every 15 min) so Claude Code renews it. OAH never writes the Keychain. |
 | **Codex** | Direct Codex usage API per managed profile | Verified by account ID; gates on `ordinaryUsageAllowed` (ignoring the `codex_bengalfox` Spark bucket). |
-| **Antigravity** | Google identity check → Cloud Code quota API | Direct check for the account signed in on this Mac; falls back to Orca's cached readings for other saved profiles. |
-| **OpenCode Go** | OpenCode Go usage API | Reports rolling, weekly, and monthly windows. |
+| **Antigravity** | Google identity check → Cloud Code quota API | Direct check for the account signed in on this Mac; falls back to Orca's cached readings for other saved profiles. The Gemini 5h bucket is the session window; the Claude/GPT pool is shown as the model window, so a full Claude/GPT pool alone does not mark the account as used up. |
+| **OpenCode Go** | OpenCode Go usage API | Reports rolling, weekly, and monthly windows. The panel shows the monthly one as a **Month** bar. |
 | **Devin** | Devin status API | Reports daily (`day`) and weekly (`week`) windows. |
 
 Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 
 ### Smart Forecasting & 3-State Circuit Breaker
 - **Auto (`smart`) vs. Custom Order (`my-order`):**
-  - *Auto* ranks accounts by projected runway (2-sample burn rate + nested whole-window projection `usedPercent / elapsedFraction` with a 5% minimum elapsed guard), spends expiring weekly quota (`>15%` left, `<48h` to reset) first, and avoids flapping (`leftLow`).
+  - *Auto* ranks accounts by projected runway (2-sample burn rate + nested whole-window projection `usedPercent / elapsedFraction` with a 5% minimum elapsed guard), spends expiring weekly quota (`>15%` left, `<48h` to reset) first, and avoids flapping (`leftLow`). A monthly quota counts too: it uses the weekly low threshold, and History names the month when it is the reason.
   - *Custom order* follows your arrow-arranged ranking and switches back to higher-priority accounts once they recover.
 - **Formal 3-State Circuit Breaker (`closed` / `open` / `half_open`):** Cooldowns open the circuit; after expiry, seats enter `half_open` and stay behind healthy `closed` seats until a clean turn completes (or **End cooldown** resets it).
 - **Per-Model Weekly Cap Policy (`model_window_policy`):** Choose `fallback-model` (try `/model <next>` first), `rotate` (proactively rotate away on model weekly caps like Claude Fable and avoid accounts with 0% left in that bucket), or `ignore`.
@@ -60,7 +60,8 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Session-on-screen care (`active_terminal`):** `ask` (default), `careful` (presence-aware countdown), `wait` (wait for tab switch), or `now`.
 - **Unsent draft guard:** Reads the input box twice before closing; aborts if typing is in progress, restores plain text (≤4,000 chars) unsent on Claude, and parks panes with queued messages or pasted images.
 - **Global Claude status line (`console_statusline`, on by default):** One switch in Settings shows live multi-account usage bars at the bottom of Claude Code across every workspace on this computer (~40 ms), keeping any existing status line above OAH's rows and matching launcher config dirs (such as ClaudeBar) automatically.
-- **Instant `StopFailure` hook:** Optional zero-regex Claude limit trigger for Terminal and Chat sessions.
+- **Instant `StopFailure` hook:** Optional zero-regex Claude limit trigger for Terminal and Chat sessions. When the hook sends only a folder, OAH acts only if exactly one Claude pane runs in that worktree.
+- **Sessions parked at a limit** keep waiting through `/clear` or `/compact`, which give the session a new ID.
 
 ---
 
@@ -148,14 +149,16 @@ You never need the command line for everyday use in Orca. Under the hood, OAH ru
 | `oah now` / `oah notnow` / `oah cancel` | `<terminalId>` | Answer a waiting on-screen hand-off |
 | `oah history` | `[--limit 50] [--json]` | Show recent hand-off history |
 | `oah config` | `[get [key]] \| set <k> <v>` | Read or update `~/.orca/oah/config.json` (aliases: `oah settings`, `oah set`) |
-| `oah statusline` | `[status\|install\|remove]` | Check, enable, or disable the Claude status line |
+| `oah statusline` | `[status\|install\|remove]` / `antigravity\|codex` | Check, enable, or disable the Claude status line, or print the Antigravity or Codex footer |
 | `oah event` | `stop-failure [--session <id>]` | Instant Claude Code `StopFailure` hook trigger |
 | `oah sync` | `export \| import <file>` | Export or import portable config JSON |
 | `oah session` / `oah daemon` | `start\|stop\|restart\|status\|logs` | Persistent NDJSON stdio session and `oahd` lifecycle control |
 
+The Orca plugin and a separately installed `oah` share one `oahd`. A running daemon of the same version is kept, whichever copy started it; it is replaced after a version change or when its files are gone.
+
 ### Antigravity and Codex status lines
 
-Both footers use Claude's account row layout with aligned quota bars and percentages. They read OAH's cached quotas in the same account order as the panel. `▶` marks the account selected for new sessions, and `n/a` marks unknown quotas. Use the absolute path to `oah` if the agent cannot find it on `PATH`.
+Both footers use Claude's account row layout with aligned quota bars and percentages. They read OAH's cached quotas in the same account order as the panel. `▶` marks the account in use (or, when none is known to be in use, the one new sessions start on), the same rule as the panel and `oah status`. `n/a` marks unknown quotas. Use the absolute path to `oah` if the agent cannot find it on `PATH`.
 
 - **Antigravity CLI** runs `oah statusline antigravity` as its `statusLine.command`. Set `stack_with_default` to `true` in `~/.gemini/antigravity-cli/settings.json` to keep the built-in line above OAH's quota rows. If you already use a custom status line, make its script run `oah statusline antigravity` after printing its own output.
 - **Codex CLI** registers the footer with `codex mcp add oah-statusline -- oah statusline codex`. Enable **Custom status line** in `/experimental`, restart Codex, and select **OAH account quotas** under **Choose a status line provider** in `/statusline`. For a profile with its own `CODEX_HOME`, register the provider in that profile too.
