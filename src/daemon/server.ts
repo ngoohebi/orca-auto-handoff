@@ -9,6 +9,8 @@ import { directQuotaUnavailable, managedProfileQuota } from './probes.ts'
 import { Rotator, type Cli, type Deps, type HostLike, type StatusEvent } from '../core/engine.ts'
 import { PROVIDER_NAME } from '../core/labels.ts'
 import { liveFileName } from '../core/live-usage.ts'
+import { findClaudeSession, resumeCommand, shareTranscript, within } from '../core/session-lookup.ts'
+import { homedir } from 'node:os'
 import { ConsoleStatusLine, nodeFiles, type Files } from '../core/statusline-files.ts'
 import { PROVIDERS, type Provider, type Snapshot } from '../core/types.ts'
 import { VERSION } from '../core/version.ts'
@@ -151,7 +153,20 @@ export class OahDaemon {
           }),
       readLive: async (liveKey) => this.store.readLive(liveFileName(liveKey)),
       loadSamples: async () => this.store.loadSamples(),
-      saveSamples: async (s) => this.store.saveSamples(s)
+      saveSamples: async (s) => this.store.saveSamples(s),
+      claudeResume: opts.cli ? undefined : async (terminalId) => {
+        // At most 10 s: the limit sweep waits for it.
+        const found = await within(findClaudeSession(terminalId, (fileName) => this.store.readLive(fileName)), 10_000, null)
+        if (!found) return null
+        // The account new sessions start on: its profile home, else (none selected) Claude's own.
+        const listed = await cli.listAccounts().catch(() => null)
+        const block = listed?.claude
+        const active = Array.isArray(block?.accounts) ? block.accounts.find((a: any) => a?.id === block.activeAccountId) : undefined
+        const target = typeof active?.home === 'string' ? active.home
+          : block && block.activeAccountId === null ? (typeof block.systemDefaultHome === 'string' ? block.systemDefaultHome : join(homedir(), '.claude'))
+          : undefined
+        return { ...found, ready: shareTranscript(found, target), command: resumeCommand(found) }
+      }
     }
 
     this.rotator = new Rotator(deps)

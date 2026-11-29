@@ -4,6 +4,7 @@ import { ADAPTERS, CHROME, classify, classifyClaudeScreenLimit, countCopies, dra
 import { parseAccounts, type AccountView } from './accounts.ts'
 import { HELD_WORDS, PROVIDER_NAME, clockWords, displayLabels, whyMove } from './labels.ts'
 import { parseLive } from './live-usage.ts'
+import type { ResumeHint } from './session-lookup.ts'
 import { emptyUsageCache, loadedUsageCache, observe, observeLive, resolve, type UsageCache } from './usage-cache.ts'
 import { addSample, emptyUsageSamples, loadedUsageSamples, pruneSamples, runwayMs, type SeatSamples, type UsageSamples } from './usage-history.ts'
 import {
@@ -121,6 +122,10 @@ export type Deps = {
   /** The persisted usage history (storage key `usage-samples`; see usage-history.ts). */
   loadSamples(): Promise<unknown>
   saveSamples(samples: UsageSamples): Promise<void>
+  /** The Claude session in a terminal Orca has no session id for (session-lookup.ts), its
+   *  transcript made available to the account new sessions start on, and the command that resumes
+   *  it; null when it cannot be found. Only for a limit OAH cannot hand off itself. */
+  claudeResume?(terminalId: string): Promise<ResumeHint | null>
 }
 
 /** What the plugin knows about one agent pane. */
@@ -1629,7 +1634,7 @@ export class Rotator {
       return
     }
     if (pane.agent === 'claude' && !pane.sessionId && (signal.kind === 'rate_limit' || signal.kind === 'model_cap')) {
-      await this.reportUnverifiedClaudeLimit(pane.terminalId, signal)
+      await this.reportUnverifiedClaudeLimit(pane.terminalId, signal, pane.server)
       return
     }
     if (!this.isNew(key, signal)) {
@@ -3389,7 +3394,7 @@ export class Rotator {
             // Orca could not say where its workspace runs: `describe` queued it to try again, and
             // that look decides. Only a terminal Orca has no agent row for is reported here.
             if (this.unplaced.has(terminalId)) continue
-            await this.reportUnverifiedClaudeLimit(terminalId, signal)
+            await this.reportUnverifiedClaudeLimit(terminalId, signal, server)
             continue
           }
           if (pane.agent !== 'claude' || pane.server !== server || pane.sshHost) continue
@@ -3405,15 +3410,30 @@ export class Rotator {
     }
   }
 
-  private async reportUnverifiedClaudeLimit(terminalId: string, signal: Signal): Promise<void> {
+  private async reportUnverifiedClaudeLimit(terminalId: string, signal: Signal, server?: string): Promise<void> {
     if (!this.isNew(terminalId, signal) || !(await this.allowed('claude'))) return
     // A later read with a verified ID uses the session key, so this report does not suppress it.
     this.remember(terminalId, signal.fingerprint, signal.occurrences, signal.line)
-    const detail = 'Limit detected · session ID unavailable'
+    // Orca has no session id for the pane, so OAH cannot resume it on another account itself. The
+    // session is left open, and found without Orca (status line or process) when possible, so the
+    // user gets the one command that resumes it on the account new sessions start on. The lookup
+    // reads this computer's processes and files: a pane on a paired server is not looked up.
+    const hint = server ? null : await this.deps.claudeResume?.(terminalId).catch((error) => {
+      this.deps.log(`claude ${terminalId}: session lookup failed: ${String((error as Error)?.message ?? error)}`)
+      return null
+    }) ?? null
+    const detail = hint
+      ? `Limit detected · Orca has no record of session ${hint.sessionId}; left open. To continue on the active account, open a new tab and run: ${hint.command}` +
+        (hint.ready ? '' : ` (OAH could not give the active account an up-to-date copy of its transcript, which is under ${hint.configDir ?? '~/.claude'}: copy it there first)`)
+      : 'Limit detected · session ID unavailable'
     this.record({ provider: 'claude', terminalId, reason: signal.kind, result: 'failed', detail })
     await this.save()
     this.deps.log(`claude ${terminalId}: ${detail}`)
-    await this.deps.notify('Auto Hand-off', `Claude: ${detail}. The session was left open.`)
+    await this.deps.notify('Auto Hand-off', !hint
+      ? `Claude: ${detail}. The session was left open.`
+      : hint.ready
+        ? `Claude hit a limit in a session Orca has no record of, so it was left open. To continue on the active account, open a new tab and run: ${hint.command}`
+        : `Claude hit a limit in session ${hint.sessionId}, which Orca has no record of, so it was left open. Its transcript could not be made ready on the active account: see History in OAH.`)
     this.publishNow()
   }
 

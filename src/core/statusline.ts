@@ -290,6 +290,51 @@ case "$wreset" in ''|.*|*[!0-9.]*|*.*.*) wreset=- ;; esac
 
 now=$(date +%s 2>/dev/null || printf '%s' 0)
 
+# Leave which conversation runs in this Orca terminal for the plugin: Orca does not always know it
+# (a pane whose Claude never reported to Orca), and without it a session at a limit can be neither
+# resumed nor named. One line, per terminal (Orca's ORCA_TERMINAL_HANDLE in this pane):
+#   1 <tab> written (epoch s) <tab> session id <tab> project folder <tab> config dir
+# Rewritten when it changes, and at least once a minute while the session runs: the plugin takes
+# the file only when it was written since the pane's claude started. Nothing here may fail the line.
+handle=@{ORCA_TERMINAL_HANDLE:-}
+# The plugin takes the same names: term_ and 1-80 letters, digits, _ or -.
+case "$handle" in term_?*) case "$handle" in *[!A-Za-z0-9_-]*) handle= ;; esac ;; *) handle= ;; esac
+[ "@{#handle}" -le 85 ] || handle=
+if [ -n "$handle" ] && [ -n "@{HOME:-}" ] && [ -z "@{CLAUDE_JOB_DIR:-}" ]; then
+  (
+    sid= scwd=
+    if command -v jq >/dev/null 2>&1; then
+      sfields=$(printf '%s' "$payload" | jq -r '[(.session_id // "" | tostring), ((.workspace.project_dir // .cwd // "") | tostring | gsub("[\t\n\r]"; " "))] | join("\t")' 2>/dev/null)
+      IFS="$tab" read -r sid scwd <<EOF
+$sfields
+EOF
+    else
+      sflat=$(printf '%s' "$payload" | tr -d '\n')
+      sid=$(printf '%s' "$sflat" | sed -n 's/.*"session_id":"\([0-9A-Fa-f-]*\)".*/\1/p')
+      scwd=$(printf '%s' "$sflat" | sed -n 's/.*"project_dir":"\([^"\\]*\)".*/\1/p')
+      [ -n "$scwd" ] || scwd=$(printf '%s' "$sflat" | sed -n 's/.*"cwd":"\([^"\\]*\)".*/\1/p')
+    fi
+    case "$sid" in ''|*[!0-9A-Fa-f-]*) exit 0 ;; esac
+    case "$scwd" in /*) ;; *) scwd=- ;; esac
+    cfg=@{CLAUDE_CONFIG_DIR:-}
+    case "$cfg" in /*) ;; *) cfg=- ;; esac
+    case "$cfg" in *"$tab"*) cfg=- ;; esac
+    row="$sid$tab$scwd$tab$cfg"
+    sdir="$dir/${LIVE_DIR}/sessions"
+    file="$sdir/$handle.tsv"
+    if [ -r "$file" ]; then
+      IFS="$tab" read -r v at a b c <"$file" || :
+      if [ "$v" = 1 ] && [ "$a$tab$b$tab$c" = "$row" ]; then
+        case "$at" in ''|*[!0-9]*) ;; *) [ $((now - at)) -ge 0 ] && [ $((now - at)) -lt 60 ] && exit 0 ;; esac
+      fi
+    fi
+    umask 077
+    [ -d "$sdir" ] || mkdir -p "$sdir" || exit 0
+    tmp="$file.$$"
+    printf '1\t%s\t%s\n' "$now" "$row" >"$tmp" && mv -f "$tmp" "$file"
+  ) 2>/dev/null || :
+fi
+
 # Leave this pane's own numbers for the plugin: Orca polls only the selected account, so this is
 # how an account that runs in a pane but is not selected stays known. One line, per account:
 #   1 <tab> written (epoch s) <tab> 5h used % <tab> 5h reset (epoch s) <tab> 7d used % <tab> 7d reset

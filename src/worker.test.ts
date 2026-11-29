@@ -1,7 +1,7 @@
 // End-to-end through the real worker: Orca events in, host calls and CLI calls out.
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { Rotator, restartNote, type Cli } from './core/engine.ts'
+import { Rotator, restartNote, type Cli, type Deps } from './core/engine.ts'
 import { classify, draftOf } from './core/adapters.ts'
 import * as fx from './fixtures'
 import { likeOrca, type SettingsFaults } from './fixtures'
@@ -93,6 +93,8 @@ function world(options: {
   accounts?: (list: Record<string, any>) => any
   /** The agent conversation the CLI reports for a pane (`orca agent list` + `read`), by terminal. */
   conversations?: Record<string, { prompts: string[]; reply: string | null }>
+  /** What the daemon finds of a Claude session Orca has no id for (session-lookup.ts). */
+  claudeResume?: Deps['claudeResume']
 }) {
   // Each world gets its own copy of the lines: tests add to a pane's tail (`w.tails.t1!.push`), and
   // the fixtures are shared. (Until fix round 15 such a push changed `fx.CLAUDE_SESSION_LIMIT`
@@ -292,7 +294,8 @@ function world(options: {
         {
           cli,
           now: () => clock,
-          sleep: async (ms: number) => options.onSleep?.(ms)
+          sleep: async (ms: number) => options.onSleep?.(ms),
+          ...(options.claudeResume ? { claudeResume: options.claudeResume } : {})
         },
         options.timers ? { timers: options.timers } : { tick: false }
       )
@@ -377,6 +380,70 @@ test('a Claude terminal with no verified session is reported once and can be rec
   w.panes.push({ terminalId: 't1', agent: 'claude', state: 'waiting', sessionId: 's1' })
   await w.rotator.tick()
   assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'claude', sessionId: 's1' }])
+  await worker.deactivate()
+})
+
+test('a Claude limit Orca has no session for is left open with the command that resumes it', async () => {
+  const asked: string[] = []
+  const w = world({
+    panes: [],
+    claudeTerminals: ['t1'],
+    tails: { t1: fx.CLAUDE_AUTO_CONTINUE_LIMIT },
+    settings: { active_terminal: 'now' },
+    claudeResume: async (terminalId) => {
+      asked.push(terminalId)
+      return {
+        sessionId: '3400f9d3-f91d-459a-9903-00f6d8ef5782', cwd: '/work/repo', source: 'process', ready: true,
+        command: 'cd /work/repo && claude --resume 3400f9d3-f91d-459a-9903-00f6d8ef5782'
+      }
+    }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  await w.rotator.tick()
+  assert.deepEqual(asked, ['t1'])
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  const notes = w.host.callsOf('notifications.show').map((n: any) => String(n.body))
+  assert.equal(notes.filter((n) => n.includes('claude --resume 3400f9d3-f91d-459a-9903-00f6d8ef5782')).length, 1, notes.join('\n'))
+  const entry = stored(w).history.find((h) => h.terminalId === 't1')
+  assert.equal(entry?.result, 'failed')
+  assert.match(entry?.detail ?? '', /cd \/work\/repo && claude --resume 3400f9d3/)
+  await worker.deactivate()
+})
+
+test('a session whose transcript could not be made ready gets no bare resume command in the notification', async () => {
+  const w = world({
+    panes: [],
+    claudeTerminals: ['t1'],
+    tails: { t1: fx.CLAUDE_AUTO_CONTINUE_LIMIT },
+    settings: { active_terminal: 'now' },
+    claudeResume: async () => ({
+      sessionId: '3400f9d3-f91d-459a-9903-00f6d8ef5782', cwd: '/work/repo', configDir: '/cb', source: 'process', ready: false,
+      command: 'cd /work/repo && claude --resume 3400f9d3-f91d-459a-9903-00f6d8ef5782'
+    })
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  const note = w.host.callsOf('notifications.show').map((n: any) => String(n.body)).find((n) => n.includes('3400f9d3')) ?? ''
+  assert.ok(!note.includes('claude --resume'), note)
+  assert.match(note, /could not be made ready on the active account: see History/)
+  const entry = stored(w).history.find((h) => h.terminalId === 't1')
+  assert.match(entry?.detail ?? '', /claude --resume 3400f9d3.*copy it there first/)
+  await worker.deactivate()
+})
+
+test('a session lookup that throws still reports the limit, as before', async () => {
+  const w = world({
+    panes: [],
+    claudeTerminals: ['t1'],
+    tails: { t1: fx.CLAUDE_AUTO_CONTINUE_LIMIT },
+    settings: { active_terminal: 'now' },
+    claudeResume: async () => { throw new Error('ps failed') }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.equal(w.host.callsOf('notifications.show').filter((n: any) => /session ID unavailable/.test(String(n.body))).length, 1)
   await worker.deactivate()
 })
 
@@ -3810,6 +3877,7 @@ function twoServers(options: {
   onList?: (server: string | undefined) => Promise<void>
   /** Terminals in the active tab of each workspace. */
   activeTerminals?: string[]
+  claudeResume?: Deps['claudeResume']
 }) {
   let clock = 1_000_000
   let focused: 'w-local' | 'w-remote' = 'w-local'
@@ -3915,7 +3983,10 @@ function twoServers(options: {
   let rotator!: Rotator
   const mod = {
     default: async (orca: OrcaWorkerApi) => {
-      rotator = await activateWith(likeOrca(orca), { cli, now: () => clock, sleep: async () => undefined }, { tick: false })
+      rotator = await activateWith(likeOrca(orca), {
+        cli, now: () => clock, sleep: async () => undefined,
+        ...(options.claudeResume ? { claudeResume: options.claudeResume } : {})
+      }, { tick: false })
     }
   }
   return {
@@ -3941,6 +4012,25 @@ function twoServers(options: {
     }
   }
 }
+
+test('per server: a Claude limit with no session id on a paired server is not looked up on this computer', async () => {
+  const asked: string[] = []
+  const w = twoServers({
+    panes: [{ terminalId: 'tr1', agent: 'claude', state: 'done', ws: 'w-remote' }],
+    tails: { tr1: [...fx.CLAUDE_SESSION_LIMIT] },
+    claudeResume: async (terminalId) => {
+      asked.push(terminalId)
+      return { sessionId: '3400f9d3-f91d-459a-9903-00f6d8ef5782', source: 'process', ready: true, command: 'claude --resume 3400f9d3-f91d-459a-9903-00f6d8ef5782' }
+    }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', w.event('tr1', 'w-remote'))
+  assert.deepEqual(asked, [])
+  const notes = w.host.callsOf('notifications.show').map((n: any) => String(n.body))
+  assert.ok(notes.some((n) => /session ID unavailable/.test(n)), notes.join('\n'))
+  assert.ok(!notes.some((n) => n.includes('claude --resume')), notes.join('\n'))
+  await worker.deactivate()
+})
 
 test('per server: a limit and a switch on a paired server leave this computer’s account, cooldown and switch cooldown alone', async () => {
   const w = twoServers({

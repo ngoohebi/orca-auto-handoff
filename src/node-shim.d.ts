@@ -17,6 +17,11 @@ declare module 'node:child_process' {
     options: { cwd?: string | undefined; timeout?: number; maxBuffer?: number; env?: Record<string, string | undefined> },
     callback: (error: (Error & { code?: number | string }) | null, stdout: string, stderr: string) => void
   ): unknown
+  export function execFileSync(
+    file: string,
+    args: readonly string[],
+    options?: { input?: string; env?: Record<string, string | undefined>; encoding?: 'utf8' }
+  ): string
   export type ChildProcess = {
     pid?: number
     unref(): void
@@ -42,12 +47,15 @@ declare module 'node:fs' {
   export function appendFileSync(path: string, data: string, options?: { mode?: number; encoding?: 'utf8' }): void
   export function openSync(path: string, flags: string, mode?: number): number
   export function closeSync(fd: number): void
+  export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null): number
   export function renameSync(from: string, to: string): void
   export function unlinkSync(path: string): void
   export function chmodSync(path: string, mode: number): void
   export function mkdtempSync(prefix: string): string
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
   export function readdirSync(path: string): string[]
+  export function readlinkSync(path: string): string
+  export function copyFileSync(from: string, to: string, mode?: number): void
   export function symlinkSync(target: string, path: string): void
   export function statSync(path: string): { mode: number; size: number; ino: number; mtimeMs: number }
   export function utimesSync(path: string, atime: number | Date, mtime: number | Date): void
