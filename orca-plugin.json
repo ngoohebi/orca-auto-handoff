@@ -284,6 +284,13 @@
         "description": "Services that cannot resume (Codex, Antigravity, OpenCode, Devin) start the new session with a summary this long at most. Orca takes at most 4,096 characters, so a larger value changes nothing. 500 to 50000 chars."
       },
       {
+        "key": "skip_shell_wrappers",
+        "title": "Advanced: Start agents without shell wrappers",
+        "type": "boolean",
+        "default": true,
+        "description": "Agents Orca starts run the real program (command claude, command codex, …), not a shell function or alias with the same name. Some account tools add one that picks its own account (ClaudeBar's In use), which would override the account Orca chose. Off: Orca's command runs as your shell resolves it. A Command set in Orca's settings is never changed, and sessions Orca resumes are not covered."
+      },
+      {
         "key": "orca_cli_path",
         "title": "Advanced: Orca CLI path",
         "type": "string",

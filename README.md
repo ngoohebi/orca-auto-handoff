@@ -98,6 +98,7 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 | `default_cooldown_minutes` | `60` | `1–1440` min | Cooldown when a limit banner omits a reset time |
 | `poll_interval_seconds` | `60` | `15–3600` s | Background Orca usage poll cadence |
 | `handoff_max_chars` | `6000` | `500–50000` chars | Max summary length for summary-only services (Orca caps at 4,096) |
+| `skip_shell_wrappers` | `true` | boolean | Start agents with `command claude` / `command codex` / … so a shell function or alias of the same name (e.g. ClaudeBar's **In use**) can't override the account Orca chose. A custom **Command** set in Orca is left alone |
 | `orca_cli_path` | empty | path | Custom `orca` CLI binary path if not auto-detected |
 
 ---
@@ -115,6 +116,7 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 - Antigravity direct quota checks apply to the account signed in on this Mac; other saved profiles fall back to Orca's cached readings.
 - Scroll position is not preserved across pane hand-offs.
 - The Claude console status line is a POSIX `sh` script (macOS/Linux/WSL).
+- `skip_shell_wrappers` covers agents Orca *launches*; Orca doesn't run plugin launch hooks for sessions it *resumes* (Claude hand-offs, restored tabs), so a shell wrapper such as ClaudeBar's **In use** can still pick the account there. It also needs a shell with a `command` builtin (zsh, bash, fish, sh), so it doesn't apply on Windows.
 
 ## Develop
 

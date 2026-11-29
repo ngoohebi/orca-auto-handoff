@@ -125,3 +125,41 @@ test('thin Orca plugin worker bridges host calls, relays panel RPCs, and receive
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('thin worker: agent launches skip shell wrappers unless the setting is off', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oah-thin-launch-'))
+  const daemon = new OahDaemon({ home: dir, cli: fakeCli(), files: memoryFiles('/home/test'), background: false })
+  const hooks = new Map<string, (event: any, next: (e?: any) => any) => any>()
+  const stored: Record<string, unknown> = {}
+  const mock = makeMockOrca(async (method: string) => (method === 'agents.list' ? { agents: [] } : method === 'workspace.list' ? { workspaces: [] } : {}))
+  ;(mock.api as any).hooks = { on: (name: string, fn: any) => hooks.set(name, fn) }
+  ;(mock.api as any).settings = {
+    get: async (key?: string) => (key === undefined ? { ...stored } : stored[key]),
+    set: async (key: string, value: unknown) => {
+      stored[key] = value
+    }
+  }
+  const shell = process.env.SHELL
+  process.env.SHELL = '/bin/zsh'
+  let bridge: { stop(): void } | undefined
+  try {
+    await daemon.start()
+    bridge = await activateThin(mock.api, { home: dir, sockPath: daemon.sockPath, autoStart: false })
+    const fire = (event: any) => hooks.get('agent.launch.before')!(event, (e?: any) => ({ next: e }))
+    const event = { agent: 'claude', workspaceId: 'w1', workspaceKind: 'worktree', terminalId: 't1', command: 'claude --plugin-dir /x', env: {} }
+
+    const unix = process.platform !== 'win32'
+    assert.deepEqual(await fire(event), unix ? { next: { ...event, command: 'command claude --plugin-dir /x' } } : undefined)
+    // A Command the person set in Orca stays as it is.
+    assert.equal(await fire({ ...event, command: '/opt/claude' }), undefined)
+
+    stored.skip_shell_wrappers = false
+    assert.equal(await fire(event), undefined)
+  } finally {
+    if (shell === undefined) delete process.env.SHELL
+    else process.env.SHELL = shell
+    bridge?.stop()
+    await daemon.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

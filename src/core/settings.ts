@@ -103,6 +103,7 @@ export const ADVANCED_SETTINGS: SettingSpec[] = [
   { key: 'default_cooldown_minutes', title: 'Cooldown when a limit gives no reset time', kind: 'number', default: 60, min: 1, max: 1440, unit: 'min', help: 'How long an account is set aside when its limit message gives no reset time.' },
   { key: 'poll_interval_seconds', title: 'Read usage every', kind: 'number', default: 60, min: 15, max: 3600, unit: 's', help: 'How often usage is read from Orca.' },
   { key: 'handoff_max_chars', title: 'Hand-off summary size', kind: 'number', default: 6000, min: 500, max: 50000, unit: 'chars', help: 'Services that cannot resume (Codex, Antigravity, OpenCode, Devin) start the new session with a summary this long at most. Orca takes at most 4,096 characters, so a larger value changes nothing.' },
+  { key: 'skip_shell_wrappers', title: 'Start agents without shell wrappers', kind: 'boolean', default: true, help: "Agents Orca starts run the real program (command claude, command codex, …), not a shell function or alias with the same name. Some account tools add one that picks its own account (ClaudeBar's In use), which would override the account Orca chose. Off: Orca's command runs as your shell resolves it. A Command set in Orca's settings is never changed, and sessions Orca resumes are not covered." },
   { key: 'orca_cli_path', title: 'Orca CLI path', kind: 'text', default: '', placeholder: 'found automatically', help: 'Only if the orca command is not found by itself.' }
 ]
 

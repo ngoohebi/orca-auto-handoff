@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { OahClient } from '../cli/client.ts'
+import { skipShellWrappers } from '../core/launch-command.ts'
 import { ALL_SETTINGS, checked, LEGACY_KEYS, upgradedValues, wasManual } from '../core/settings.ts'
 import { PROVIDERS, type Snapshot } from '../core/types.ts'
 import { createLineParser, encodeMessage, type WireMessage } from '../daemon/ipc.ts'
@@ -295,13 +296,22 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.events.on('workspace.changed', async () => {
     await rpc('event.workspace', {}).catch(() => undefined)
   })
-  orca.hooks.on('agent.launch.before', async (event) => {
+  orca.hooks.on('agent.launch.before', async (event, next) => {
     const params = (event ?? {}) as Record<string, unknown>
     if (existsSync(sockPath)) {
       await client.call('event.launchBefore', params, 1200).catch(() => undefined)
     } else {
       void rpc('event.launchBefore', params).catch(() => undefined)
     }
+    // Run the agent itself, not a shell function of the same name that would pick another account.
+    if (!event || typeof event.command !== 'string' || typeof event.agent !== 'string') return
+    let on: unknown
+    try {
+      on = await orca.settings?.get('skip_shell_wrappers')
+    } catch {}
+    if (on === false) return
+    const command = skipShellWrappers(event.agent, event.command, { platform: process.platform, shell: process.env.SHELL })
+    if (command !== undefined) return next({ ...event, command })
   })
 
   // Relay Orca commands to oahd.
