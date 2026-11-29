@@ -1,4 +1,4 @@
-# OAH (Orca Auto Hand-off) v0.7.0
+# OAH (Orca Auto Hand-off) v0.7.1
 
 **Hit a rate limit? Auto-switch to your next account and keep working.**
 
@@ -27,7 +27,7 @@ Product page: <https://ngoohebi.github.io/orca-auto-handoff/>
 
 ### Same-Service Account Pooling & Hand-off
 - **Claude (exact resume):** Cools down the limited account, selects the next healthy Claude account (`orca account select`), safely closes the old pane, resumes the exact same session (`agent.resume`), types `"Continue."` (only after a limit or API error interruption), restores plain unsent text via bracketed paste, and adopts the new pane into a real tab.
-- **Codex, Antigravity, OpenCode, Devin (summary hand-off):** These providers cannot resume a session by ID on another account, so OAH hands them off only at a real limit (or when you click **Early hand off**) into a new session with a structured summary (≤4,096 chars: reason, branch, `git status`, `git diff --stat`, and the last 40 lines of output). The old pane closes only once the new session has the summary. If the new session stops on a trust or sign-in prompt, the old pane stays open and OAH asks you to answer the prompt instead of launching again.
+- **Codex, Antigravity, OpenCode, Devin (summary hand-off):** These providers cannot resume a session by ID on another account, so OAH hands them off only at a real limit (or when you click **Early hand off**) into a new session with a structured summary (≤4,096 chars) laid out like Orca's own **Hand off to agent** prompt: the stop reason, session title and Orca task, branch, the session's **last user prompt** and **last assistant update** (read with `orca agent list`/`read`; nudges like `Continue.` or `cont` are skipped), `git status`, `git diff --stat`, and the newest terminal output to fill the rest. It marks the quoted context as reference data only (not instructions), and tells the new agent to check the workspace first, then continue, or say the task is done and wait. The old pane closes only once the new session has the summary. If the new session stops on a trust or sign-in prompt, the old pane stays open and OAH asks you to answer the prompt instead of launching again.
 - **When every account is used up:** Sessions wait for the earliest reset and continue automatically (or stop if *When everything is used up* is set to *Stop*). If a waiting session's own account resets first, it continues right where it is.
 
 ### Direct Live Quota (on by default)
@@ -51,7 +51,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Per-Model Weekly Cap Policy (`model_window_policy`):** Choose `fallback-model` (try `/model <next>` first), `rotate` (proactively rotate away on model weekly caps like Claude Fable and avoid accounts with 0% left in that bucket), or `ignore`.
 
 ### Quiet 3-Tab Orca Panel
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.7.0`), with current state, reading age, and refresh icon directly below.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.7.1`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows with one-line service headers, status beside each account name, and right-aligned actions (**Early hand off**, **End cooldown**). **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone).
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, and explicit **Save / Undo** buttons for typed values.

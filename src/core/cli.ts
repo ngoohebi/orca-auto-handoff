@@ -10,7 +10,7 @@ import { createRequire } from 'node:module'
 // Orca's runtime client is CommonJS; this module is an ES module, which has no `require` of its own.
 // (Without it every runtime call below fell back to starting the `orca` CLI.)
 const require = createRequire(import.meta.url)
-import type { Cli } from './engine.ts'
+import type { Cli, Conversation } from './engine.ts'
 import type { Provider } from './types.ts'
 
 const MAC_APP_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -223,8 +223,8 @@ function run(file: string, args: string[], cwd?: string, timeout = 30_000): Prom
   })
 }
 
-async function orcaJson(cli: string, args: string[]): Promise<any> {
-  const out = await run(cli, [...args, '--json'])
+async function orcaJson(cli: string, args: string[], timeout?: number): Promise<any> {
+  const out = await run(cli, [...args, '--json'], undefined, timeout)
   const parsed = JSON.parse(out)
   if (parsed && parsed.ok === false) {
     throw new Error(parsed.error?.message ?? 'orca command failed')
@@ -292,6 +292,21 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       if (terminal?.source !== 'screen' || !Array.isArray(terminal.tail)) return null
       return { lines: terminal.tail, truncated: terminal.truncated === true || terminal.limited === true }
     },
+    async conversation(terminalId: string, server?: string) {
+      const cli = resolveOrcaCli(await getPath())
+      // terminal handle -> its pane (`tabId:leafId`) -> the agent row Orca keeps for that pane
+      // (`paneKey`) -> the conversation by its Orca session id. Short timeouts: the hand-off waits.
+      const listed = await terminalRequest(cli, server, 'terminal.list', { limit: 1000 }, ['terminal', 'list', '--limit', '1000'])
+      const term = Array.isArray(listed?.terminals) ? listed.terminals.find((t: any) => t?.handle === terminalId) : undefined
+      if (typeof term?.tabId !== 'string' || typeof term?.leafId !== 'string') return null
+      const paneKey = `${term.tabId}:${term.leafId}`
+      const { agents } = await orcaJson(cli, ['agent', 'list', ...envArgs(server)], 8_000)
+      const row = Array.isArray(agents) ? agents.find((a: any) => a?.paneKey === paneKey) : undefined
+      if (!row) return null
+      const id = typeof row.orcaSessionId === 'string' && row.orcaSessionId ? row.orcaSessionId : null
+      const read = id ? await orcaJson(cli, ['agent', 'read', id, '--limit', '40', ...envArgs(server)], 8_000).catch(() => null) : null
+      return conversationOf(row, read)
+    },
     async draft(terminalId: string, server?: string) {
       const result = await orcaJson(resolveOrcaCli(await getPath()), ['terminal', 'read', '--terminal', terminalId, '--limit', '1', ...envArgs(server)])
       // Orca leaves `draft` out when the input box is empty. An answer without the terminal is
@@ -355,4 +370,19 @@ export function activeTerminalsIn(result: any, everyPane = false): string[] {
     }
   }
   return handles
+}
+
+/** An agent's newest user prompts (newest first, at most 5) and last assistant reply, from `orca
+ *  agent read --json` entries, else the reply `orca agent list` gives. Prompts a harness injected
+ *  (`<environment_context>`, `<system-reminder>`...) say nothing of the task and are left out. */
+export function conversationOf(row: any, read: any): Conversation | null {
+  const entries: any[] = Array.isArray(read?.entries) ? read.entries : []
+  const texts = (role: string) =>
+    entries
+      .filter((e) => e?.kind === 'message' && e.role === role && typeof e.text === 'string' && e.text.trim())
+      .map((e) => (e.text as string).trim())
+  const prompts = texts('user').filter((t) => !/^<[a-z][\w-]*>/i.test(t)).reverse().slice(0, 5)
+  const listed = typeof row?.lastAssistantMessage === 'string' ? row.lastAssistantMessage.trim() : ''
+  const reply = texts('assistant').at(-1) ?? (listed || null)
+  return prompts.length || reply ? { prompts, reply } : null
 }

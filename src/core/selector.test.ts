@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { parseAccounts } from './accounts.ts'
-import { activeTerminalsIn, shownTerminalsIn } from './cli.ts'
+import { activeTerminalsIn, conversationOf, shownTerminalsIn } from './cli.ts'
 import { accountList } from '../fixtures'
 import { blindCooldownMs, buildChain, earliestReset, enoughGap, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Config, type Seat, type SeatHealth } from './types.ts'
@@ -396,3 +396,19 @@ test('the account order is unchanged by Auto: its context and its settings mean 
   assert.equal(preferredOver(back, 'claude:q', {}, cfg(), NOW, 'pane', new Set(['claude:p'])), null)
 })
 
+
+test('conversationOf: newest prompts first, harness-injected prompts left out, last reply', () => {
+  const read = {
+    entries: [
+      { kind: 'message', role: 'user', text: '<environment_context>cwd</environment_context>' },
+      { kind: 'message', role: 'user', text: 'Fix the parser' },
+      { kind: 'message', role: 'assistant', text: 'Working on it.' },
+      { kind: 'message', role: 'assistant', text: '', tools: [{ name: 'shell' }] },
+      { kind: 'message', role: 'user', text: 'Continue.' }
+    ]
+  }
+  assert.deepEqual(conversationOf({}, read), { prompts: ['Continue.', 'Fix the parser'], reply: 'Working on it.' })
+  // No readable transcript: the reply `orca agent list` gives.
+  assert.deepEqual(conversationOf({ lastAssistantMessage: ' Done. ' }, null), { prompts: [], reply: 'Done.' })
+  assert.equal(conversationOf({ lastAssistantMessage: null }, { entries: [] }), null)
+})
