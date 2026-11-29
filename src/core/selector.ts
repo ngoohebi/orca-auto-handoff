@@ -88,8 +88,8 @@ export function blindCooldownMs(config: Config, strikes: number): number {
  */
 const RANK: Record<Tier, number> = { A: 0, 'B+': 1, B: 2 }
 
-export function tier(seat: Seat, health: SeatHealth | undefined, now: number): Tier | null {
-  if (!isEligible(seat, health, now)) return null
+export function tier(seat: Seat, health: SeatHealth | undefined, now: number, config?: Config): Tier | null {
+  if (!isEligible(seat, health, now, config)) return null
   if (seat.usage.known) return 'A'
   const expired = health?.freedAt !== undefined || health?.cooldownUntil !== undefined
   return health?.resetKnown && expired && strikesOf(health, now) === 0 ? 'B+' : 'B'
@@ -99,7 +99,7 @@ export function tier(seat: Seat, health: SeatHealth | undefined, now: number): T
 export function exhausted(seat: Seat, now: number, config?: Config): boolean {
   if (!seat.usage.known) return false
   if (seat.usage.ordinaryUsageAllowed === false) return true
-  if (full(seat.usage.session, now) || full(seat.usage.weekly, now)) return true
+  if (full(seat.usage.session, now) || full(seat.usage.weekly, now) || full(seat.usage.monthly, now)) return true
   if (config?.modelWindowPolicy === 'rotate' && full(seat.usage.model, now)) return true
   return false
 }
@@ -107,7 +107,11 @@ export function exhausted(seat: Seat, now: number, config?: Config): boolean {
 /** Lower is better (the headroom gap). Unknown usage counts as the middle. */
 export function load(seat: Seat): number {
   if (!seat.usage.known) return 50
-  return Math.max(seat.usage.weekly?.usedPercent ?? 0, (seat.usage.session?.usedPercent ?? 0) / 2)
+  return Math.max(
+    seat.usage.weekly?.usedPercent ?? 0,
+    seat.usage.monthly?.usedPercent ?? 0,
+    (seat.usage.session?.usedPercent ?? 0) / 2
+  )
 }
 
 /**
@@ -123,14 +127,16 @@ export function load(seat: Seat): number {
  */
 export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low = false): boolean {
   if (!from) return true
-  const worst = from.usage.known ? Math.max(from.usage.session?.usedPercent ?? 0, from.usage.weekly?.usedPercent ?? 0) : 0
+  const worst = from.usage.known
+    ? Math.max(from.usage.session?.usedPercent ?? 0, from.usage.weekly?.usedPercent ?? 0, from.usage.monthly?.usedPercent ?? 0)
+    : 0
   if (!to.usage.known) return worst >= 100
   // Only Orca's live numbers are compared: a remembered reading ("reset since", a few hours old)
   // is good enough to rule a seat in or out, not to measure a few points of headroom.
   const live = (s: Seat) => s.usage.known && (s.usage.source === undefined || s.usage.source === 'live')
   if (!live(from) || !live(to)) return true
   if (worst >= 100) return true
-  if (low) return headroom(to) >= config.minHeadroomGap
+  if (low) return headroom(to, config) >= config.minHeadroomGap
   return load(from) - load(to) >= config.minHeadroomGap
 }
 
@@ -171,7 +177,7 @@ export function pickNext(
     if (s.key === currentKey) continue
     if (options.only && !options.only.has(s.key)) continue
     if (mode === 'advisory' && options.avoid?.has(s.key)) continue
-    const t = tier(s, health[s.key], now)
+    const t = tier(s, health[s.key], now, config)
     if (!t) continue
     if (smart) {
       const at = chain.findIndex((x) => x.key === currentKey)
@@ -243,7 +249,7 @@ export function preferredOver(
   if (at <= 0) return null
   for (const s of chain.slice(0, at)) {
     if (avoid?.has(s.key)) continue
-    const t = tier(s, health[s.key], now)
+    const t = tier(s, health[s.key], now, config)
     if (t === 'A' || t === 'B+') return s
     if (t === 'B' && scope === 'launch' && strikesOf(health[s.key], now) === 0) return s
   }
@@ -261,7 +267,8 @@ export function earliestReset(
     const times = [
       health[s.key]?.cooldownUntil,
       s.usage.session && s.usage.session.usedPercent >= 100 ? s.usage.session.resetsAt : null,
-      s.usage.weekly && s.usage.weekly.usedPercent >= 100 ? s.usage.weekly.resetsAt : null
+      s.usage.weekly && s.usage.weekly.usedPercent >= 100 ? s.usage.weekly.resetsAt : null,
+      s.usage.monthly && s.usage.monthly.usedPercent >= 100 ? s.usage.monthly.resetsAt : null
     ].filter((t): t is number => typeof t === 'number' && t > now)
     const seatFree = times.length ? Math.max(...times) : null
     if (seatFree !== null && (best === null || seatFree < best)) best = seatFree

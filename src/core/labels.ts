@@ -1,7 +1,7 @@
 // Account labels as the panel and the console status line show them: when every account of a
 // service shares one email domain the domain is dropped (`me`, `system (third)`); otherwise the
 // labels stay whole.
-import type { Held, Provider, Seat, Snapshot, SwapReason, SwapResult } from './types.ts'
+import { PROVIDERS, type Held, type Provider, type Seat, type Snapshot, type SwapReason, type SwapResult } from './types.ts'
 
 type SeatRow = Snapshot['seats'][number]
 
@@ -93,7 +93,7 @@ export function percentLeft(usedPercent: number | undefined): number | undefined
 
 /** The least headroom across an account's windows. */
 export function minLeft(seat: Pick<SeatRow, 'usage'>): number | undefined {
-  const lefts = [seat.usage.session, seat.usage.weekly, seat.usage.model]
+  const lefts = [seat.usage.session, seat.usage.weekly, seat.usage.monthly, seat.usage.model]
     .map((w) => percentLeft(w?.usedPercent))
     .filter((n): n is number => n !== undefined)
   return lefts.length ? Math.min(...lefts) : undefined
@@ -102,14 +102,16 @@ export function minLeft(seat: Pick<SeatRow, 'usage'>): number | undefined {
 /** Accounts of a service as the panel and the console status line list them: the one in use
  *  first, then the usable ones with the most headroom first (unknown usage last among them),
  *  then the limited (cooling down) and drained (10 % or less left) ones, also by headroom. */
-export function seatOrder(now: number) {
-  const rank = (seat: Pick<SeatRow, 'active' | 'usage' | 'cooldownUntil'>) => {
+function seatOrder(now: number) {
+  const rank = (seat: Pick<SeatRow, 'active' | 'inUse' | 'usage' | 'cooldownUntil'>) => {
+    // The account the session on screen runs on first, then the one new sessions start on.
+    if (seat.inUse) return -1
     if (seat.active) return 0
     if (seat.cooldownUntil && seat.cooldownUntil > now) return 2
     const left = minLeft(seat)
     return left !== undefined && left <= 10 ? 2 : 1
   }
-  return (a: Pick<SeatRow, 'active' | 'usage' | 'cooldownUntil'>, b: Pick<SeatRow, 'active' | 'usage' | 'cooldownUntil'>) => {
+  return (a: Pick<SeatRow, 'active' | 'inUse' | 'usage' | 'cooldownUntil'>, b: Pick<SeatRow, 'active' | 'inUse' | 'usage' | 'cooldownUntil'>) => {
     const byRank = rank(a) - rank(b)
     if (byRank !== 0) return byRank
     const la = minLeft(a)
@@ -119,6 +121,24 @@ export function seatOrder(now: number) {
     if (lb === undefined) return -1
     return lb - la
   }
+}
+
+/** The display order shared by the panel, CLI and Claude status line. */
+export function accountGroups(snapshot: Snapshot, now: number): { provider: Provider; seats: SeatRow[] }[] {
+  const providers = PROVIDERS.filter((provider) => snapshot.seats?.some((seat) => seat.provider === provider))
+  providers.sort((a, b) => Number(b === snapshot.focused) - Number(a === snapshot.focused))
+
+  return providers.map((provider) => {
+    const seats = snapshot.seats.filter((seat) => seat.provider === provider)
+    const order = snapshot.order?.[provider]
+    if (order) {
+      const positions = new Map(order.map((key, index) => [key, index]))
+      seats.sort((a, b) => (positions.get(a.key) ?? order.length) - (positions.get(b.key) ?? order.length))
+    } else {
+      seats.sort(seatOrder(now))
+    }
+    return { provider, seats }
+  })
 }
 
 /** An account's level in a few words: `used 94 % of 5h, 30 % of the week`; '' when unknown. */

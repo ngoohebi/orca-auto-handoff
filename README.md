@@ -1,4 +1,4 @@
-# OAH (Orca Auto Hand-off) v0.6.0
+# OAH (Orca Auto Hand-off) v0.7.0
 
 **Hit a rate limit? Auto-switch to your next account and keep working.**
 
@@ -51,7 +51,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Per-Model Weekly Cap Policy (`model_window_policy`):** Choose `fallback-model` (try `/model <next>` first), `rotate` (proactively rotate away on model weekly caps like Claude Fable and avoid accounts with 0% left in that bucket), or `ignore`.
 
 ### Quiet 3-Tab Orca Panel
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.6.0`), with current state, reading age, and refresh icon directly below.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.7.0`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows with one-line service headers, status beside each account name, and right-aligned actions (**Early hand off**, **End cooldown**). **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone).
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, and explicit **Save / Undo** buttons for typed values.
@@ -152,3 +152,10 @@ You never need the command line for everyday use in Orca. Under the hood, OAH ru
 | `oah event` | `stop-failure [--session <id>]` | Instant Claude Code `StopFailure` hook trigger |
 | `oah sync` | `export \| import <file>` | Export or import portable config JSON |
 | `oah session` / `oah daemon` | `start\|stop\|restart\|status\|logs` | Persistent NDJSON stdio session and `oahd` lifecycle control |
+
+### Antigravity and Codex status lines
+
+Both footers use Claude's account row layout with aligned quota bars and percentages. They read OAH's cached quotas in the same account order as the panel. `▶` marks the account selected for new sessions, and `n/a` marks unknown quotas. Use the absolute path to `oah` if the agent cannot find it on `PATH`.
+
+- **Antigravity CLI** runs `oah statusline antigravity` as its `statusLine.command`. Set `stack_with_default` to `true` in `~/.gemini/antigravity-cli/settings.json` to keep the built-in line above OAH's quota rows. If you already use a custom status line, make its script run `oah statusline antigravity` after printing its own output.
+- **Codex CLI** registers the footer with `codex mcp add oah-statusline -- oah statusline codex`. Enable **Custom status line** in `/experimental`, restart Codex, and select **OAH account quotas** under **Choose a status line provider** in `/statusline`. For a profile with its own `CODEX_HOME`, register the provider in that profile too.

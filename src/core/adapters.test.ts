@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { classify, draftOf, hasDraft, isClaudeHint, parseModelFallback, parseReset } from './adapters.ts'
+import { classify, classifyClaudeScreenLimit, draftOf, hasDraft, isClaudeHint, parseModelFallback, parseReset } from './adapters.ts'
 import * as fx from '../fixtures'
 
 const NOW = new Date(2026, 10, 18, 10, 0, 0).getTime()
@@ -22,6 +22,32 @@ test('Claude 5-hour banner resets at the next 3pm', () => {
   assert.equal(s?.kind, 'rate_limit')
   assert.equal(new Date(s!.resetsAt!).getHours(), 15)
   assert.ok(s!.resetsAt! > NOW)
+})
+
+test('Claude auto-continue screen and the five-hour result line both report the limit', () => {
+  for (const lines of [fx.CLAUDE_AUTO_CONTINUE_LIMIT, fx.CLAUDE_AUTO_CONTINUE_LIMIT.slice(0, 1), fx.CLAUDE_AUTO_CONTINUE_LIMIT.slice(5)]) {
+    const signal = classify('claude', lines, NOW)
+    assert.equal(signal?.kind, 'rate_limit')
+    assert.equal(new Date(signal!.resetsAt!).getHours(), 15)
+    assert.equal(new Date(signal!.resetsAt!).getMinutes(), 20)
+  }
+  assert.equal(classify('claude', [
+    ...fx.CLAUDE_AUTO_CONTINUE_LIMIT.slice(0, 2),
+    '⏺ Usage limit reset · Continuing automatically',
+    ...fx.CLAUDE_AUTO_CONTINUE_LIMIT.slice(2, 5)
+  ], NOW), null)
+})
+
+test('periodic Claude detection requires a live footer and ignores earlier warnings', () => {
+  const lines = fx.CLAUDE_AUTO_CONTINUE_LIMIT
+  assert.equal(classifyClaudeScreenLimit(lines, NOW)?.kind, 'rate_limit')
+  assert.equal(classifyClaudeScreenLimit(lines.slice(0, 5), NOW), null)
+  assert.equal(classifyClaudeScreenLimit([...lines, '❯ Keep going', '⏺ Done.', '❯'], NOW), null)
+  assert.equal(classifyClaudeScreenLimit([
+    '❯',
+    '  ⚠ Usage limit reached · limit resets 3:20pm · clau.de/wrap-up',
+    '⏸ background-task paused · usage limit resets at 3:20pm'
+  ], NOW)?.kind, 'rate_limit')
 })
 
 test('Claude legacy epoch banner', () => {
@@ -169,4 +195,12 @@ test('Claude: "You\'ve hit your Opus limit" is a model cap naming the model; "re
   // A banner that scrolled out of the latest output no longer counts.
   const old = ['⏺ Reading files', "  ⎿  You've hit your Opus limit", ...Array.from({ length: 20 }, (_, i) => `⏺ step ${i}`)]
   assert.equal(classify('claude', old, NOW), null)
+})
+
+test('parseReset: a month-day reset already past is a stale banner, not next year', () => {
+  // NOW is Nov 18, 10:00. A banner for 4pm on Nov 17 was read after its reset.
+  assert.equal(parseReset('resets Nov 17 at 4pm', NOW), undefined)
+  assert.equal(new Date(parseReset('resets Nov 19 at 4pm', NOW)!).getFullYear(), 2026)
+  // Far behind: next year's date ("resets Jan 2" read in November).
+  assert.equal(new Date(parseReset('resets Jan 2 at 9am', NOW)!).getFullYear(), 2027)
 })

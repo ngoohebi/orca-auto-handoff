@@ -140,6 +140,7 @@ export function configFrom(s: Record<string, unknown>): Config {
     restoreUnsent: v.restore_unsent_text as boolean,
     directQuota: v.direct_quota !== false,
     awayMinutes: num('away_minutes'),
+    modelWindowPolicy: v.model_window_policy as Config['modelWindowPolicy'],
     services: Object.fromEntries(PROVIDERS.map((p) => [p, typeof s[`service_${p}`] === 'boolean' ? s[`service_${p}`] : d.services[p]])) as Config['services']
   }
 }

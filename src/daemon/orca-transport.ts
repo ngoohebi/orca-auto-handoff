@@ -2,6 +2,7 @@
 // bridge when available (for instant `agent.resume`, `notifications.show`, and focused workspace
 // metadata), and falling back cleanly to the `orca` CLI when running standalone/headless.
 import { execFile } from 'node:child_process'
+import { homedir } from 'node:os'
 import { resolveOrcaCli } from '../core/cli.ts'
 import type { HostLike } from '../core/engine.ts'
 
@@ -9,7 +10,7 @@ export type BridgeCaller = (method: string, params?: unknown) => Promise<any>
 
 function runOrcaJson(cliPath: string, args: string[], timeout = 30_000): Promise<any> {
   return new Promise((resolve, reject) => {
-    execFile(cliPath, [...args, '--json'], { timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(cliPath, [...args, '--json'], { cwd: homedir(), timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         let detail = ''
         try {
@@ -83,6 +84,29 @@ export class OrcaTransport implements HostLike {
           }))
         }
       }
+      case 'workspace.readContext': {
+        try {
+          const res = await runOrcaJson(cli, ['worktree', 'show', '--worktree', 'active'])
+          const w = res?.worktree ?? res
+          const workspaceId: string | undefined = w?.id ?? w?.worktreeId
+          if (!workspaceId) return null
+          const tRes = await runOrcaJson(cli, ['terminal', 'list', '--worktree', `id:${workspaceId}`]).catch(() => ({ terminals: [] }))
+          const list = Array.isArray(tRes?.terminals) ? tRes.terminals : []
+          return {
+            workspaceId,
+            branch: String(w?.branch ?? ''),
+            displayName: String(w?.name ?? w?.displayName ?? ''),
+            terminals: list
+              .map((t: any) => ({
+                id: String(t?.id ?? t?.handle ?? ''),
+                ...(typeof t?.title === 'string' ? { title: t.title } : {})
+              }))
+              .filter((t: { id: string }) => Boolean(t.id))
+          }
+        } catch {
+          return null
+        }
+      }
       case 'workspace.getFocused': {
         try {
           const res = await runOrcaJson(cli, ['worktree', 'show', '--worktree', 'active'])
@@ -115,15 +139,22 @@ export class OrcaTransport implements HostLike {
         const args = ['terminal', 'read', '--terminal', String(params?.terminalId ?? '')]
         if (params?.maxLines) args.push('--limit', String(params.maxLines))
         const res = await runOrcaJson(cli, args)
-        const text = typeof res?.output === 'string' ? res.output : typeof res?.text === 'string' ? res.text : ''
-        const lines = Array.isArray(res?.lines) ? res.lines : text ? text.split('\n') : []
-        return { lines, text }
+        const term = res?.terminal && typeof res.terminal === 'object' ? res.terminal : res
+        const text = typeof term?.output === 'string' ? term.output : typeof term?.text === 'string' ? term.text : ''
+        const lines = Array.isArray(term?.tail)
+          ? term.tail
+          : Array.isArray(term?.lines)
+            ? term.lines
+            : text
+              ? text.split('\n')
+              : []
+        return { lines, text, truncated: Boolean(term?.truncated || term?.limited) }
       }
       case 'terminal.sendText': {
         const args = ['terminal', 'send', '--terminal', String(params?.terminalId ?? ''), `--text=${String(params?.text ?? '')}`]
         if (params?.enter) args.push('--enter')
         await runOrcaJson(cli, args)
-        return { ok: true }
+        return { accepted: true }
       }
       case 'terminal.close': {
         await runOrcaJson(cli, ['terminal', 'close', '--terminal', String(params?.terminalId ?? '')])

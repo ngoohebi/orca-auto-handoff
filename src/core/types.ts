@@ -404,6 +404,9 @@ export type Snapshot = {
     runwayMs?: number
     /** Circuit breaker state for this seat (`closed` | `open` | `half_open`). */
     circuit?: CircuitState
+    /** The session on screen runs on this account (as recorded when it was launched or handed
+     *  off). `active` is only where new sessions start; the two differ until the pane moves. */
+    inUse?: boolean
   })[]
   waiting: WaitingEntry[]
   history: HistoryEntry[]

@@ -1,4 +1,6 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
+import { formatStatus } from './cli/format.ts'
+import { renderStatusFile } from './core/statusline.ts'
 import * as panel from './panel'
 import type { Snapshot } from './protocol'
 
@@ -133,7 +135,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.6.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.7.0' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -176,14 +178,17 @@ test('each service with more than one account has its own auto hand-off toggle',
 })
 
 test('services keep Orca’s order, except the one the user is working with comes first', async () => {
+  const snap = snapshot({ focused: 'codex' })
   const host = mockHost({
     requests: {
-      'rotator.snapshot': () => snapshot({ focused: 'codex' }),
+      'rotator.snapshot': () => snap,
       'rotator.consoleLine': () => ({ installed: false })
     }
   })
   const view = await mount(panel, { host })
   assert.deepEqual(view.findAll({ text: /^(CLAUDE|CODEX)$/ }).map((n) => n.text), ['CODEX', 'CLAUDE'])
+  assert.deepEqual(formatStatus(snap, 'test', NOW).match(/\S+@example\.test/g), ['plus@example.test', 'two@example.test', 'one@example.test'])
+  assert.deepEqual([...renderStatusFile(snap, '', NOW).matchAll(/^seat\t([^\t]+\t[^\t]+)/gm)].map((m) => m[1]), ['codex\tx1', 'claude\tc2', 'claude\tc1'])
   // ...and is marked as the one behind the current terminal.
   assert.equal(view.findAll({ text: /on screen/ }).length, 1)
 })
@@ -257,10 +262,10 @@ test('the Settings tab: the basic choices first, the rest folded away under Adva
 
 test('Custom order: the accounts in that order, with arrows that move them', async () => {
   const moves: unknown[] = []
-  const base = snapshot()
+  const snap = snapshot({ mode: 'my-order', order: { claude: ['claude:c1', 'claude:c2'] } })
   const host = mockHost({
     requests: {
-      'rotator.snapshot': () => snapshot({ mode: 'my-order', order: { claude: ['claude:c2', 'claude:c1'] } }),
+      'rotator.snapshot': () => snap,
       'rotator.consoleLine': () => ({ installed: false }),
       'rotator.moveSeat': (input: unknown) => {
         moves.push(input)
@@ -270,10 +275,12 @@ test('Custom order: the accounts in that order, with arrows that move them', asy
   })
   const view = await mount(panel, { host })
   const names = view.findAll({ text: /^(one|two)@example\.test$/ }).map((n) => n.text)
-  assert.deepEqual(names, ['two@example.test', 'one@example.test'])
-  assert.equal(view.findAll({ label: 'Move up in custom order' }).length, base.seats.filter((s) => s.provider === 'claude').length)
+  assert.deepEqual(names, ['one@example.test', 'two@example.test'])
+  assert.deepEqual(formatStatus(snap, 'test', NOW).match(/(?:one|two)@example\.test/g), names)
+  assert.deepEqual([...renderStatusFile(snap, '', NOW).matchAll(/^seat\tclaude\t([^\t]+)/gm)].map((m) => m[1]), ['c1', 'c2'])
+  assert.equal(view.findAll({ label: 'Move up in custom order' }).length, 2)
   await view.press(view.findAll({ label: 'Move up in custom order' })[1]!)
-  assert.deepEqual(moves, [{ seatKey: 'claude:c1', by: -1 }])
+  assert.deepEqual(moves, [{ seatKey: 'claude:c2', by: -1 }])
   await view.unmount()
 })
 
@@ -283,7 +290,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.6.0' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.7.0' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -293,9 +300,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.6.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.7.0' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.6.0' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.7.0' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -380,6 +387,25 @@ test('"Early hand off" is offered only in the block of the focused terminal\'s s
   assert.equal(view.findAll({ text: 'Early hand off' }).length, 0)
   assert.deepEqual(view.errors, [])
   await view.unmount()
+})
+
+test('the account the session on screen runs on reads "active"; where new sessions start, when another, reads "new sessions"', async () => {
+  const seats: Snapshot['seats'] = [
+    { key: 'claude:a', provider: 'claude', accountId: 'a', label: 'selected@example.test', active: true, usage: { known: true, session: { usedPercent: 5, resetsAt: NOW + 3_600_000 } } },
+    { key: 'claude:b', provider: 'claude', accountId: 'b', label: 'onscreen@example.test', active: false, inUse: true, usage: { known: true, session: { usedPercent: 40, resetsAt: NOW + 3_600_000 } } }
+  ]
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snapshot({ seats, focused: 'claude' }),
+      'rotator.consoleLine': () => ({ installed: false })
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.equal(view.findAll({ text: '· active' }).length, 1)
+  assert.equal(view.findAll({ text: '· new sessions' }).length, 1)
+  // The session on screen is on `onscreen@example.test`, so `selected@example.test` ("new sessions")
+  // still offers Early hand off to move the session on screen onto it.
+  assert.equal(view.findAll({ text: 'Early hand off' }).length, 1)
 })
 
 test('a standby offers "Early hand off", asks first in plain words; automatic hand-off stays on', async () => {

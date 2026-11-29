@@ -4,6 +4,7 @@
 // `--environment`, while the server's RPC offers the same `accounts.*` methods).
 import { execFile } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
 // Orca's runtime client is CommonJS; this module is an ES module, which has no `require` of its own.
@@ -61,26 +62,26 @@ function openRuntimeClient(cliPath: string, server: string | null, timeoutMs = 3
   return new RuntimeClient(undefined, timeoutMs, null, server)
 }
 
-/** One runtime client for this computer's Orca, kept for the terminal list: asked over Orca's
- *  local socket it answers in a millisecond or two, where starting `orca terminal list` costs
- *  about 0.1 s of CPU each time, and the panel asks which tab is in front every second. */
+/** Reuse the local runtime connection for terminal monitoring and the panel's focus checks. */
 let localTerminalClient: any
 
-/** `orca terminal list --include-visual-layouts`, as data. This computer's Orca is asked over the
- *  kept runtime client; if that fails (or for a paired server) the CLI is started as before. */
-async function terminalList(cli: string, server?: string): Promise<any> {
+async function terminalRequest(cli: string, server: string | undefined, method: string, params: object, args: string[]): Promise<any> {
   if (!server) {
     try {
       localTerminalClient ??= openRuntimeClient(cli, null, 5_000)
-      const response = await localTerminalClient.call('terminal.list', { includeVisualLayouts: true })
-      if (response && response.ok === false) throw new Error(response.error?.message ?? 'terminal.list failed')
+      const response = await localTerminalClient.call(method, params)
+      if (response && response.ok === false) throw new Error(response.error?.message ?? `${method} failed`)
       return response?.result ?? response
     } catch {
       // The next read opens a new client; this one goes through the CLI.
       localTerminalClient = undefined
     }
   }
-  return orcaJson(cli, ['terminal', 'list', '--include-visual-layouts', ...envArgs(server)])
+  return orcaJson(cli, [...args, ...envArgs(server)])
+}
+
+async function terminalList(cli: string, server?: string): Promise<any> {
+  return terminalRequest(cli, server, 'terminal.list', { includeVisualLayouts: true }, ['terminal', 'list', '--include-visual-layouts'])
 }
 
 async function callListAccounts(client: any, refreshUsage: boolean, refreshStaleUsage = true): Promise<Record<string, any>> {
@@ -205,7 +206,7 @@ export async function resolveWorkspaceHostFromCatalog(cliPath: string, workspace
 
 function run(file: string, args: string[], cwd?: string, timeout = 30_000): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { cwd, timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(file, args, { cwd: cwd ?? homedir(), timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         // `--json` failures print `{ ok: false, error: { code, message } }` on stdout.
         let detail = ''
@@ -273,6 +274,23 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     },
     async visibleTerminals(server?: string) {
       return shownTerminalsIn(await terminalList(resolveOrcaCli(await getPath()), server), true)
+    },
+    async claudeTerminals(server) {
+      const cli = resolveOrcaCli(await getPath())
+      const result = await terminalRequest(cli, server, 'terminal.list', { limit: 1000 }, ['terminal', 'list', '--limit', '1000'])
+      if (!Array.isArray(result?.terminals)) return []
+      return result.terminals
+        .filter((row: any) => row?.agentIdentity === 'claude' && row.connected !== false &&
+          !row.executionHostId?.startsWith('ssh:') && typeof row.handle === 'string' && typeof row.worktreeId === 'string')
+        .map((row: any) => ({ terminalId: row.handle, workspaceId: row.worktreeId }))
+    },
+    async terminalScreen(terminalId, server) {
+      const cli = resolveOrcaCli(await getPath())
+      const result = await terminalRequest(cli, server, 'terminal.read', { terminal: terminalId, screen: true, limit: 80 },
+        ['terminal', 'read', '--terminal', terminalId, '--screen', '--limit', '80'])
+      const terminal = result?.terminal
+      if (terminal?.source !== 'screen' || !Array.isArray(terminal.tail)) return null
+      return { lines: terminal.tail, truncated: terminal.truncated === true || terminal.limited === true }
     },
     async draft(terminalId: string, server?: string) {
       const result = await orcaJson(resolveOrcaCli(await getPath()), ['terminal', 'read', '--terminal', terminalId, '--limit', '1', ...envArgs(server)])

@@ -1,5 +1,5 @@
 // Human-readable output formatters and account resolution for the `oah` CLI.
-import { PROVIDER_NAME } from '../core/labels.ts'
+import { accountGroups, PROVIDER_NAME } from '../core/labels.ts'
 import type { HistoryEntry, Snapshot } from '../core/types.ts'
 import type { DaemonPing } from './client.ts'
 
@@ -24,29 +24,30 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
   const header = `OAH ${version} · ${snap.paused ? 'Paused' : `${mode} · ${timing}`}${snap.held ? ' · held' : ''}`
   out.push(header)
 
-  const providers: Snapshot['seats'][number]['provider'][] = []
-  for (const s of snap.seats ?? []) {
-    if (!providers.includes(s.provider)) providers.push(s.provider)
-  }
+  const groups = accountGroups(snap, now)
 
-  if (providers.length === 0) {
+  if (groups.length === 0) {
     out.push('', 'No managed accounts reported by Orca yet.')
   }
 
-  for (const p of providers) {
+  for (const { provider: p, seats } of groups) {
     out.push('')
     const off = snap.services?.[p] === false ? '  (automatic hand-off off)' : ''
     const onScreen = snap.focused === p ? '  · on screen' : ''
     out.push(`${PROVIDER_NAME[p] ?? p}${off}${onScreen}`)
-    for (const s of snap.seats.filter((x) => x.provider === p)) {
+    // As the panel: the account the session on screen runs on is "active"; where new sessions
+    // start, when that is another account, is "new sessions".
+    const elsewhere = seats.some((x) => x.inUse)
+    for (const s of seats) {
       const cooling = s.cooldownUntil && s.cooldownUntil > now
+      const inUse = s.inUse || (s.active && !elsewhere)
       const usage = s.usage?.known
         ? `${s.provider === 'devin' ? 'day' : '5h'} ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}`
         : 'no usage yet'
-      const state = cooling ? `limited ${span(s.cooldownUntil! - now)}` : s.active ? 'active' : 'ready'
+      const state = cooling ? `limited ${span(s.cooldownUntil! - now)}` : inUse ? 'active' : s.active ? 'new sessions' : 'ready'
       const circuit = s.circuit && s.circuit !== 'closed' ? `  [${s.circuit.replace('_', '-')}]` : ''
       const runway = s.runwayMs !== undefined ? `  ~${span(s.runwayMs)} left` : ''
-      out.push(`  ${s.active ? '●' : '○'} ${s.label}  ${state}  ${usage}${runway}${circuit}`)
+      out.push(`  ${inUse ? '●' : '○'} ${s.label}  ${state}  ${usage}${runway}${circuit}`)
     }
   }
 
@@ -147,7 +148,9 @@ export const HELP_TEXT = [
   'Configuration & status line:',
   '  oah config [get [key]]              Show settings',
   '  oah config set <key> <value>        Change a setting (aliases: settings, set)',
-  '  oah statusline [status|install|remove]',
+  '  oah statusline [status|install|remove]  Manage the Claude Code status line',
+  '  oah statusline antigravity             Render Antigravity account quotas',
+  '  oah statusline codex                   Serve the Codex status line over MCP',
   '',
   'Daemon:',
   '  oah daemon start|stop|restart|status|logs',

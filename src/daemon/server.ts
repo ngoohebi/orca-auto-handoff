@@ -1,7 +1,9 @@
 // `oahd` daemon server: owns the `Rotator` engine, file store, periodic ticks, live-usage watcher,
 // and Unix domain socket JSON-RPC server serving `oah` CLI and the thin Orca plugin.
-import { existsSync, mkdirSync, watch, type FSWatcher } from 'node:fs'
-import { createServer, type Server, type Socket } from 'node:net'
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
+import { createConnection, createServer, type Server, type Socket } from 'node:net'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { nodeCli } from '../core/cli.ts'
 import { directQuotaUnavailable, managedProfileQuota } from './probes.ts'
 import { Rotator, type Cli, type Deps, type HostLike, type StatusEvent } from '../core/engine.ts'
@@ -20,6 +22,33 @@ function tickMs(pollIntervalSeconds: number): number {
 }
 function nextTickMs(period: number, due: number | undefined): number {
   return due === undefined ? period : Math.min(period, Math.max(1000, due + 250))
+}
+
+const DAEMON_ENTRY = fileURLToPath(new URL('./main.ts', import.meta.url))
+const CLI_ENTRY = fileURLToPath(new URL('../cli/main.ts', import.meta.url))
+
+/** Checks whether an existing Unix socket already has a live listener so we never unlink a running daemon's socket. */
+function probeLiveSocket(sockPath: string, timeoutMs = 600): Promise<boolean> {
+  if (!existsSync(sockPath)) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (live: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        sock.destroy()
+      } catch {
+        // Ignore.
+      }
+      resolve(live)
+    }
+    const sock = createConnection(sockPath)
+    const timer = setTimeout(() => done(false), timeoutMs)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+    sock.on('connect', () => done(true))
+    sock.on('error', () => done(false))
+  })
 }
 
 export type DaemonOptions = {
@@ -51,16 +80,30 @@ export class OahDaemon {
   private bridgePending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
   private bridgeSeq = 0
   private tickTimer: ReturnType<typeof setTimeout> | null = null
-  private liveWatcher: FSWatcher | null = null
+  private liveWatchers: FSWatcher[] = []
   private liveDebounce: ReturnType<typeof setTimeout> | null = null
   private listChange: Promise<unknown> = Promise.resolve()
   private stopped = false
+  private sockInode: number | null = null
+  private lastAccountListError: string | null = null
   private readonly background: boolean
 
   constructor(opts: DaemonOptions = {}) {
     this.store = new FileStore(opts.home)
     this.sockPath = opts.sockPath ?? socketPathFor(this.store.home)
-    this.log = opts.log ?? (() => undefined)
+    const rawLog = opts.log ?? (() => undefined)
+    this.log = (msg: string) => {
+      if (msg.startsWith('orca account list failed:')) {
+        if (msg === this.lastAccountListError) return
+        this.lastAccountListError = msg
+        rawLog(msg)
+        return
+      }
+      if (this.lastAccountListError && msg.startsWith('Orca plugin bridge connected')) {
+        this.lastAccountListError = null
+      }
+      rawLog(msg)
+    }
     this.now = opts.now ?? (() => Date.now())
     this.startedAt = this.now()
     this.background = opts.background !== false
@@ -132,6 +175,9 @@ export class OahDaemon {
 
   async start(): Promise<void> {
     this.store.ensureDir()
+    if (await probeLiveSocket(this.sockPath)) {
+      throw Object.assign(new Error(`listen EADDRINUSE: address already in use ${this.sockPath}`), { code: 'EADDRINUSE' })
+    }
     this.store.removeStaleSocket(this.sockPath)
     await this.rotator.init()
     // On: workspaces added while the daemon was down get the status line too.
@@ -142,15 +188,49 @@ export class OahDaemon {
       srv.on('error', reject)
       srv.listen(this.sockPath, () => {
         this.server = srv
+        try {
+          this.sockInode = statSync(this.sockPath).ino
+        } catch {
+          this.sockInode = null
+        }
         resolve()
       })
     })
 
     if (this.background) {
+      this.ensureCliShim()
       this.startLiveWatcher()
       void this.runTick()
     }
     this.log(`oahd ${VERSION} listening on ${this.sockPath}`)
+  }
+
+  /** Keeps `~/.orca/oah/bin/oah` pointed at this OAH installation so hooks (`STOP_FAILURE_HOOK_COMMAND`) work out of the box. */
+  private ensureCliShim(): void {
+    try {
+      const binDir = join(this.store.home, 'bin')
+      mkdirSync(binDir, { recursive: true, mode: 0o700 })
+      const shimPath = join(binDir, 'oah')
+      const quote = (s: string) => `'${s.split("'").join("'\\''")}'`
+      const envPrefix = process.versions.electron ? 'ELECTRON_RUN_AS_NODE=1 ' : ''
+      const content = `#!/bin/sh\n${envPrefix}exec ${quote(process.execPath)} ${quote(CLI_ENTRY)} "$@"\n`
+      const current = existsSync(shimPath) ? readFileSync(shimPath, 'utf8') : null
+      if (current !== content) {
+        writeFileSync(shimPath, content, { mode: 0o755, encoding: 'utf8' })
+        chmodSync(shimPath, 0o755)
+      }
+    } catch {
+      // Best-effort CLI shim creation.
+    }
+  }
+
+  private ownsSocketFile(): boolean {
+    if (this.sockInode === null) return true
+    try {
+      return existsSync(this.sockPath) && statSync(this.sockPath).ino === this.sockInode
+    } catch {
+      return false
+    }
   }
 
   async stop(): Promise<void> {
@@ -164,22 +244,25 @@ export class OahDaemon {
       clearTimeout(this.liveDebounce)
       this.liveDebounce = null
     }
-    try {
-      this.liveWatcher?.close()
-    } catch {
-      // Ignore watcher close errors.
+    for (const w of this.liveWatchers) {
+      try {
+        w.close()
+      } catch {
+        // Ignore watcher close errors.
+      }
     }
-    this.liveWatcher = null
+    this.liveWatchers = []
     this.clearBridge(new Error('oahd shutting down'))
     for (const sock of this.clients) sock.destroy()
     this.clients.clear()
     this.subscribers.clear()
     this.rotator.dispose()
+    const removeSocket = this.ownsSocketFile()
     if (this.server) {
       await new Promise<void>((resolve) => this.server!.close(() => resolve()))
       this.server = null
     }
-    this.store.removeStaleSocket(this.sockPath)
+    if (removeSocket) this.store.removeStaleSocket(this.sockPath)
   }
 
   private scheduleTick(): void {
@@ -192,8 +275,14 @@ export class OahDaemon {
 
   private async runTick(): Promise<void> {
     if (this.stopped) return
+    if (this.server && !this.ownsSocketFile()) {
+      this.log('socket replaced on disk; shutting down orphaned oahd')
+      await this.stop()
+      return
+    }
     try {
       await this.rotator.tick()
+      if (!this.rotator.snapshot().error) this.lastAccountListError = null
     } catch (err) {
       this.log(`tick failed: ${String((err as Error)?.message ?? err)}`)
     } finally {
@@ -202,19 +291,23 @@ export class OahDaemon {
   }
 
   private startLiveWatcher(): void {
-    try {
-      mkdirSync(this.store.liveDir, { recursive: true, mode: 0o700 })
-      if (!existsSync(this.store.liveDir)) return
-      this.liveWatcher = watch(this.store.liveDir, () => {
-        if (this.liveDebounce) clearTimeout(this.liveDebounce)
-        this.liveDebounce = setTimeout(() => {
-          this.liveDebounce = null
-          void this.rotator.syncLivePanes().catch(() => undefined)
-        }, 250)
-      })
-      this.liveWatcher.on('error', () => undefined)
-    } catch {
-      // Live directory watching is best-effort.
+    const dirs = [this.store.liveDir, ...(this.store.fallbackLiveDir ? [this.store.fallbackLiveDir] : [])]
+    for (const dir of dirs) {
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        if (!existsSync(dir)) continue
+        const watcher = watch(dir, () => {
+          if (this.liveDebounce) clearTimeout(this.liveDebounce)
+          this.liveDebounce = setTimeout(() => {
+            this.liveDebounce = null
+            void this.rotator.syncLivePanes().catch(() => undefined)
+          }, 250)
+        })
+        watcher.on('error', () => undefined)
+        this.liveWatchers.push(watcher)
+      } catch {
+        // Live directory watching is best-effort.
+      }
     }
   }
 
@@ -321,7 +414,8 @@ export class OahDaemon {
           version: VERSION,
           pid: process.pid,
           uptimeMs: Math.max(0, this.now() - this.startedAt),
-          bridgeConnected: this.transport.bridgeConnected
+          bridgeConnected: this.transport.bridgeConnected,
+          entryPath: DAEMON_ENTRY
         }
       case 'subscribe':
         if (socket) this.subscribers.add(socket)
@@ -480,6 +574,7 @@ export class OahDaemon {
           sessionId: typeof p.sessionId === 'string' ? p.sessionId : undefined,
           terminalId: typeof p.terminalId === 'string' ? p.terminalId : undefined,
           workspaceId: typeof p.workspaceId === 'string' ? p.workspaceId : undefined,
+          cwd: typeof p.cwd === 'string' ? p.cwd : undefined,
           error: typeof p.error === 'string' ? p.error : undefined
         })
       }

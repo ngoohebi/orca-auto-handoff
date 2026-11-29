@@ -49,7 +49,8 @@ declare module 'node:fs' {
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
   export function readdirSync(path: string): string[]
   export function symlinkSync(target: string, path: string): void
-  export function statSync(path: string): { mode: number; size: number }
+  export function statSync(path: string): { mode: number; size: number; ino: number; mtimeMs: number }
+  export function utimesSync(path: string, atime: number | Date, mtime: number | Date): void
   export type FSWatcher = { close(): void; on(event: string, cb: () => void): unknown }
   export function watch(path: string, listener: () => void): FSWatcher
 }
@@ -102,6 +103,9 @@ declare module 'node:os' {
   export function homedir(): string
   export function tmpdir(): string
 }
+declare module 'node:readline' {
+  export function createInterface(options: { input: typeof process.stdin; crlfDelay?: number }): AsyncIterable<string>
+}
 declare module 'node:path' {
   export function dirname(path: string): string
   export function isAbsolute(path: string): boolean
@@ -121,6 +125,7 @@ declare module 'node:assert/strict' {
     deepEqual(actual: unknown, expected: unknown, message?: string): void
     match(actual: string, regexp: RegExp, message?: string): void
     throws(fn: () => unknown, error?: RegExp | ((err: unknown) => boolean)): void
+    rejects(fn: () => Promise<unknown>, error?: RegExp | ((err: unknown) => boolean)): Promise<void>
   }
   export default assert
 }
@@ -128,14 +133,17 @@ declare const process: {
   argv: string[]
   cwd(): string
   env: Record<string, string | undefined>
+  versions: Record<string, string | undefined>
   platform: string
   execPath: string
   pid: number
   stdin: {
     isTTY?: boolean
     setEncoding(encoding: 'utf8'): void
+    pause(): void
     on(event: 'data', cb: (chunk: string) => void): unknown
-    on(event: 'end' | 'close', cb: () => void): unknown
+    on(event: 'end' | 'close' | 'error', cb: () => void): unknown
+    removeListener(event: string, cb: (...args: any[]) => void): unknown
   }
   stdout: { write(data: string): boolean; isTTY?: boolean }
   stderr: { write(data: string): boolean; isTTY?: boolean }

@@ -19,7 +19,7 @@ function parseArgs(argv: readonly string[]): { words: string[]; flags: Record<st
     const a = argv[i]!
     if (a === '--json' || a === '--force' || a === '-h' || a === '--help') {
       flags[a === '-h' ? 'help' : a.replace(/^--/, '')] = true
-    } else if (a === '--limit' || a === '--port' || a === '--priority' || a === '--session' || a === '--terminal' || a === '--workspace' || a === '--error') {
+    } else if (a === '--limit' || a === '--port' || a === '--priority' || a === '--session' || a === '--terminal' || a === '--workspace' || a === '--cwd' || a === '--error') {
       flags[a.slice(2)] = argv[++i] ?? ''
     } else {
       words.push(a)
@@ -48,7 +48,7 @@ function parseSettingValue(raw: string): string | number | boolean {
 export async function runCli(
   argv: readonly string[],
   client: OahClient,
-  opts: { autoStart?: boolean; now?: () => number } = {}
+  opts: { autoStart?: boolean; now?: () => number; stdin?: string } = {}
 ): Promise<CliOutput> {
   const { words, flags } = parseArgs(argv)
   const json = flags.json === true
@@ -117,15 +117,15 @@ export async function runCli(
       }
       case 'use': {
         const seat = resolveSeat(await snap(), words[1])
-        let res = await client.call<{ message: string; draft?: { terminalId: string; text: string } }>('switchTo', { seatKey: seat.key })
+        let res = await client.call<{ message: string; draft?: { terminalId: string; text: string } }>('switchTo', { seatKey: seat.key }, 120_000)
         if (res.draft && flags.force) {
-          res = await client.call('switchTo', { seatKey: seat.key, acceptDraft: true, draft: res.draft })
+          res = await client.call('switchTo', { seatKey: seat.key, acceptDraft: true, draft: res.draft }, 120_000)
         }
         const extra = res.draft ? '\nRun again with --force to hand it off anyway; that text will be lost.' : ''
         return ok(`${res.message}${extra}`, res)
       }
       case 'handoff': {
-        const res = await client.call<{ message: string }>('handoff', {})
+        const res = await client.call<{ message: string }>('handoff', {}, 120_000)
         return ok(res.message, res)
       }
       case 'next': {
@@ -194,7 +194,7 @@ export async function runCli(
       }
       case 'now': {
         if (!words[1]) throw new Error('Usage: oah now <terminalId>')
-        const res = await client.call<{ ok: true; message?: string }>('handoffNow', { terminalId: words[1] })
+        const res = await client.call<{ ok: true; message?: string }>('handoffNow', { terminalId: words[1] }, 120_000)
         return ok(res.message ?? 'Handed off', res)
       }
       case 'notnow': {
@@ -264,11 +264,23 @@ export async function runCli(
       case 'event': {
         const kind = words[1]
         if (kind !== 'stop-failure') throw new Error(`Unknown event "${kind ?? ''}". Use: stop-failure`)
+        let piped: Record<string, unknown> = {}
+        if (opts.stdin && opts.stdin.trim()) {
+          try {
+            const parsed = JSON.parse(opts.stdin)
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) piped = parsed as Record<string, unknown>
+          } catch {
+            // Ignore malformed stdin payloads; flags/env still apply.
+          }
+        }
+        const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+        const flag = (k: string): string | undefined => str(flags[k])
         const res = await client.call<{ handled: boolean; detail: string }>('event.stopFailure', {
-          sessionId: typeof flags.session === 'string' && flags.session ? flags.session : process.env.ORCA_AGENT_SESSION_ID,
-          terminalId: typeof flags.terminal === 'string' && flags.terminal ? flags.terminal : undefined,
-          workspaceId: typeof flags.workspace === 'string' && flags.workspace ? flags.workspace : undefined,
-          error: typeof flags.error === 'string' && flags.error ? flags.error : 'rate_limit'
+          sessionId: flag('session') ?? str(piped.session_id) ?? str(piped.sessionId) ?? str(process.env.ORCA_AGENT_SESSION_ID),
+          terminalId: flag('terminal') ?? str(piped.terminal_id) ?? str(piped.terminalId),
+          workspaceId: flag('workspace') ?? str(piped.workspace_id) ?? str(piped.workspaceId),
+          cwd: flag('cwd') ?? str(piped.cwd),
+          error: flag('error') ?? str(piped.error) ?? str(piped.reason) ?? str(piped.error_details) ?? 'rate_limit'
         })
         return ok(res.detail, res)
       }

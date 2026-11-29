@@ -282,3 +282,13 @@ test('Codex direct check: reads the saved sign-in and never renews it; an expire
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('parseAntigravityQuota: a full Claude/GPT 5h bucket does not make the Gemini session window look exhausted', () => {
+  const resetTime = '2026-11-24T12:00:00Z'
+  const quota = parseAntigravityQuota({ groups: [{ buckets: [
+    { bucketId: 'gemini-5h', remainingFraction: 0.9, resetTime },
+    { bucketId: '3p-5h', remainingFraction: 0, resetTime }
+  ] }] }, 1000)
+  assert.equal(quota.session?.usedPercent, 10)
+  assert.equal(quota.model?.usedPercent, 100)
+})

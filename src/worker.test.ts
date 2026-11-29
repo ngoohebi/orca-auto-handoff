@@ -71,6 +71,7 @@ function world(options: {
   /** While it returns true, Orca cannot list agents (`agents.list` fails); it is given the call's
    *  parameters, so a test can fail the listing of one workspace only. */
   agentsListFails?: (params?: { workspaceId?: string }) => boolean
+  claudeTerminals?: string[]
   /** Unsent text Orca reports apart from the screen lines (`orca terminal read` → `draft`), by
    *  terminal; read on every look, so a test can change it. `'!'` makes that read fail, `'?'` makes
    *  it come back without an answer. No entry is Orca answering that the box is empty. */
@@ -181,6 +182,10 @@ function world(options: {
       if (text === '?') return undefined
       return text ?? ''
     },
+    ...(options.claudeTerminals ? {
+      claudeTerminals: async () => options.claudeTerminals!.map((terminalId) => ({ terminalId, workspaceId: 'w1' })),
+      terminalScreen: async (terminalId: string) => ({ lines: options.tails[terminalId] ?? [], truncated: false })
+    } : {}),
     async sendText(terminalId, text) {
       cliCalls.push(`send ${terminalId}`)
       if (options.failSend?.()) throw new Error('orca terminal send: terminal_not_found')
@@ -249,8 +254,10 @@ function world(options: {
       },
       'agent.launch': ({ agent, prompt }: { agent: string; prompt?: string }) => {
         tooLong('agent.launch prompt', prompt, 4096)
-        act('launch', { agent })
-        return { terminalId: spawn(agent) }
+        const id = spawn(agent)
+        act('launch', { agent, terminalId: id })
+        if (prompt) options.tails[id] = [...(options.tails[id] ?? []), ...prompt.split('\n')]
+        return { terminalId: id }
       },
       'terminal.sendText': ({ terminalId, text, enter }: { terminalId: string; text: string; enter?: boolean }) => {
         if (options.refuseHostSend) throw Object.assign(new Error('terminal is outside the active worktree'), { code: 'action_failed' })
@@ -325,6 +332,47 @@ const statusEvent = (terminalId: string, state: 'done' | 'waiting' = 'done', sta
   state,
   receivedAt: stamp,
   mainAgent: { state, stateStartedAt: stamp }
+})
+
+test('Claude auto-continue limit is handed off once even without a status event', async () => {
+  const terminals = ['t1']
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'working', sessionId: 's1' }],
+    claudeTerminals: terminals,
+    tails: { t1: fx.CLAUDE_AUTO_CONTINUE_LIMIT },
+    redraw: true,
+    settings: { active_terminal: 'now' }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  w.panes[0]!.state = 'waiting'
+  await w.rotator.tick()
+  terminals.splice(0, 1, 't2')
+  await w.rotator.tick()
+  assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'claude', sessionId: 's1' }])
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  await worker.deactivate()
+})
+
+test('a Claude terminal with no verified session is reported once and can be recovered when Orca identifies it', async () => {
+  const w = world({
+    panes: [],
+    claudeTerminals: ['t1'],
+    tails: { t1: fx.CLAUDE_AUTO_CONTINUE_LIMIT },
+    settings: { active_terminal: 'now' }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  await w.rotator.tick()
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(w.host.callsOf('agent.launch').length, 0)
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(w.host.callsOf('notifications.show').filter((note) => /session ID unavailable/.test((note as { body?: string }).body ?? '')).length, 1)
+  w.panes.push({ terminalId: 't1', agent: 'claude', state: 'waiting', sessionId: 's1' })
+  await w.rotator.tick()
+  assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'claude', sessionId: 's1' }])
+  await worker.deactivate()
 })
 
 test('live (Orca 1.4.263): a background pane listed without its terminal id is found by its session id', async () => {
@@ -1420,6 +1468,37 @@ test('the agent in the active terminal tab wins over the most recently changed o
   assert.equal((await worker.request('rotator.snapshot', {})).focused, 'codex')
 })
 
+test('the session on screen marks the account it runs on as in use, apart from where new sessions start', async () => {
+  const options: Parameters<typeof world>[0] = {
+    panes: [
+      { terminalId: 't1', agent: 'claude', state: 'waiting', stateStartedAt: 10 },
+      { terminalId: 't2', agent: 'codex', state: 'waiting', stateStartedAt: 20 },
+      { terminalId: 't3', agent: 'claude', state: 'waiting', stateStartedAt: 5 }
+    ],
+    tails: {},
+    activeTerminals: ['t1'],
+    // t1 started on c2 before new sessions moved to c1; t3 started before the plugin knew.
+    state: { paneSeat: { t1: 'claude:c2' } }
+  }
+  const w = world(options)
+  const worker = await w.mount()
+  await worker.request('rotator.focus', {})
+  let snap = await worker.request('rotator.snapshot', {})
+  const claude = (s: typeof snap) => Object.fromEntries(s.seats.filter((x) => x.provider === 'claude').map((x) => [x.key, { active: !!x.active, inUse: !!x.inUse }]))
+  assert.deepEqual(claude(snap), { 'claude:c1': { active: true, inUse: false }, 'claude:c2': { active: false, inUse: true }, 'claude:c3': { active: false, inUse: false } })
+  // A pane whose account is not known is never assumed to be on the selected one.
+  options.activeTerminals = ['t3']
+  await worker.request('rotator.focus', {})
+  snap = await worker.request('rotator.snapshot', {})
+  assert.equal(snap.seats.some((x) => x.inUse), false)
+  // Another service's pane on screen: no Claude account is marked in use.
+  options.activeTerminals = ['t2']
+  await worker.request('rotator.focus', {})
+  snap = await worker.request('rotator.snapshot', {})
+  assert.equal(snap.seats.filter((x) => x.provider === 'claude').some((x) => x.inUse), false)
+  await worker.deactivate()
+})
+
 test('focus reads never overlap: the panel poll, the tick and an event share one terminal listing, and a read asked for meanwhile runs after it', async () => {
   let running = 0
   let most = 0
@@ -1522,6 +1601,28 @@ test('manual switch: the pane in the current tab moves at once when it is betwee
   const state = w.host.data().storage.state as RotatorState
   assert.equal(state.paneSeat.t2, 'claude:c2')
   assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'manual', result: 'resumed', from: 'claude:c1', to: 'claude:c2' })
+  await worker.deactivate()
+})
+
+test('manual switch: the session on screen can be handed off to the account new sessions already start on, without selecting it again', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: [] },
+    claudeUsage: { session: 5, weekly: 5 },
+    activeTerminals: ['t1'],
+    // t1 started on c2; new sessions have since moved to c1.
+    state: { paneSeat: { t1: 'claude:c2' } }
+  })
+  const worker = await w.mount()
+  const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c1' })
+  assert.match(message, /this session was handed off/)
+  assert.deepEqual(w.cliCalls.filter((c) => c.startsWith('select')), [])
+  assert.deepEqual(w.host.callsOf('terminal.close').map((c: any) => c.terminalId), ['t1'])
+  const state = w.host.data().storage.state as RotatorState
+  assert.equal(state.paneSeat.t2, 'claude:c1')
+  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'manual', from: 'claude:c2', to: 'claude:c1' })
+  // Now on c1 itself: nothing left to hand off.
+  assert.match((await worker.request('rotator.switchTo', { seatKey: 'claude:c1' })).message, /already start on/)
   await worker.deactivate()
 })
 
@@ -5894,6 +5995,9 @@ function checkActs(w: ReturnType<typeof world>, restore: boolean, where: string)
   assert.ok(JSON.stringify(w.host.data().storage.state ?? null).length * 3 <= 256 * 1024, `${where}: the stored state is too large for Orca's storage`)
   assert.ok(JSON.stringify(w.rotator.snapshot()).length * 3 <= 64 * 1024, `${where}: the snapshot is too large for a panel message`)
   w.acts.forEach((a, i) => {
+    // Cleaning up an unplaced background terminal that this hand-off just launched (because the
+    // old session became busy or hand-off was paused while booting) never closes a user session.
+    if (a.kind === 'close' && w.acts[i - 1]?.kind === 'launch' && w.acts[i - 1]?.terminalId === a.terminalId) return
     // Pause, and a service's Automatic hand-off off, stop every automatic action.
     assert.equal(a.paused, false, says(a, 'acted while paused'))
     assert.equal(a.serviceOn, true, says(a, 'acted for a service whose automatic hand-off is off'))
@@ -7613,5 +7717,474 @@ test('paired server usage is cached across errors and projected past reset witho
   const c1Proj = projected.seats.find((s) => s.key === 'claude:c1')!.usage
   assert.equal(c1Proj.source, 'projected')
   assert.deepEqual(c1Proj.session, { usedPercent: 0, resetsAt: null, reset: true })
+  await worker.deactivate()
+})
+
+function antigravityAccounts(activeId: string) {
+  const base = fx.accountList() as Record<string, any>
+  base.antigravity = {
+    accounts: [
+      { id: 'agy-1', email: 'one@example.test', label: 'one@example.test' },
+      { id: 'agy-2', email: 'two@example.test', label: 'two@example.test' }
+    ],
+    activeAccountId: activeId
+  }
+  return base
+}
+
+test('Antigravity early hand-off waits for agy sign-in, sends the dropped summary, and closes the old pane only after', async () => {
+  let active = 'agy-1'
+  let reads = 0
+  const events: string[] = []
+  const typed: { terminalId: string; text: string }[] = []
+  const panes: any[] = [{ terminalId: 't1', agent: 'antigravity', state: 'waiting', title: 'theme work' }]
+  const cli: Cli = {
+    async listAccounts() { return antigravityAccounts(active) },
+    async select(_provider, id) { active = id; events.push(`select:${id}`) },
+    async closeTerminal(id) { events.push(`close-cli:${id}`) },
+    async sendText(id, text) { typed.push({ terminalId: id, text }); events.push(`type-cli:${id}`) },
+    async git() { return '' },
+    async activeTerminals() { return panes.map((p) => p.terminalId) },
+    async visibleTerminals() { return panes.map((p) => p.terminalId) },
+    async draft() { return '' }
+  }
+  const host = mockHost({
+    settings: {},
+    storage: {},
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'feat/theme', hostId: 'local' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'feat/theme', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
+      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
+      'terminal.read': ({ terminalId }: { terminalId: string }) => {
+        if (terminalId === 't1') return { lines: ['Finished updating CSS variables.', '> '], truncated: false }
+        reads++
+        // First two reads: agy is still signing in after the account switch.
+        if (reads <= 2) {
+          return {
+            lines: [
+              "agy '--dangerously-skip-permissions'",
+              'Welcome to the Antigravity CLI. You are currently not signed in.',
+              '⣷  Signing in...'
+            ],
+            truncated: false
+          }
+        }
+        // Signed in and showing the empty composer prompt (Orca dropped the launch prompt).
+        return {
+          lines: [
+            "agy '--dangerously-skip-permissions'",
+            'Antigravity CLI 1.5.15',
+            'two@example.test (Google AI Pro)',
+            '────────────────────────────────────────',
+            '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
+          ],
+          truncated: false
+        }
+      },
+      'agent.launch': ({ agent }: { agent: string }) => {
+        events.push(`launch:${agent}`)
+        panes.push({ terminalId: 't2', agent: 'antigravity', state: 'waiting' })
+        return { terminalId: 't2' }
+      },
+      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => {
+        typed.push({ terminalId, text })
+        events.push(`type:${terminalId}`)
+        return { accepted: true }
+      },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        events.push(`close:${terminalId}`)
+        const idx = panes.findIndex((p) => p.terminalId === terminalId)
+        if (idx >= 0) panes.splice(idx, 1)
+        return { closed: true }
+      },
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(
+    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
+    { host }
+  )
+  const res = await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  assert.match(res.message, /handed off/i)
+  // Multi-line summary: pasted bracketed, then Enter on its own.
+  assert.equal(typed.length, 2)
+  assert.equal(typed[0]!.terminalId, 't2')
+  assert.match(typed[0]!.text, /^\u001b\[200~You are taking over a coding session that Antigravity was running in this workspace\./)
+  assert.match(typed[0]!.text, /Finished updating CSS variables\./)
+  assert.match(typed[0]!.text, /\u001b\[201~$/)
+  assert.deepEqual(typed[1], { terminalId: 't2', text: '\r' })
+  // Order guarantee: launch -> type fallback prompt into t2 -> close old t1.
+  assert.deepEqual(events, ['select:agy-2', 'launch:antigravity', 'type:t2', 'type:t2', 'close:t1'])
+  await worker.deactivate()
+})
+
+test('Antigravity early hand-off does not send a duplicate prompt when Orca already delivered it', async () => {
+  let active = 'agy-1'
+  const typed: { terminalId: string; text: string }[] = []
+  const panes: any[] = [{ terminalId: 't1', agent: 'antigravity', state: 'waiting' }]
+  const cli: Cli = {
+    async listAccounts() { return antigravityAccounts(active) },
+    async select(_provider, id) { active = id },
+    async closeTerminal() {},
+    async sendText(id, text) { typed.push({ terminalId: id, text }) },
+    async git() { return '' },
+    async activeTerminals() { return panes.map((p) => p.terminalId) },
+    async visibleTerminals() { return panes.map((p) => p.terminalId) },
+    async draft() { return '' }
+  }
+  const host = mockHost({
+    settings: {},
+    storage: {},
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
+      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
+      'terminal.read': ({ terminalId }: { terminalId: string }) =>
+        terminalId === 't1'
+          ? { lines: ['Done.', '> '], truncated: false }
+          : { lines: ['You are taking over a coding session that Antigravity was running in this workspace.'], truncated: false },
+      'agent.launch': () => {
+        panes.push({ terminalId: 't2', agent: 'antigravity', state: 'working' })
+        return { terminalId: 't2' }
+      },
+      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => {
+        typed.push({ terminalId, text })
+        return { accepted: true }
+      },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        const idx = panes.findIndex((p) => p.terminalId === terminalId)
+        if (idx >= 0) panes.splice(idx, 1)
+        return { closed: true }
+      },
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(
+    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
+    { host }
+  )
+  const res = await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  assert.match(res.message, /handed off/i)
+  assert.equal(typed.length, 0)
+  assert.deepEqual(panes.map((p) => p.terminalId), ['t2'])
+  await worker.deactivate()
+})
+
+test('Antigravity early hand-off keeps the old pane open if the new agy session never finishes signing in', async () => {
+  let active = 'agy-1'
+  const closed: string[] = []
+  const panes: any[] = [{ terminalId: 't1', agent: 'antigravity', state: 'waiting' }]
+  const cli: Cli = {
+    async listAccounts() { return antigravityAccounts(active) },
+    async select(_provider, id) { active = id },
+    async closeTerminal(id) { closed.push(id) },
+    async sendText() {},
+    async git() { return '' },
+    async activeTerminals() { return panes.map((p) => p.terminalId) },
+    async visibleTerminals() { return panes.map((p) => p.terminalId) },
+    async draft() { return '' }
+  }
+  const host = mockHost({
+    settings: {},
+    storage: {},
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
+      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
+      'terminal.read': ({ terminalId }: { terminalId: string }) =>
+        terminalId === 't1'
+          ? { lines: ['Work in progress.', '> '], truncated: false }
+          : { lines: ['Welcome to the Antigravity CLI. You are currently not signed in.', '⣷  Signing in...'], truncated: false },
+      'agent.launch': () => {
+        panes.push({ terminalId: 't2', agent: 'antigravity', state: 'waiting' })
+        return { terminalId: 't2' }
+      },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        closed.push(terminalId)
+        return { closed: true }
+      },
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(
+    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
+    { host }
+  )
+  await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  assert.deepEqual(closed, ['t2'], 'stuck new agy terminal should be cleaned up while keeping old pane t1 open')
+  assert.equal(panes.some((p) => p.terminalId === 't1'), true)
+  await worker.deactivate()
+})
+
+test('OpenCode summary hand-off also verifies readiness and sends a dropped prompt before closing the old pane', async () => {
+  let active = 'oc-1'
+  let reads = 0
+  const events: string[] = []
+  const typed: { terminalId: string; text: string }[] = []
+  const panes: any[] = [{ terminalId: 't1', agent: 'opencode', state: 'waiting', title: 'refactor' }]
+  const opencodeAccounts = (activeId: string) => {
+    const base = fx.accountList() as Record<string, any>
+    base.opencode = {
+      accounts: [
+        { id: 'oc-1', email: 'oc1@example.test', label: 'oc1@example.test' },
+        { id: 'oc-2', email: 'oc2@example.test', label: 'oc2@example.test' }
+      ],
+      activeAccountId: activeId
+    }
+    return base
+  }
+  const cli: Cli = {
+    async listAccounts() { return opencodeAccounts(active) },
+    async select(_provider, id) { active = id; events.push(`select:${id}`) },
+    async closeTerminal(id) { events.push(`close-cli:${id}`) },
+    async sendText(id, text) { typed.push({ terminalId: id, text }); events.push(`type-cli:${id}`) },
+    async git() { return '' },
+    async activeTerminals() { return panes.map((p) => p.terminalId) },
+    async visibleTerminals() { return panes.map((p) => p.terminalId) },
+    async draft() { return '' }
+  }
+  const host = mockHost({
+    settings: {},
+    storage: {},
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
+      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
+      'terminal.read': ({ terminalId }: { terminalId: string }) => {
+        if (terminalId === 't1') return { lines: ['Refactored module.', '> '], truncated: false }
+        reads++
+        if (reads === 1) return { lines: ['Authenticating...'], truncated: false }
+        return { lines: ['OpenCode ready', '❯ '], truncated: false }
+      },
+      'agent.launch': ({ agent }: { agent: string }) => {
+        events.push(`launch:${agent}`)
+        panes.push({ terminalId: 't2', agent: 'opencode', state: 'waiting' })
+        return { terminalId: 't2' }
+      },
+      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => {
+        typed.push({ terminalId, text })
+        events.push(`type:${terminalId}`)
+        return { accepted: true }
+      },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        events.push(`close:${terminalId}`)
+        const idx = panes.findIndex((p) => p.terminalId === terminalId)
+        if (idx >= 0) panes.splice(idx, 1)
+        return { closed: true }
+      },
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(
+    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
+    { host }
+  )
+  const res = await worker.request('rotator.switchTo', { seatKey: 'opencode:oc-2' })
+  assert.match(res.message, /handed off/i)
+  // Multi-line summary: pasted bracketed, then Enter on its own.
+  assert.equal(typed.length, 2)
+  assert.match(typed[0]!.text, /^\u001b\[200~You are taking over a coding session that OpenCode was running in this workspace\./)
+  assert.equal(typed[1]!.text, '\r')
+  assert.deepEqual(events, ['select:oc-2', 'launch:opencode', 'type:t2', 'type:t2', 'close:t1'])
+  await worker.deactivate()
+})
+
+test('summary hand-off blocked by an input choice surfaces the new terminal, waits for the answer, then delivers the prompt', async () => {
+  let active = 'agy-1'
+  let polls = 0
+  const events: string[] = []
+  const focused: string[] = []
+  const notifications: string[] = []
+  const typed: { terminalId: string; text: string }[] = []
+  const panes: any[] = [{ terminalId: 't1', agent: 'antigravity', state: 'waiting' }]
+  const cli: Cli = {
+    async listAccounts() { return antigravityAccounts(active) },
+    async select(_provider, id) { active = id; events.push(`select:${id}`) },
+    async closeTerminal(id) { events.push(`close-cli:${id}`) },
+    async focusTerminal(id) { focused.push(id); events.push(`focus:${id}`) },
+    async sendText(id, text) { typed.push({ terminalId: id, text }); events.push(`type-cli:${id}`) },
+    async git() { return '' },
+    async activeTerminals() { return panes.map((p) => p.terminalId) },
+    async visibleTerminals() { return panes.map((p) => p.terminalId) },
+    async draft() { return '' }
+  }
+  const host = mockHost({
+    settings: {},
+    storage: {},
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
+      'agents.list': () => {
+        const t2 = panes.find((p) => p.terminalId === 't2')
+        if (t2) {
+          polls++
+          // First 2 polls: blocked on workspace trust prompt; then user answers and it becomes waiting.
+          t2.state = polls <= 2 ? 'blocked' : 'waiting'
+        }
+        return { agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }
+      },
+      'terminal.read': ({ terminalId }: { terminalId: string }) => {
+        if (terminalId === 't1') return { lines: ['Done.', '> '], truncated: false }
+        if (polls <= 2) return { lines: ['Do you trust the files in this folder?', 'Press t to trust'], truncated: false }
+        return { lines: ['Antigravity CLI 1.5.15', '> '], truncated: false }
+      },
+      'agent.launch': ({ agent }: { agent: string }) => {
+        events.push(`launch:${agent}`)
+        panes.push({ terminalId: 't2', agent: 'antigravity', state: 'blocked' })
+        return { terminalId: 't2' }
+      },
+      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => {
+        typed.push({ terminalId, text })
+        events.push(`type:${terminalId}`)
+        return { accepted: true }
+      },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        events.push(`close:${terminalId}`)
+        const idx = panes.findIndex((p) => p.terminalId === terminalId)
+        if (idx >= 0) panes.splice(idx, 1)
+        return { closed: true }
+      },
+      'notifications.show': ({ body }: { body: string }) => {
+        notifications.push(body)
+        return { delivered: true }
+      },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(
+    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
+    { host }
+  )
+  const res = await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  assert.match(res.message, /handed off/i)
+  assert.equal(focused[0], 't2', 'blocked new terminal must be surfaced into a tab immediately')
+  assert.ok(notifications.some((n) => /waiting on an input choice/i.test(n)))
+  // Multi-line summary: pasted bracketed, then Enter on its own.
+  assert.equal(typed.length, 2)
+  assert.deepEqual(events, ['select:agy-2', 'launch:antigravity', 'focus:t2', 'type:t2', 'type:t2', 'close:t1'])
+  await worker.deactivate()
+})
+
+test('summary hand-off stuck on an unclassified input choice never types into it, keeps the old pane open, and does not cool the target account', async () => {
+  let active = 'agy-1'
+  const closed: string[] = []
+  const typed: { terminalId: string; text: string }[] = []
+  const focused: string[] = []
+  const panes: any[] = [{ terminalId: 't1', agent: 'antigravity', state: 'waiting' }]
+  const cli: Cli = {
+    async listAccounts() { return antigravityAccounts(active) },
+    async select(_provider, id) { active = id },
+    async closeTerminal(id) { closed.push(id) },
+    async focusTerminal(id) { focused.push(id) },
+    async sendText(id, text) { typed.push({ terminalId: id, text }) },
+    async git() { return '' },
+    async activeTerminals() { return panes.map((p) => p.terminalId) },
+    async visibleTerminals() { return panes.map((p) => p.terminalId) },
+    async draft() { return '' }
+  }
+  const host = mockHost({
+    settings: {},
+    storage: {},
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
+      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
+      'terminal.read': ({ terminalId }: { terminalId: string }) =>
+        terminalId === 't1'
+          ? { lines: ['Work in progress.', '> '], truncated: false }
+          : { lines: ['Do you trust the files in this folder?', 'Enter to confirm'], truncated: false },
+      'agent.launch': () => {
+        // Orca misclassified the choice menu as `waiting`.
+        panes.push({ terminalId: 't2', agent: 'antigravity', state: 'waiting' })
+        return { terminalId: 't2' }
+      },
+      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => {
+        typed.push({ terminalId, text })
+        return { accepted: true }
+      },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        closed.push(terminalId)
+        return { closed: true }
+      },
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(
+    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
+    { host }
+  )
+  const res = await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  assert.match(res.message, /input choice/i)
+  assert.deepEqual(typed, [], 'must never type the hand-off summary into an input choice menu')
+  assert.deepEqual(closed, [], 'must keep both the old pane and the surfaced new pane open')
+  assert.deepEqual(focused, ['t2'])
+  const state = host.data().storage.state as RotatorState | undefined
+  assert.equal(state?.health?.['antigravity:agy-2']?.cooldownUntil, undefined, 'healthy target account must not be cooled down')
+  await worker.deactivate()
+})
+
+test('Claude resume blocked by an input choice exits waitReady immediately, skips autoMessage, keeps unsent draft in History, and notifies', async () => {
+  let active = 'c1'
+  let sleeps = 0
+  const typed: { terminalId: string; text: string }[] = []
+  const notifications: string[] = []
+  const panes: any[] = [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }]
+  const cli: Cli = {
+    async listAccounts() { return fx.accountList({ claudeActive: active }) },
+    async select(_provider, id) { active = id },
+    async closeTerminal() {},
+    async sendText(id, text) { typed.push({ terminalId: id, text }) },
+    async typeText(id, text) { typed.push({ terminalId: id, text }) },
+    async git() { return '' },
+    async activeTerminals() { return [] },
+    async visibleTerminals() { return [] },
+    async draft(id) { return id === 't1' ? 'keep this draft' : '' }
+  }
+  const host = mockHost({
+    settings: {},
+    storage: {},
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] }),
+      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
+      'terminal.read': ({ terminalId }: { terminalId: string }) =>
+        terminalId === 't1'
+          ? { lines: [...fx.CLAUDE_SESSION_LIMIT, '❯ keep this draft'], truncated: false }
+          : { lines: ['Select login method:', 'Claude account with subscription'], truncated: false },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => {
+        const idx = panes.findIndex((p) => p.terminalId === terminalId)
+        if (idx >= 0) panes.splice(idx, 1)
+        return { closed: true }
+      },
+      'agent.resume': ({ sessionId }: { sessionId: string }) => {
+        panes.push({ terminalId: 't2', agent: 'claude', state: 'blocked', sessionId })
+        return { terminalId: 't2', started: true }
+      },
+      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => {
+        typed.push({ terminalId, text })
+        return { accepted: true }
+      },
+      'notifications.show': ({ body }: { body: string }) => {
+        notifications.push(body)
+        return { delivered: true }
+      },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(
+    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => { sleeps++ } }, { tick: false }) } },
+    { host }
+  )
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.ok(sleeps < 10, `waitReady should exit immediately on blocked state instead of 60 sleeps (got ${sleeps})`)
+  assert.deepEqual(typed, [], 'must not type Continue. or paste draft into a blocked choice prompt')
+  assert.ok(notifications.some((n) => /waiting on an input choice/i.test(n)))
+  const state = host.data().storage.state as RotatorState
+  assert.equal(state.history.at(-1)?.unsent, 'keep this draft')
   await worker.deactivate()
 })

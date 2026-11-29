@@ -1,9 +1,10 @@
 // File-backed persistence for `oahd` under `~/.orca/oah/` (or `OAH_HOME` for tests/isolation).
 // Atomic writes (temp + rename) with 0700 directory and 0600 file permissions.
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { ALL_SETTINGS, checked, settingValues, type SettingValues } from '../core/settings.ts'
+import { DATA_DIR, LIVE_DIR } from '../core/statusline.ts'
 import { DEFAULT_CONFIG, PROVIDERS, type Config, type RotatorState } from '../core/types.ts'
 import type { UsageCache } from '../core/usage-cache.ts'
 import type { UsageSamples } from '../core/usage-history.ts'
@@ -26,6 +27,24 @@ export function pidPathFor(home: string): string {
 
 export function logPathFor(home: string): string {
   return join(home, 'oahd.log')
+}
+
+/** Caps `oahd.log` at `maxBytes` (default 2 MB), retaining the newest half on a line boundary. */
+export function rotateLogIfNeeded(logPath: string, maxBytes = 2 * 1024 * 1024): void {
+  try {
+    if (!existsSync(logPath)) return
+    const st = statSync(logPath)
+    if (st.size <= maxBytes) return
+    const text = readFileSync(logPath, 'utf8')
+    const keepFrom = Math.max(0, text.length - Math.floor(maxBytes / 2))
+    const nl = text.indexOf('\n', keepFrom)
+    const slice = text.slice(nl >= 0 && nl + 1 < text.length ? nl + 1 : keepFrom)
+    const tmp = `${logPath}.${process.pid}.tmp`
+    writeFileSync(tmp, slice, { mode: FILE_MODE, encoding: 'utf8' })
+    renameSync(tmp, logPath)
+  } catch {
+    // Best-effort log rotation.
+  }
 }
 
 /** Converts raw stored settings (from `config.json`) into the engine's `Config`. */
@@ -84,15 +103,19 @@ export class FileStore {
   readonly usagePath: string
   readonly samplesPath: string
   readonly liveDir: string
+  /** Legacy/shared statusline live directory (`~/.orca/account-rotator/live`) written by `claude-statusline.sh`. */
+  readonly fallbackLiveDir: string | null
   private rawConfig: Record<string, unknown> | null = null
 
-  constructor(home: string = resolveOahHome()) {
+  constructor(home: string = resolveOahHome(), fallbackLiveDir?: string | null) {
     this.home = home
     this.configPath = join(home, 'config.json')
     this.statePath = join(home, 'state.json')
     this.usagePath = join(home, 'usage.json')
     this.samplesPath = join(home, 'samples.json')
     this.liveDir = join(home, 'live')
+    const defaultHome = join(homedir(), '.orca', 'oah')
+    this.fallbackLiveDir = fallbackLiveDir !== undefined ? fallbackLiveDir : home === defaultHome ? join(homedir(), DATA_DIR, LIVE_DIR) : null
   }
 
   ensureDir(): void {
@@ -265,9 +288,27 @@ export class FileStore {
   }
 
   readLive(fileName: string): string | null {
+    const candidates = [
+      join(this.liveDir, fileName),
+      ...(this.fallbackLiveDir ? [join(this.fallbackLiveDir, fileName)] : [])
+    ]
+    let bestPath: string | null = null
+    let bestMtime = -1
+    for (const full of candidates) {
+      try {
+        if (!existsSync(full)) continue
+        const mtime = statSync(full).mtimeMs
+        if (mtime > bestMtime) {
+          bestMtime = mtime
+          bestPath = full
+        }
+      } catch {
+        // Ignore unreadable candidate.
+      }
+    }
+    if (!bestPath) return null
     try {
-      const full = join(this.liveDir, fileName)
-      return existsSync(full) ? readFileSync(full, 'utf8') : null
+      return readFileSync(bestPath, 'utf8')
     } catch {
       return null
     }

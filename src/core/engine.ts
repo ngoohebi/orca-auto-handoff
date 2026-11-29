@@ -1,6 +1,6 @@
 // The rotator: reacts to agent status, classifies the terminal tail, and swaps seats.
 // Every side effect goes through Deps so tests run it with a fake host, CLI and clock.
-import { ADAPTERS, CHROME, classify, countCopies, draftOf, isClaudeHint, parseModelFallback } from './adapters.ts'
+import { ADAPTERS, CHROME, classify, classifyClaudeScreenLimit, countCopies, draftOf, isClaudeHint, parseModelFallback } from './adapters.ts'
 import { parseAccounts, type AccountView } from './accounts.ts'
 import { HELD_WORDS, PROVIDER_NAME, clockWords, displayLabels, whyMove } from './labels.ts'
 import { parseLive } from './live-usage.ts'
@@ -56,6 +56,7 @@ import {
 } from './types.ts'
 
 export type HostLike = { call(method: string, params?: unknown): Promise<any> }
+export type TerminalScreen = { lines: string[]; truncated: boolean }
 
 export type Cli = {
   /** `orca account list --json` (or RuntimeClient `accounts.list`) → its `result`. */
@@ -77,6 +78,9 @@ export type Cli = {
    *  the other panes of a split tab too. They are in front of the user as much as the pane with
    *  the cursor, so they get the care of the session on screen. */
   visibleTerminals?(server?: string): Promise<string[]>
+  /** Live Claude panes also appear here when Orca has no agent status for them yet. */
+  claudeTerminals?(server?: string): Promise<{ terminalId: string; workspaceId: string }[]>
+  terminalScreen?(terminalId: string, server?: string): Promise<TerminalScreen | null>
   /** Resolves a workspace's host (`runtime:<env>` or `local`) from the desktop's paired-server
    *  catalog when local `workspace.list` / `project.list` does not carry the paired server's rows. */
   workspaceServer?(workspaceId?: string): Promise<string | undefined>
@@ -122,6 +126,7 @@ export type PaneInfo = {
   agentId?: string
   sessionId?: string
   title?: string
+  task?: string
   /** Remote Orca server (`environmentId` from `runtime:<environmentId>`) when the workspace is not on `local`. */
   server?: string
   /** Direct SSH target (`ssh:<target>`) the workspace runs on. Agents there use that machine's
@@ -212,13 +217,17 @@ function minutesWords(ms: number): string {
   return `${minutes} min`
 }
 
-/** A new cooldown for a seat: strikes that still count are kept, everything else starts over. */
-function cooled(prev: SeatHealth | undefined, now: number, until: number, reason: string): SeatHealth {
+/** A new cooldown for a seat: strikes and failure streaks that still count are kept. */
+function cooled(prev: SeatHealth | undefined, now: number, until: number, reason: string, failed = false): SeatHealth {
   const next: SeatHealth = { cooldownUntil: until, reason: reason.slice(0, 200) }
   const strikes = strikesOf(prev, now)
   if (strikes > 0) {
     next.strikes = strikes
     next.strikeAt = prev!.strikeAt!
+  }
+  const failures = (prev?.consecutiveFailures ?? 0) + (failed ? 1 : 0)
+  if (failures > 0) {
+    next.consecutiveFailures = failures
   }
   return next
 }
@@ -403,6 +412,8 @@ export class Rotator {
   /** The panes shown on screen (the focused workspace's active tab), as the last focus read
    *  found them; undefined until one has, or when it could not say. */
   private shownNow: Set<string> | undefined
+  /** The agent pane shown in the focused workspace's active tab, as the last focus read found it. */
+  private onScreen: { terminalId: string; provider: Provider } | undefined
   /** The input box of each held active pane, as last read: a change is typing. */
   private boxes = new Map<string, string>()
   /** Each agent pane's last state, and when the plugin last typed into a pane: a turn that starts
@@ -1185,6 +1196,8 @@ export class Rotator {
     if (!h) return
     delete h.strikes
     delete h.strikeAt
+    delete h.consecutiveFailures
+    delete h.circuit
     if (Object.keys(h).length === 0) delete this.state.health[key]
   }
 
@@ -1309,6 +1322,24 @@ export class Rotator {
   private focusNext: Promise<boolean> | undefined
 
   private async readFocus(): Promise<boolean> {
+    const usedBefore = this.inUseKey()
+    const moved = await this.readFocusOnce()
+    return moved || this.inUseKey() !== usedBefore
+  }
+
+  /** The account the session on screen runs on, when the plugin knows it: recorded when the pane
+   *  was launched (`noteLaunch`) or handed off by the plugin. Never assumed from the account new
+   *  sessions start on, which can differ (a pane keeps the account it started on). */
+  inUseKey(): string | undefined {
+    const pane = this.onScreen
+    if (!pane) return undefined
+    const key = this.state.paneSeat[pane.terminalId]
+    if (!key || !key.startsWith(`${pane.provider}:`)) return undefined
+    const view = this.views.get(this.server ?? 'local')?.view ?? this.view
+    return view?.seats.some((s) => s.key === key) ? key : undefined
+  }
+
+  private async readFocusOnce(): Promise<boolean> {
     const nextServer = await this.currentServer()
     const serverMoved = nextServer !== this.server
     if (serverMoved) {
@@ -1341,8 +1372,13 @@ export class Rotator {
       const latest = [...candidates].sort((a: any, b: any) => (b.stateStartedAt ?? 0) - (a.stateStartedAt ?? 0))[0]
       const pick = inActiveTab ?? latest
       next = pick ? providerOf(pick.agent) ?? undefined : undefined
+      // The agent shown in the focused workspace; failing that, the one `focused` names.
+      const shown = (shownIds && candidates.find((a: any) => a.terminalId && shownIds.includes(a.terminalId))) || inActiveTab
+      const shownProvider = shown ? providerOf(shown.agent) : undefined
+      this.onScreen = shown && shownProvider ? { terminalId: shown.terminalId, provider: shownProvider } : undefined
     } catch {
       next = undefined
+      this.onScreen = undefined
     }
     if (next === this.focused) return serverMoved || sshMoved
     this.focused = next
@@ -1382,28 +1418,13 @@ export class Rotator {
     try {
       const pane = await this.describe(event)
       if (!pane) return
-      // Pinning: if the workspace or terminal is explicitly pinned to an account, skip automatic
-      // hand-off (it stays on its pinned account until unpinned).
+      // Pinning: if the workspace or terminal is explicitly pinned to an account, observe banners
+      // without acting on them (so unpinning later never reacts to stale banners).
       const cfg = await this.config()
       const pinned = cfg.pins?.[pane.terminalId] ?? cfg.pins?.[pane.workspaceId]
-      if (pinned) {
-        this.deps.log(`${pane.agent} ${pane.terminalId}: pinned to ${pinned}, skipping automatic hand-off`)
-        return
-      }
-      // Paused: still note which banners exist, so un-pausing never acts on stale ones.
-      await this.inspect(pane, this.state.paused, state === 'done')
-      // A clean turn end on a half-open seat closes its circuit breaker.
-      if (state === 'done') {
-        const seatKey = this.state.paneSeat[pane.terminalId]
-        if (seatKey) {
-          const h = this.healthOf(seatKey, pane.server)
-          if (h && circuitState(h, this.deps.now()) === 'half_open') {
-            h.circuit = 'closed'
-            h.consecutiveFailures = 0
-            await this.save()
-          }
-        }
-      }
+      if (pinned) this.deps.log(`${pane.agent} ${pane.terminalId}: pinned to ${pinned}, skipping automatic hand-off`)
+      // Paused or pinned: still note which banners exist, so un-pausing/unpinning never acts on stale ones.
+      await this.inspect(pane, this.state.paused || !!pinned, state === 'done')
     } catch (error) {
       this.deps.log(`status handling failed for ${terminalId}: ${String((error as Error)?.message ?? error)}`)
     } finally {
@@ -1436,6 +1457,7 @@ export class Rotator {
       if (sessionId) pane.sessionId = sessionId
       const title = row.title ?? event.title
       if (title) pane.title = title
+      if (typeof row.task === 'string' && row.task.trim()) pane.task = row.task.trim()
       // Where it runs decides whose accounts apply. When Orca cannot say (and never said), the
       // session is left alone: taken for one on this computer, a session on an SSH target or a
       // paired server would have this computer's account switched for it, and be closed.
@@ -1500,14 +1522,15 @@ export class Rotator {
     return pane.sessionId ? `session:${pane.sessionId}` : pane.terminalId
   }
 
-  async inspect(pane: PaneInfo, observeOnly = false, turnEnded = false): Promise<void> {
+  async inspect(pane: PaneInfo, observeOnly = false, turnEnded = false, screen?: TerminalScreen & { signal: Signal }): Promise<void> {
     const config = await this.config()
     this.noteConfig(config)
-    const { lines, truncated } = await this.deps.host.call('terminal.read', {
+    if (screen && (config.pins?.[pane.terminalId] || config.pins?.[pane.workspaceId])) return
+    const { lines, truncated } = screen ?? await this.deps.host.call('terminal.read', {
       terminalId: pane.terminalId,
       maxLines: 80
     })
-    const signal = classify(pane.agent, lines, this.deps.now())
+    const signal = screen?.signal ?? classify(pane.agent, lines, this.deps.now())
     const key = this.seenKey(pane)
     // A banner can only have scrolled away when the read window is full. A shorter read without
     // it is a resumed pane that has not redrawn its transcript yet (live: the redraw can come
@@ -1558,13 +1581,25 @@ export class Rotator {
       const at = this.locate(pane.terminalId, pane.agent, view)
       const seat = at.seat
       // A turn that finished without a limit on a seat the pane is known to run on: the seat
-      // works, so its strikes are over.
+      // works, so its strikes are over and any half-open circuit closes.
       if (turnEnded && seat && at.known) {
+        const storedKey = scopedKey(pane.server, seat.key)
         const h = this.healthOf(seat.key, pane.server)
+        let healed = false
         if (h && strikesOf(h, this.deps.now()) > 0 && this.deps.now() - (h.strikeAt ?? 0) >= STRIKE_SETTLE_MS) {
-          this.dropStrikes(scopedKey(pane.server, seat.key))
-          await this.save()
+          this.dropStrikes(storedKey)
+          healed = true
         }
+        const currentHealth = this.state.health[storedKey]
+        if (currentHealth && circuitState(currentHealth, this.deps.now()) === 'half_open') {
+          delete currentHealth.circuit
+          delete currentHealth.consecutiveFailures
+          if (!currentHealth.resetKnown && strikesOf(currentHealth, this.deps.now()) === 0 && !currentHealth.cooldownUntil) {
+            delete this.state.health[storedKey]
+          }
+          healed = true
+        }
+        if (healed) await this.save()
       }
       // The turn is over: leave an account that is at a limit, or (Smart) about to run out.
       if (seat && this.leaving(seat, pane.server, config, this.deps.now()).leave) {
@@ -1575,12 +1610,22 @@ export class Rotator {
       await this.switchBack(pane, lines)
       return
     }
+    if (pane.agent === 'claude' && !pane.sessionId && (signal.kind === 'rate_limit' || signal.kind === 'model_cap')) {
+      await this.reportUnverifiedClaudeLimit(pane.terminalId, signal)
+      return
+    }
     if (!this.isNew(key, signal)) {
       // A move that waits for unsent text to go: look again (the tick does the same).
       const held = this.state.waiting.find((w) => w.terminalId === pane.terminalId && w.draftAt)
       if (held) await this.wake(held)
       return
     }
+    const prevSeen: SeenSignal | undefined = this.state.seen[key]
+      ? {
+          ...this.state.seen[key]!,
+          ...(this.state.seen[key]!.earlier ? { earlier: this.state.seen[key]!.earlier!.map((e) => ({ ...e })) } : {})
+        }
+      : undefined
     this.remember(key, signal.fingerprint, signal.occurrences, signal.line)
     await this.save()
     this.deps.log(`${pane.agent} ${pane.terminalId}: ${signal.kind} — ${signal.line}`)
@@ -1588,20 +1633,57 @@ export class Rotator {
     switch (signal.kind) {
       case 'api_error':
         return this.retryApiError(pane, config, signal)
-      case 'model_cap':
+      case 'model_cap': {
         // Smart order: an account known to have room in that model's bucket, then the fallback
         // model on this account, then an account not known to be full in that bucket, then wait
         // (`swap` parks when every other account is full in it or unavailable).
         if (await this.modelRoomElsewhere(pane, signal, config)) {
-          return this.swap(pane, 'model_cap', lines, signal)
+          if ((await this.swap(pane, 'model_cap', lines, signal)) === 'busy') {
+            await this.deferBusyLimit(pane, key, prevSeen)
+          }
+          return
         }
-        if (await this.fallbackModel(pane, config, signal, lines)) return
-        return this.swap(pane, 'model_cap', lines, signal)
+        const fb = await this.fallbackModel(pane, config, signal, lines)
+        if (fb === 'busy') {
+          await this.deferBusyLimit(pane, key, prevSeen)
+          return
+        }
+        if (fb === 'handled') return
+        if ((await this.swap(pane, 'model_cap', lines, signal)) === 'busy') {
+          await this.deferBusyLimit(pane, key, prevSeen)
+        }
+        return
+      }
       case 'auth':
-        return this.swap(pane, 'auth', lines, signal)
+        if ((await this.swap(pane, 'auth', lines, signal)) === 'busy') {
+          await this.deferBusyLimit(pane, key, prevSeen)
+        }
+        return
       case 'rate_limit':
-        return this.swap(pane, 'rate_limit', lines, signal)
+        if ((await this.swap(pane, 'rate_limit', lines, signal)) === 'busy') {
+          await this.deferBusyLimit(pane, key, prevSeen)
+        }
+        return
     }
+  }
+
+  /** When a limit or model-cap action aborts because Orca still reports the pane mid-turn (for
+   *  instance while child subagents finish winding down right after the main turn stopped on a
+   *  limit), restore `seen` and queue a retry for the next tick so the banner is never dropped. */
+  private async deferBusyLimit(pane: PaneInfo, key: string, prevSeen: SeenSignal | undefined): Promise<void> {
+    if (prevSeen) this.state.seen[key] = prevSeen
+    else delete this.state.seen[key]
+    this.unplaced.delete(pane.terminalId)
+    this.unplaced.set(pane.terminalId, {
+      terminalId: pane.terminalId,
+      workspaceId: pane.workspaceId,
+      ...(pane.sessionId ? { sessionId: pane.sessionId } : {}),
+      ...(pane.title ? { title: pane.title } : {}),
+      state: 'done',
+      receivedAt: this.deps.now()
+    })
+    for (const id of [...this.unplaced.keys()].slice(0, Math.max(0, this.unplaced.size - 50))) this.unplaced.delete(id)
+    await this.save()
   }
 
   private async retryApiError(pane: PaneInfo, config: Config, signal: Signal): Promise<void> {
@@ -1674,32 +1756,32 @@ export class Rotator {
     return !!pickNext(chain, from?.key, this.healthOn(pane.server), config, now, { only })
   }
 
-  private async fallbackModel(pane: PaneInfo, config: Config, signal: Signal, lines: readonly string[]): Promise<boolean> {
+  private async fallbackModel(pane: PaneInfo, config: Config, signal: Signal, lines: readonly string[]): Promise<'handled' | 'busy' | 'none'> {
     const adapter = ADAPTERS[pane.agent]
     const models = (parseModelFallback(config.modelFallback)[pane.agent] ?? []).filter(
       (m) => !signal.model || !m.toLowerCase().includes(signal.model)
     )
     const step = this.state.modelStep[pane.terminalId] ?? 0
-    if (!adapter.modelSwitch || step >= models.length) return false
+    if (!adapter.modelSwitch || step >= models.length) return 'none'
     const model = models[step]!
     const box = await this.unsentText(pane.terminalId, pane.server, lines)
     if (box !== null) {
       // `/model …` and the first message would both send the user's unsent text.
       await this.leftForDraft(pane, 'model_cap', `the model was not switched to ${model}`, box === UNCHECKED)
-      return true
+      return 'handled'
     }
     // Looking for unsent text asks Orca (live: a CLI process), and Smart read the accounts before
     // that: a turn the user started meanwhile is not typed into. Its end is a new event, and the
     // fallback model is still there for it.
     if (await this.midTurn(pane)) {
       this.deps.log(`${pane.agent} ${pane.terminalId}: in the middle of a turn again, not switching the model`)
-      return true
+      return 'busy'
     }
     // Those reads took seconds too: pausing, or the service's switch, meanwhile stops this as it
     // stops a hand-off. Nothing is typed.
     if (!(await this.allowed(pane.agent))) {
       this.deps.log(`${pane.agent} ${pane.terminalId}: automatic hand-off was paused or turned off meanwhile, not switching the model`)
-      return true
+      return 'handled'
     }
     this.state.modelStep[pane.terminalId] = step + 1
     await this.type(pane.terminalId, adapter.modelSwitch(model), pane.server)
@@ -1708,7 +1790,7 @@ export class Rotator {
     this.record({ provider: pane.agent, terminalId: pane.terminalId, reason: 'model_cap', result: 'model', detail: `${signal.model ?? 'model'} capped → ${model}` })
     await this.save()
     this.publishNow()
-    return true
+    return 'handled'
   }
 
   /** A limit banner always cools the seat: until the banner's reset time, else Orca's, else a
@@ -1718,7 +1800,7 @@ export class Rotator {
     const now = this.deps.now()
     const stored = scopedKey(server, seat.key)
     const prev = this.state.health[stored]
-    const usageReset = [seat.usage.session, seat.usage.weekly]
+    const usageReset = [seat.usage.session, seat.usage.weekly, seat.usage.monthly]
       .filter((w) => w && w.usedPercent >= 100 && w.resetsAt && w.resetsAt > now)
       .map((w) => w!.resetsAt!)
     const realReset = signal.resetsAt ?? (usageReset.length ? Math.max(...usageReset) : undefined)
@@ -1735,7 +1817,7 @@ export class Rotator {
     }
     const strikes = strikesOf(prev, now) + (strike ? 1 : 0)
     const guess = reason === 'auth' ? 12 * 3_600_000 : strike ? blindCooldownMs(config, strikes) : config.defaultCooldownMinutes * 60_000
-    const next = cooled(prev, now, realReset ?? now + guess, text)
+    const next = cooled(prev, now, realReset ?? now + guess, text, reason === 'auth')
     if (strike) {
       next.strikes = strikes
       next.strikeAt = now
@@ -1749,9 +1831,14 @@ export class Rotator {
    *  resets. Once it is inactive Orca may report no usage for it, and it would look free again:
    *  with every seat used up the session would rotate (and be typed into) forever. */
   private async coolOverThreshold(seat: Seat, config: Config, now: number, server: string | undefined): Promise<void> {
-    if (!exhausted(seat, now)) return
+    if (!exhausted(seat, now, config)) return
     const stored = scopedKey(server, seat.key)
-    const resets = [seat.usage.session, seat.usage.weekly]
+    const resets = [
+      seat.usage.session,
+      seat.usage.weekly,
+      seat.usage.monthly,
+      ...(config.modelWindowPolicy === 'rotate' ? [seat.usage.model] : [])
+    ]
       .filter((w) => w && w.usedPercent >= 100 && w.resetsAt !== null && w.resetsAt > now)
       .map((w) => w!.resetsAt!)
     const until = Math.max(
@@ -1771,7 +1858,7 @@ export class Rotator {
     // Only Orca's live numbers can clear an account; remembered ones may be out of date, and a
     // pane's reading can come from a quieter pane of the same account.
     if (!u.known || (u.source !== undefined && u.source !== 'live') || u.origin === 'pane') return true
-    return Math.max(u.session?.usedPercent ?? 0, u.weekly?.usedPercent ?? 0, u.model?.usedPercent ?? 0) >= 90
+    return Math.max(u.session?.usedPercent ?? 0, u.weekly?.usedPercent ?? 0, u.monthly?.usedPercent ?? 0, u.model?.usedPercent ?? 0) >= 90
   }
 
   // ---- swapping ---------------------------------------------------------------------------
@@ -1786,8 +1873,8 @@ export class Rotator {
     return run
   }
 
-  async swap(pane: PaneInfo, reason: SwapReason, lines: string[], signal?: Signal): Promise<void> {
-    await this.withLock(pane.agent, async () => {
+  async swap(pane: PaneInfo, reason: SwapReason, lines: string[], signal?: Signal): Promise<'busy' | void> {
+    return this.withLock(pane.agent, async (): Promise<'busy' | void> => {
       // Anything could have changed while this waited for the lock.
       if (reason !== 'manual' && !(await this.allowed(pane.agent))) return
       const config = await this.config()
@@ -1807,7 +1894,7 @@ export class Rotator {
       }
       if (reason !== 'manual' && !advisory && turn === 'busy') {
         this.deps.log(`${pane.agent} ${pane.terminalId}: in the middle of a turn again, not moving it`)
-        return
+        return 'busy'
       }
       // Right after a move onto a seat without numbers, advice waits; only a real limit moves on.
       if (advisory && this.probation(pane.agent, this.deps.now(), pane.server)) return
@@ -1835,7 +1922,7 @@ export class Rotator {
       if (reason === 'threshold' && from) await this.coolOverThreshold(from, config, now, pane.server)
       const chain = buildChain(view.seats, pane.agent, config)
       const healthyActive =
-        preferActive && active && isEligible(active, this.healthOf(active.key, pane.server), now) ? active : null
+        preferActive && active && isEligible(active, this.healthOf(active.key, pane.server), now, config) ? active : null
       const context = ahead && config.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now) : undefined
       // The fresh reading may show the account is fine after all (its window reset since the
       // cached one): then there is nothing to leave.
@@ -1845,7 +1932,7 @@ export class Rotator {
       const pick = (restrict: ReadonlySet<string> | undefined) =>
         pickNext(chain, from?.key, this.healthOn(pane.server), config, now, {
           mode: reason === 'manual' ? 'manual' : advisory ? 'advisory' : 'hard',
-          sourceExhausted: !!from && exhausted(from, now),
+          sourceExhausted: !!from && exhausted(from, now, config),
           ...(context ? { smart: context } : {}),
           ...(ahead && advisory ? { avoid: this.avoided(pane.agent, view, pane.server, config, now) } : {}),
           ...(restrict ? { only: restrict } : {})
@@ -1912,7 +1999,7 @@ export class Rotator {
   private sourceReset(from: Seat, assessment: Assessment | undefined, advisory: boolean, now: number, server: string | undefined): number | null {
     if (advisory) {
       const win = assessment?.low?.window
-      const window = win === 's' ? from.usage.session : win === 'w' ? from.usage.weekly : win === 'm' ? from.usage.model : undefined
+      const window = win === 's' ? from.usage.session : win === 'w' ? from.usage.weekly : win === 'm' ? from.usage.model : win === 'mo' ? from.usage.monthly : undefined
       if (window?.resetsAt && window.resetsAt > now) return window.resetsAt
     }
     const h = this.healthOf(from.key, server)
@@ -1958,7 +2045,7 @@ export class Rotator {
     const ordered = Boolean(config.chain.trim())
     const candidate = (seat: Seat, index: number) => {
       const h = this.healthOf(seat.key, server)
-      const t = seat.key === from.key ? 'A' : tier(seat, h, now)
+      const t = seat.key === from.key ? 'A' : tier(seat, h, now, config)
       if (!t) return null
       return candidateOf(seat, t, strikesOf(h, now), h, context, config, now, {
         chainIndex: ordered ? index : 0,
@@ -2044,6 +2131,7 @@ export class Rotator {
     if (!Array.isArray(agents)) return 'unknown'
     const row = rowOf(agents, pane)
     if (!row) return 'gone'
+    if (pane.sessionId && row.sessionId && pane.sessionId !== row.sessionId) return 'unknown'
     return row.state !== 'waiting' && row.state !== 'done' ? 'busy' : 'idle'
   }
 
@@ -2502,6 +2590,7 @@ export class Rotator {
       if (turn === 'gone') return GONE
       if (turn === 'busy') {
         this.deps.log(`${pane.agent} ${pane.terminalId}: in the middle of a turn again, not moving it`)
+        await this.waitAgain(pane, from, reason, signal?.model)
         return BUSY
       }
       if (!(await this.activeGate(pane, from, target, reason, signal?.model, view, config))) return 'The session on screen waits for you.'
@@ -2568,6 +2657,7 @@ export class Rotator {
       // background terminal into a real tab below, focus can return to what the user was viewing.
       const restoreTo = await this.focusBefore(pane)
       let newTerminal: string
+      let placed = false
       if (canResume) {
         // agent.resume refuses while the session still runs, so the old pane goes first.
         closing = true
@@ -2580,21 +2670,82 @@ export class Rotator {
         newTerminal = resumed.terminalId
         if (!resumed.started) throw new Error('agent.resume did not start: the session already runs in another pane')
       } else {
-        // A handoff starts a new session: launch it first and close the old pane only once the
-        // new one exists, so a failed launch loses nothing.
+        // A handoff starts a new session: launch it first, wait until it is ready and has the
+        // hand-off summary prompt, and close the old pane only once that succeeds, so a failed
+        // launch or stalled sign-in loses nothing.
         const launched = await this.deps.host.call('agent.launch', {
           workspaceId: pane.workspaceId,
           agent: agentId,
           prompt
         })
         newTerminal = launched.terminalId
+        const launchedTerminal = newTerminal
+        try {
+          const ready = await this.ensureHandoffPrompt(
+            newTerminal,
+            pane.workspaceId,
+            prompt,
+            pane.server,
+            async () => {
+              if (reason !== 'manual' && !(await this.allowed(pane.agent))) return false
+              return (await this.turnState(pane)) === 'idle'
+            },
+            async () => {
+              if (placed) return
+              placed = true
+              await this.placePane(newTerminal, undefined, pane.server)
+              await this.deps.notify('Auto Hand-off', `${service}: the new session is waiting on an input choice; answer it to finish handing off.`)
+            },
+            async () => {
+              if (placed) return
+              placed = true
+              await this.placePane(newTerminal, restoreTo, pane.server)
+            }
+          )
+          if (ready === 'blocked') {
+            // The user was told to answer the choice in the new session. The old pane's wait ends
+            // here: left due, every tick would wake it and launch yet another blocked session.
+            this.state.waiting = this.state.waiting.filter((w) => w.terminalId !== pane.terminalId)
+            this.state.paneSeat[newTerminal] = target.key
+            if (pane.server) this.remotePanes.add(newTerminal)
+            await this.save()
+            this.publishNow()
+            this.deps.log(`${pane.agent} ${newTerminal}: still waiting on an input choice, keeping the old pane open`)
+            return `The new ${service} session is waiting on an input choice; kept the old session open.`
+          }
+          if (ready === 'timeout') {
+            // Thrown: the catch below abandons the new terminal.
+            throw new Error(`new ${service} session did not become ready; kept the old session open`)
+          }
+          // Waiting for the new session took seconds: re-check that the old pane is still idle,
+          // its input box is not changing, and automatic hand-off was not paused meanwhile.
+          const afterWait = await this.lastLook(pane, box, lines)
+          if (afterWait) {
+            await this.abandonLaunch(newTerminal, pane.server)
+            this.deps.log(`${pane.agent} ${pane.terminalId}: ${afterWait === 'busy' ? 'in the middle of a turn again' : afterWait === 'unchecked' ? 'could not check the session' : 'the input box is changing'}, keeping the old pane open`)
+            const cancelled = !!pending && !this.state.waiting.includes(pending)
+            if (closesUnasked && !cancelled) await this.waitAgain(pane, from, reason, signal?.model)
+            return afterWait === 'busy' ? BUSY : afterWait === 'unchecked' ? `${NOT_CHECKED}.` : CHANGING
+          }
+          if (ready === 'aborted' || (reason !== 'manual' && !(await this.allowed(pane.agent)))) {
+            await this.abandonLaunch(newTerminal, pane.server)
+            this.deps.log(`${pane.agent} ${pane.terminalId}: automatic hand-off was paused or turned off meanwhile, keeping the old pane open`)
+            if (closesUnasked) await this.waitAgain(pane, from, reason, signal?.model)
+            return `${service}: automatic hand-off is paused or off.`
+          }
+        } catch (error) {
+          // Until the old pane is closed, a throw would leave the new session working beside it
+          // while the next account is tried: abandon it first (best-effort, a second time is harmless).
+          await this.abandonLaunch(launchedTerminal, pane.server)
+          throw error
+        }
         closing = true
         await this.closePane(pane)
       }
       // Orca's `agent.resume` and `agent.launch` start the new pane with `presentation: 'background'`,
       // leaving it headless outside any real tab group (which can leave a paired client showing a
       // black pane for the closed tab). Adopt it into a real tab now, then restore host focus.
-      await this.placePane(newTerminal, restoreTo, pane.server)
+      if (!placed) await this.placePane(newTerminal, restoreTo, pane.server)
       // The resumed session redraws the same transcript, old banner included, possibly a while
       // after it starts: carry what this pane had already handled over to the new one.
       // With a session id the record is per session and carries over by itself.
@@ -2618,15 +2769,18 @@ export class Rotator {
       await this.save()
       this.publishNow()
       // Why the first message was not typed into the resumed pane, if it was not.
-      let left: 'busy' | 'draft' | 'unchecked' | 'untyped' | null = null
+      let left: 'busy' | 'blocked' | 'draft' | 'unchecked' | 'untyped' | null = null
       if (canResume) {
-        await this.waitReady(newTerminal, pane.workspaceId)
+        const readyState = await this.waitReady(newTerminal, pane.workspaceId, pane.sessionId)
         await this.seedSeen(newTerminal, pane.agent, pane.sessionId)
         // The first message makes the agent work: it is typed only where work was interrupted (a
         // limit, or the wake of a session parked at one). A session that had finished its turn
         // and was moved as advice (early, idle, expiring quota, switch-back) or by hand is
         // resumed and left ready; typing there would start work nobody asked for.
-        if (config.autoMessage && closesUnasked) {
+        if (readyState === 'blocked') {
+          left = 'blocked'
+          this.deps.log(`${pane.agent} ${newTerminal}: waiting on an input choice, not typing the first message`)
+        } else if (config.autoMessage && closesUnasked) {
           // The resumed pane takes a while to be ready, and the user can be in it already: typing
           // would send their unsent text with the message, or land in a turn they started.
           const resumed: PaneInfo = { ...pane, terminalId: newTerminal }
@@ -2652,16 +2806,20 @@ export class Rotator {
       let restored: boolean | null = null
       if (carry) {
         restored = false
-        try {
-          if (!canResume) await this.waitReady(newTerminal, pane.workspaceId)
-          else if (config.autoMessage && closesUnasked && !left) await this.deps.sleep(PASTE_AFTER_MESSAGE_MS)
-          const box = await this.boxNow({ terminalId: newTerminal, ...(pane.server ? { server: pane.server } : {}) }, [])
-          if (box === null) {
-            await this.paste(newTerminal, carry, pane.server)
-            restored = true
-          } else this.deps.log(`${pane.agent} ${newTerminal}: the new input box is not empty, not putting the unsent text back`)
-        } catch (error) {
-          this.deps.log(`${pane.agent} ${newTerminal}: could not put the unsent text back: ${String((error as Error)?.message ?? error)}`)
+        if (left !== 'blocked') {
+          try {
+            const readyForPaste = canResume ? 'ready' : await this.waitReady(newTerminal, pane.workspaceId)
+            if (readyForPaste !== 'blocked') {
+              if (canResume && config.autoMessage && closesUnasked && !left) await this.deps.sleep(PASTE_AFTER_MESSAGE_MS)
+              const box = await this.boxNow({ terminalId: newTerminal, ...(pane.server ? { server: pane.server } : {}) }, [])
+              if (box === null) {
+                await this.paste(newTerminal, carry, pane.server)
+                restored = true
+              } else this.deps.log(`${pane.agent} ${newTerminal}: the new input box is not empty, not putting the unsent text back`)
+            }
+          } catch (error) {
+            this.deps.log(`${pane.agent} ${newTerminal}: could not put the unsent text back: ${String((error as Error)?.message ?? error)}`)
+          }
         }
         // Not put back: the text is kept in full with the History entry, to copy from the panel.
         if (!restored) {
@@ -2683,7 +2841,9 @@ export class Rotator {
       const plain = reason !== 'manual'
       const body = plain ? `${service}: ${whyLine}.` : `${service}: handed off to ${toLabel}, as you chose.`
       const untyped =
-        left === 'draft'
+        left === 'blocked'
+          ? ' The new session is waiting on an input choice, so it is left for you to continue.'
+          : left === 'draft'
           ? ' The session has unsent text in its input box, so it is left for you to continue.'
           : left === 'unchecked'
             ? ' Orca could not be asked whether it is safe to type there, so the session is left for you to continue.'
@@ -2717,7 +2877,7 @@ export class Rotator {
       const skipUntil = this.deps.now() + FAILED_SWITCH_SKIP_MS
       const h = this.healthOf(target.key, pane.server)
       if (!h?.cooldownUntil || h.cooldownUntil < skipUntil) {
-        this.state.health[scopedKey(pane.server, target.key)] = cooled(h, this.deps.now(), skipUntil, `hand-off failed: ${message}`)
+        this.state.health[scopedKey(pane.server, target.key)] = cooled(h, this.deps.now(), skipUntil, `hand-off failed: ${message}`, true)
       }
       // The unsent text that was to go along is kept in full, whatever became of the old pane
       // (unless the pane was not closed and another account is tried: it is still in its box).
@@ -2960,13 +3120,131 @@ export class Rotator {
     }
   }
 
-  private async waitReady(terminalId: string, workspaceId: string): Promise<void> {
+  private async waitReady(terminalId: string, workspaceId: string, sessionId?: string): Promise<'ready' | 'blocked' | 'timeout'> {
     for (let i = 0; i < 60; i++) {
       await this.deps.sleep(1000)
       const { agents } = await this.deps.host.call('agents.list', { workspaceId }).catch(() => ({ agents: [] }))
-      const row = agents.find((a: any) => a.terminalId === terminalId)
-      if (row && (row.state === 'waiting' || row.state === 'done')) return
+      const row = rowOf(agents, { terminalId, ...(sessionId ? { sessionId } : {}) })
+      if (!row) continue
+      if (row.state === 'blocked' || row.state === 'permission') return 'blocked'
+      if (row.state === 'waiting' || row.state === 'done') return 'ready'
     }
+    return 'timeout'
+  }
+
+  /** Detects an interactive startup/permission choice menu in the tail of a newly launched
+   *  terminal even if Orca has not classified the pane as `blocked` yet. */
+  private hasInputChoice(lines: readonly string[]): boolean {
+    const tail = lines.map((l) => l.trim()).filter(Boolean).slice(-10).join('\n')
+    return /(press t to trust|do you trust the files|select login method|choose the text style|enter to (confirm|select)|enter\s+select\s*·\s*esc|use arrow keys|\(y\/n\)|\[y\/n\]|allow once[\s\S]*allow always)/i.test(tail)
+  }
+
+  /** Best-effort cleanup of a newly launched background terminal when the hand-off aborts before
+   *  closing the old pane, so two agents are never left working on the same workspace. */
+  private async abandonLaunch(terminalId: string, server?: string): Promise<void> {
+    try {
+      await this.deps.host.call('terminal.close', { terminalId })
+    } catch {
+      await this.closeOn(terminalId, server).catch(() => undefined)
+    }
+  }
+
+  /** For summary hand-offs (Antigravity, Codex, OpenCode, Devin), Orca's plugin `agent.launch`
+   *  starts the CLI and delivers `prompt` once the composer appears. When an account switch triggers
+   *  re-authentication ("Signing in...") or a slow boot, Orca's post-launch prompt delivery can
+   *  time out and leave an empty terminal. Wait until the new session is ready, verify whether the
+   *  hand-off prompt arrived, and type it ourselves if not. If the new terminal stops on an
+   *  interactive input choice, surface it via `onBlocked` and never type into the menu. */
+  private async ensureHandoffPrompt(
+    terminalId: string,
+    workspaceId: string,
+    prompt: string,
+    server?: string,
+    stillOk?: () => Promise<boolean>,
+    onBlocked?: () => Promise<void>,
+    onSilentBoot?: () => Promise<void>
+  ): Promise<'ready' | 'blocked' | 'aborted' | 'timeout'> {
+    const startMarker = 'You are taking over a coding session'
+    const endMarker = 'Do not redo finished work.'
+    let settled = false
+    let blocked = false
+    for (let i = 0; i < 45; i++) {
+      await this.deps.sleep(1000)
+      const [{ agents }, screen] = await Promise.all([
+        this.deps.host.call('agents.list', { workspaceId }).catch(() => ({ agents: [] })),
+        this.deps.host.call('terminal.read', { terminalId, maxLines: 200 }).catch(() => ({ lines: [] as string[] }))
+      ])
+      const lines: string[] = Array.isArray(screen?.lines) ? screen.lines : []
+      // Multi-line summary prompts delivered via bracketed paste collapse into `[Pasted text #1 +N lines]`.
+      if (lines.some((l) => l.includes(startMarker) || l.includes(endMarker) || /\[(Pasted text|Paste)[^\]]*#\d+/i.test(l))) {
+        return 'ready'
+      }
+      const row = Array.isArray(agents) ? agents.find((a: any) => a.terminalId === terminalId) : undefined
+      if (row?.state === 'blocked' || row?.state === 'permission' || this.hasInputChoice(lines)) {
+        settled = false
+        if (!blocked) {
+          blocked = true
+          await onBlocked?.()
+        }
+        continue
+      }
+      blocked = false
+      const tail = lines.map((l) => l.trim()).filter(Boolean).slice(-4)
+      const hasPromptGlyph = tail.some((l) => /^(>|›|❯)(\s|$)/.test(l))
+      const signingIn = tail.some((l) => /signing in|not signed in|authenticating|logging in/i.test(l)) && !hasPromptGlyph
+      if (signingIn) {
+        settled = false
+        continue
+      }
+      // If Orca's own post-launch prompt delivery started a turn (even when bracketed paste hid the
+      // raw prompt lines), the new session is already working on the hand-off.
+      if (row?.state === 'working') return 'ready'
+      // If a background pane still has no agent row and no terminal output after several seconds,
+      // adopt it into a real tab so headless PTYs attach cleanly.
+      if (!row && lines.length === 0 && i === 5) {
+        await onSilentBoot?.()
+      }
+      const readyByRow = !!row && (row.state === 'waiting' || row.state === 'done')
+      const readyByComposer = !row && i >= 3 && hasPromptGlyph
+      if (!readyByRow && !readyByComposer) {
+        settled = false
+        continue
+      }
+      // Give Orca's own post-launch prompt delivery one tick to arrive before typing a fallback.
+      if (!settled) {
+        settled = true
+        continue
+      }
+      if (stillOk && !(await stillOk())) return 'aborted'
+      if (readyByComposer) {
+        const box = await this.boxNow({ terminalId, ...(server ? { server } : {}) }, lines)
+        if (box !== null) return 'ready'
+      }
+      if (prompt) {
+        // A multi-line summary typed raw would be submitted at its first newline: paste it
+        // bracketed (as Orca's own delivery does), then press Enter on its own.
+        if (prompt.includes('\n')) {
+          this.typedAt.set(terminalId, this.deps.now())
+          await this.paste(terminalId, prompt, server)
+          await this.deps.sleep(SETTLE_MS)
+          await this.pressEnter(terminalId, server)
+        } else await this.type(terminalId, prompt, server)
+      }
+      return 'ready'
+    }
+    return blocked ? 'blocked' : 'timeout'
+  }
+
+  /** Enter alone, sent as a raw carriage return (after a bracketed paste). */
+  private async pressEnter(terminalId: string, server?: string): Promise<void> {
+    try {
+      const { accepted } = await this.deps.host.call('terminal.sendText', { terminalId, text: '\r', enter: false })
+      if (accepted) return
+    } catch {
+      // Refused outside the focused workspace; the CLI has no such limit.
+    }
+    if (!this.deps.cli.typeText) throw new Error('cannot press Enter')
+    await (server ? this.deps.cli.typeText(terminalId, '\r', server) : this.deps.cli.typeText(terminalId, '\r'))
   }
 
   private async type(terminalId: string, text: string, server?: string): Promise<void> {
@@ -2989,8 +3267,9 @@ export class Rotator {
     try {
       const { workspaces } = await this.deps.host.call('workspace.list')
       const ws = workspaces.find((w: any) => w.id === pane.workspaceId)
-      if (ws?.path) {
-        branch = ws.branch ?? ''
+      if (ws?.branch) branch = ws.branch
+      // Remote servers and direct SSH targets have their paths on another machine: never run local `git -C` on them.
+      if (ws?.path && !pane.server && !pane.sshHost) {
         status = (await this.deps.cli.git(ws.path, ['status', '--short'])).replace(/\s+$/, '')
         diff = (await this.deps.cli.git(ws.path, ['diff', '--stat'])).replace(/\s+$/, '')
       }
@@ -3020,6 +3299,7 @@ export class Rotator {
       `You are taking over a coding session that ${PROVIDER_NAME[pane.agent]} was running in this workspace.`,
       banner ? `It stopped because: ${banner}` : 'It was handed off to another account.',
       pane.title ? `Session title: ${cut(pane.title, 200)}` : '',
+      pane.task && pane.task !== pane.title ? `Current task: ${cut(pane.task, 300)}` : '',
       branch ? `Branch: ${branch}` : '',
       status ? `git status --short:\n${status}` : '',
       diff ? `git diff --stat:\n${diff}` : '',
@@ -3033,6 +3313,56 @@ export class Rotator {
   }
 
   // ---- periodic -------------------------------------------------------------------------
+
+  /** Catch a current Claude limit even when Orca did not deliver a turn-end event. */
+  private async sweepClaudeLimits(config: Config): Promise<void> {
+    const { claudeTerminals, terminalScreen } = this.deps.cli
+    if (!config.services.claude || !claudeTerminals || !terminalScreen) return
+    const servers = this.server ? [undefined, this.server] : [undefined]
+    for (const server of servers) {
+      const terminals = await claudeTerminals(server).catch(() => [])
+      for (const { terminalId, workspaceId } of terminals) {
+        const skip = () => this.state.paused || this.inflight.has(terminalId) || this.state.waiting.some((w) => w.terminalId === terminalId)
+        if (skip()) continue
+        if (config.pins?.[terminalId] || config.pins?.[workspaceId]) continue
+        const screen = await terminalScreen(terminalId, server).catch(() => null)
+        if (!screen || skip()) continue
+        const signal = classifyClaudeScreenLimit(screen.lines, this.deps.now())
+        if (!signal) continue
+        this.inflight.add(terminalId)
+        try {
+          const pane = await this.describe({ terminalId, workspaceId, state: 'waiting', receivedAt: this.deps.now() })
+          if (!pane) {
+            // Orca could not say where its workspace runs: `describe` queued it to try again, and
+            // that look decides. Only a terminal Orca has no agent row for is reported here.
+            if (this.unplaced.has(terminalId)) continue
+            await this.reportUnverifiedClaudeLimit(terminalId, signal)
+            continue
+          }
+          if (pane.agent !== 'claude' || pane.server !== server || pane.sshHost) continue
+          if (pane.sessionId && await this.turnState(pane) !== 'idle') continue
+          if (!(await this.allowed('claude'))) continue
+          await this.inspect(pane, this.state.paused, false, { ...screen, signal })
+        } catch (error) {
+          this.deps.log(`Claude limit check for ${terminalId} failed: ${String((error as Error)?.message ?? error)}`)
+        } finally {
+          this.inflight.delete(terminalId)
+        }
+      }
+    }
+  }
+
+  private async reportUnverifiedClaudeLimit(terminalId: string, signal: Signal): Promise<void> {
+    if (!this.isNew(terminalId, signal) || !(await this.allowed('claude'))) return
+    // A later read with a verified ID uses the session key, so this report does not suppress it.
+    this.remember(terminalId, signal.fingerprint, signal.occurrences, signal.line)
+    const detail = 'Limit detected · session ID unavailable'
+    this.record({ provider: 'claude', terminalId, reason: signal.kind, result: 'failed', detail })
+    await this.save()
+    this.deps.log(`claude ${terminalId}: ${detail}`)
+    await this.deps.notify('Auto Hand-off', `Claude: ${detail}. The session was left open.`)
+    this.publishNow()
+  }
 
   /** Runs every 30 s: refresh usage, sync live pane files, wake parked sessions, expire cooldowns. */
   async tick(): Promise<void> {
@@ -3101,6 +3431,7 @@ export class Rotator {
         // selection for new sessions and the idle sweep from their turn.
         if (ready) await this.wake(w).catch((error) => this.deps.log(`look at waiting ${w.terminalId} failed: ${String((error as Error)?.message ?? error)}`))
       }
+      await this.sweepClaudeLimits(config)
       await this.reselectForLaunches(config)
       await this.sweepIdle(config)
     }
@@ -3201,7 +3532,7 @@ export class Rotator {
         } catch (error) {
           const message = String((error as Error)?.message ?? error)
           this.deps.log(`switch back failed: ${message}`)
-          this.state.health[scopedKey(server, preferred.key)] = cooled(this.healthOf(preferred.key, server), this.deps.now(), this.deps.now() + FAILED_SWITCH_SKIP_MS, `could not be selected: ${message}`)
+          this.state.health[scopedKey(server, preferred.key)] = cooled(this.healthOf(preferred.key, server), this.deps.now(), this.deps.now() + FAILED_SWITCH_SKIP_MS, `could not be selected: ${message}`, true)
           await this.save()
           return
         }
@@ -3246,7 +3577,7 @@ export class Rotator {
       // work at all (at 100 %, or cooling down), one without numbers and without strikes.
       const target = pickNext(chain, selected.key, health, config, now, {
         mode: 'advisory',
-        sourceExhausted: exhausted(selected, now) || (out && !assessment.over),
+        sourceExhausted: exhausted(selected, now, config) || (out && !assessment.over),
         avoid,
         ...(context ? { smart: context } : {})
       })
@@ -3296,6 +3627,7 @@ export class Rotator {
     // The expiring-quota target per account, looked up once per sweep.
     const expiringFor = new Map<string, Seat | null>()
     for (const ws of workspaces) {
+      if (config.pins?.[ws.id]) continue
       // Panes on a direct SSH target use that machine's own login: nothing to move them to. Nor
       // is anything moved while Orca cannot say where the workspace runs.
       const place = await this.placeOf(ws.id)
@@ -3311,6 +3643,7 @@ export class Rotator {
       for (const row of agents) {
         const agent = providerOf(row.agent)
         if (!agent || !row.terminalId || !due.includes(agent)) continue
+        if (config.pins?.[row.terminalId]) continue
         if (row.state !== 'waiting' && row.state !== 'done') continue
         if (now - (row.stateStartedAt ?? now) < idleMs) continue
         if (this.inflight.has(row.terminalId) || this.state.waiting.some((w) => w.terminalId === row.terminalId)) continue
@@ -3361,6 +3694,13 @@ export class Rotator {
       const agents: any[] = listing?.agents ?? []
       // Its row, by terminal id or (a background pane Orca lists without one) by session id.
       const row = rowOf(agents, w)
+      // The parked pane's session id changed meanwhile (/clear, /compact): the wait follows the
+      // pane, so it takes the new id. Kept, every look at the pane would read as `unknown`.
+      if (row && row.terminalId === w.terminalId && typeof row.sessionId === 'string' && row.sessionId && w.sessionId !== row.sessionId) {
+        this.deps.log(`${w.agent} ${w.terminalId}: its session id changed while waiting, following it`)
+        w.sessionId = row.sessionId
+        await this.save()
+      }
       const busy =
         // Anything but between turns: `blocked` (a permission question) is mid-turn too.
         (!!row && row.state !== 'waiting' && row.state !== 'done') ||
@@ -3405,7 +3745,7 @@ export class Rotator {
       const chain = buildChain(view.seats, w.agent, config)
       const source = view.seats.find((s) => s.key === w.fromSeat)
       // The short wait is over and the account is back: the session continues where it is.
-      if (w.hold === 'short' && source && isEligible(source, this.healthOf(source.key, server), now) && row) {
+      if (w.hold === 'short' && source && isEligible(source, this.healthOf(source.key, server), now, config) && row) {
         return this.goOnThere(w, source, view, server, config)
       }
       // Before its time, a wait for a model's bucket ends only on an account not known to be full
@@ -3634,14 +3974,22 @@ export class Rotator {
     if (health?.cooldownUntil && health.cooldownUntil > now) {
       return { message: `${PROVIDER_NAME[provider]}: ${seat.label} is limited until ${clockWords(health.cooldownUntil, now)}; clear the cooldown first`, switched: false, provider }
     }
-    if (view.active[provider] === seat.key) return { message: `${PROVIDER_NAME[provider]}: new sessions already start on ${seat.label}`, switched: false, provider }
     const agreed = (terminalId: string, text: string) => !!acceptedDraft && acceptedDraft.terminalId === terminalId && acceptedDraft.text.trim() === text
     // Text that goes with the session needs no answer: it is put back in the new pane.
     const goes = (pane: PaneInfo, text: string) => this.resumes(pane) && this.carriable(text, config)
     // Before anything is selected: would the pane in the tab move, and does it show unsent text
     // the user has not agreed to lose? Then the panel asks first, and nothing has changed yet.
     const ahead = await this.currentPane(provider)
-    if (ahead && ahead.server === server && !ahead.sshHost && (ahead.state === 'waiting' || ahead.state === 'done') && this.locate(ahead.terminalId, provider, view).seat?.key !== seat.key) {
+    const aheadCanMove =
+      !!ahead &&
+      ahead.server === server &&
+      !ahead.sshHost &&
+      (ahead.state === 'waiting' || ahead.state === 'done') &&
+      this.locate(ahead.terminalId, provider, view).seat?.key !== seat.key
+    if (view.active[provider] === seat.key && !aheadCanMove) {
+      return { message: `${PROVIDER_NAME[provider]}: new sessions already start on ${seat.label}`, switched: false, provider }
+    }
+    if (ahead && aheadCanMove) {
       const screen = await this.deps.host.call('terminal.read', { terminalId: ahead.terminalId, maxLines: 80 }).catch(() => null)
       // Unreadable: the pane is not moved at all (below), so there is nothing to ask.
       const turn = screen ? await this.turnState(ahead) : 'busy'
@@ -3663,7 +4011,11 @@ export class Rotator {
         }
       }
     }
-    const selected = await this.selectSeatOn(server, seat.key, chosen)
+    const alreadySelected = view.active[provider] === seat.key
+    if (alreadySelected) await chosen?.(provider)
+    const selected = alreadySelected
+      ? `${PROVIDER_NAME[provider]}: new sessions start on ${seat.label}`
+      : await this.selectSeatOn(server, seat.key, chosen)
     const pane = await this.currentPane(provider)
     // The focus moved to a project on another server meanwhile: the pane in front now runs on
     // other accounts, and is not the one the choice was made for.
@@ -3732,6 +4084,7 @@ export class Rotator {
       if (row.agent !== provider) pane.agentId = row.agent
       if (row.sessionId) pane.sessionId = row.sessionId
       if (row.title) pane.title = row.title
+      if (typeof row.task === 'string' && row.task.trim()) pane.task = row.task.trim()
       if (server) pane.server = server
       // (Where Orca cannot say where the workspace runs, there is no pane to move by hand either.)
       const place = await this.placeOf(context.workspaceId)
@@ -3844,6 +4197,7 @@ export class Rotator {
     const updatedAt = entry ? entry.at : this.viewAt
     const error = entry ? entry.error : this.viewError
     const now = this.deps.now()
+    const inUse = this.inUseKey()
     const snap: Snapshot = {
       paused: this.state.paused,
       updatedAt,
@@ -3857,6 +4211,7 @@ export class Rotator {
           ...seat,
           ...(!this.server && this.chosenConfig?.directQuota && this.chosenConfig.quotaLinks.includes(s.key) ? { quotaLinked: true } : {}),
           ...(runway !== null ? { runwayMs: Math.round(runway) } : {}),
+          ...(s.key === inUse ? { inUse: true } : {}),
           ...(h?.cooldownUntil ? { cooldownUntil: h.cooldownUntil } : {}),
           ...(h?.reason ? { cooldownReason: h.reason } : {}),
           ...(circuit !== 'closed' ? { circuit } : {})
@@ -3885,10 +4240,25 @@ export class Rotator {
   }
 
   /** Instant hook-driven rate-limit trigger (Claude Code `StopFailure` hook -> `oah event stop-failure`).
-   *  Finds the matching pane by terminalId or sessionId and triggers immediate inspection/hand-off. */
-  async onStopFailure(payload: { sessionId?: string; terminalId?: string; workspaceId?: string; error?: string }): Promise<{ handled: boolean; detail: string }> {
+   *  Finds the matching pane by terminalId, sessionId, or workspace cwd and triggers immediate inspection/hand-off. */
+  async onStopFailure(payload: {
+    sessionId?: string
+    terminalId?: string
+    workspaceId?: string
+    cwd?: string
+    error?: string
+  }): Promise<{ handled: boolean; detail: string }> {
     const err = String(payload.error ?? 'rate_limit').toLowerCase()
-    if (!err.includes('rate_limit') && !err.includes('limit') && !err.includes('quota')) {
+    const actionable =
+      err.includes('rate_limit') ||
+      err.includes('limit') ||
+      err.includes('quota') ||
+      err.includes('auth') ||
+      err.includes('billing') ||
+      err.includes('overloaded') ||
+      err.includes('server_error') ||
+      err.includes('api_error')
+    if (!actionable) {
       return { handled: false, detail: `Ignored non-limit StopFailure (${err})` }
     }
     if (payload.terminalId && payload.workspaceId) {
@@ -3901,13 +4271,16 @@ export class Rotator {
       })
       return { handled: true, detail: `Triggered inspection for terminal ${payload.terminalId}` }
     }
-    // Locate pane by sessionId across workspaces if terminalId wasn't supplied by the hook.
-    if (payload.sessionId) {
+    // Locate pane by sessionId or cwd across workspaces if terminalId wasn't supplied by the hook.
+    if (payload.sessionId || payload.cwd) {
       const wsRes = await this.deps.host.call('workspace.list').catch(() => ({ workspaces: [] }))
-      const workspaces: { id: string }[] = Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : []
+      const workspaces: { id: string; path?: string }[] = Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : []
       for (const ws of workspaces) {
         const agRes = await this.deps.host.call('agents.list', { workspaceId: ws.id }).catch(() => ({ agents: [] }))
-        const match = (agRes?.agents ?? []).find((a: any) => a?.sessionId === payload.sessionId)
+        const agents: any[] = agRes?.agents ?? []
+        const match = payload.sessionId
+          ? agents.find((a) => a?.sessionId === payload.sessionId && a?.terminalId)
+          : undefined
         if (match?.terminalId) {
           await this.onAgentStatus({
             terminalId: match.terminalId,
@@ -3917,6 +4290,29 @@ export class Rotator {
             receivedAt: this.deps.now()
           })
           return { handled: true, detail: `Triggered inspection for session ${payload.sessionId} (${match.terminalId})` }
+        }
+      }
+      if (payload.cwd) {
+        const cleanCwd = payload.cwd.replace(/\/+$/, '')
+        for (const ws of workspaces) {
+          if (!ws.path || ws.path.replace(/\/+$/, '') !== cleanCwd) continue
+          const agRes = await this.deps.host.call('agents.list', { workspaceId: ws.id }).catch(() => ({ agents: [] }))
+          // Only an unambiguous pane: with several Claude panes in the worktree, the wrong one
+          // could be inspected. A pane with another session id is not the hook's pane, and the
+          // hook's id is never given to a row that did not report it.
+          const claudes = (Array.isArray(agRes?.agents) ? agRes.agents : []).filter((a: any) => providerOf(a?.agent) === 'claude' && a?.terminalId)
+          const match = claudes.length === 1 ? claudes[0] : undefined
+          if (match && payload.sessionId && match.sessionId && match.sessionId !== payload.sessionId) continue
+          if (match?.terminalId) {
+            await this.onAgentStatus({
+              terminalId: match.terminalId,
+              workspaceId: ws.id,
+              ...(match.sessionId ? { sessionId: match.sessionId } : {}),
+              state: 'done',
+              receivedAt: this.deps.now()
+            })
+            return { handled: true, detail: `Triggered inspection for workspace ${ws.id} (${match.terminalId})` }
+          }
         }
       }
     }

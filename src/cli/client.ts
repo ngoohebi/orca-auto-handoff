@@ -2,17 +2,23 @@
 import { spawn } from 'node:child_process'
 import { existsSync, openSync, closeSync, readFileSync, mkdirSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { VERSION } from '../core/version.ts'
 import { createLineParser, encodeMessage, type WireMessage } from '../daemon/ipc.ts'
-import { logPathFor, pidPathFor, resolveOahHome, socketPathFor } from '../daemon/store.ts'
+import { logPathFor, pidPathFor, resolveOahHome, rotateLogIfNeeded, socketPathFor } from '../daemon/store.ts'
 
 export type DaemonPing = {
   version: string
   pid: number
   uptimeMs: number
   bridgeConnected: boolean
+  entryPath?: string
 }
+
+/** Singleflight map per socket path so concurrent `ensureDaemon()` callers never spawn duplicate daemons. */
+const inflightStarts = new Map<string, Promise<DaemonPing>>()
 
 export class OahClient {
   readonly home: string
@@ -77,19 +83,45 @@ export class OahClient {
     }
   }
 
-  /** Ensures `oahd` is running, spawning it detached on demand if needed. */
+  /** Ensures `oahd` is running (and matches our version/entrypoint), spawning it detached on demand if needed. */
   async ensureDaemon(daemonEntry?: string): Promise<DaemonPing> {
+    const entry = resolve(daemonEntry ?? resolveDaemonEntry())
+    const key = `${this.sockPath}|${entry}`
+    const pending = inflightStarts.get(key)
+    if (pending) return pending
+    const run = this.ensureDaemonOnce(entry).finally(() => {
+      if (inflightStarts.get(key) === run) inflightStarts.delete(key)
+    })
+    inflightStarts.set(key, run)
+    return run
+  }
+
+  private async ensureDaemonOnce(entry: string): Promise<DaemonPing> {
     const existing = await this.ping()
-    if (existing) return existing
+    if (existing) {
+      const sameVersion = existing.version === VERSION
+      // Another install of the same version (the Orca plugin's copy beside a separately installed
+      // `oah`) runs it from elsewhere: that daemon is kept, or the two would keep restarting each
+      // other. It is replaced only when its own entry file is gone (an update moved it).
+      const entryUsable = !existing.entryPath || existing.entryPath === entry || existsSync(existing.entryPath)
+      if (sameVersion && entryUsable) return existing
+      await this.stopDaemon().catch(() => undefined)
+    }
 
     mkdirSync(this.home, { recursive: true, mode: 0o700 })
-    const entry = daemonEntry ?? resolveDaemonEntry()
-    const logFd = openSync(logPathFor(this.home), 'a', 0o600)
+    const logPath = logPathFor(this.home)
+    rotateLogIfNeeded(logPath)
+    const logFd = openSync(logPath, 'a', 0o600)
     try {
       const child = spawn(process.execPath, [entry], {
+        cwd: homedir(),
         detached: true,
         stdio: ['ignore', logFd, logFd],
-        env: { ...process.env, OAH_HOME: this.home }
+        env: {
+          ...process.env,
+          OAH_HOME: this.home,
+          ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {})
+        }
       })
       child.unref()
     } finally {
@@ -102,7 +134,7 @@ export class OahClient {
       const up = await this.ping(500)
       if (up) return up
     }
-    throw new Error(`oahd failed to start within 6s. Check ${logPathFor(this.home)}`)
+    throw new Error(`oahd failed to start within 6s. Check ${logPath}`)
   }
 
   async stopDaemon(): Promise<{ stopped: boolean; pid?: number }> {

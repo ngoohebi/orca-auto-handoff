@@ -311,3 +311,11 @@ test('assess: a pace from readings too old to forecast with does not hide a near
   const slow = rising([95, 96, 97], T0, 10).map((x) => ({ ...x, sReset: T0 + 20 * MIN }))
   assert.equal(assess(seat('a', { s: 97, w: 20, sReset: T0 + 20 * MIN }), undefined, slow, cfg(), T0).state, 'ok')
 })
+
+test('assess: a monthly quota running low is named as the month, not the week', () => {
+  const s = seat('a', { s: 10, w: 40 })
+  s.usage.monthly = { usedPercent: 95, resetsAt: T0 + 20 * DAY }
+  const a = assess(s, undefined, [], cfg({ lowSevenDay: 90 }), T0)
+  assert.equal(a.state, 'low')
+  assert.equal(a.low?.window, 'mo')
+})

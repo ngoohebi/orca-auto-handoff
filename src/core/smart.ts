@@ -50,10 +50,14 @@ export type Assessment = {
   /** At or over a limit by its own numbers (not merely cooling down after a banner). */
   over: boolean
   /** Why it is Low: which window, and whether by its pace or only by its level. */
-  low?: { window: WindowName; by: 'pace' | 'level' }
+  low?: { window: ReportWindow; by: 'pace' | 'level' }
   /** Highest nested whole-window overrun (> 100 % projected at reset), if any. */
-  nestedOverrun?: { window: WindowName; projectedPercent: number }
+  nestedOverrun?: { window: ReportWindow; projectedPercent: number }
 }
+
+/** A window an assessment can name: the sampled ones, and the monthly quota (`mo`), which is
+ *  judged by its level and pace but has no samples of its own. */
+export type ReportWindow = WindowName | 'mo'
 
 /** What the engine knows beyond the accounts themselves. */
 export type SmartContext = {
@@ -104,6 +108,7 @@ export function assess(
   if (!u.known) return { ...base, state: cooling ? 'out' : 'unknown', over: false }
   const session = current(u.session, now)
   const weekly = current(u.weekly, now)
+  const monthly = current(u.monthly, now)
   const model = current(u.model, now)
   const s = leftOf(u.session?.reset ? { usedPercent: 0, resetsAt: null } : session)
   const w = leftOf(u.weekly?.reset ? { usedPercent: 0, resetsAt: null } : weekly)
@@ -112,12 +117,14 @@ export function assess(
   if (w !== undefined) left.w = w
   if (m !== undefined) left.m = m
   // Nested whole-window pace projection across every window (zero history required).
-  const projections: { window: WindowName; projectedPercent: number }[] = []
+  const projections: { window: ReportWindow; projectedPercent: number }[] = []
   const ps = wholeWindowPace(session, u.origin === 'devin-profile' ? 24 * HOUR : FIVE_HOURS_MS, now)
   const pw = wholeWindowPace(weekly, WEEK_MS, now)
+  const pmo = wholeWindowPace(monthly, 31 * 24 * HOUR, now)
   const pm = config.modelWindowPolicy !== 'ignore' ? wholeWindowPace(model, WEEK_MS, now) : null
   if (ps !== null && ps > 100) projections.push({ window: 's', projectedPercent: ps })
   if (pw !== null && pw > 100) projections.push({ window: 'w', projectedPercent: pw })
+  if (pmo !== null && pmo > 100) projections.push({ window: 'mo', projectedPercent: pmo })
   if (pm !== null && pm > 100) projections.push({ window: 'm', projectedPercent: pm })
   const nestedOverrun = projections.sort((a, b) => b.projectedPercent - a.projectedPercent)[0]
   const withNested = nestedOverrun ? { ...base, nestedOverrun } : base
@@ -126,6 +133,7 @@ export function assess(
     u.ordinaryUsageAllowed === false ||
     (!!session && session.usedPercent >= 100) ||
     (!!weekly && weekly.usedPercent >= 100) ||
+    (!!monthly && monthly.usedPercent >= 100) ||
     (rotateModel && !!model && model.usedPercent >= 100)
   if (cooling || over) return { ...withNested, state: 'out', over }
   const horizon = horizonMs(config)
@@ -145,6 +153,10 @@ export function assess(
   }
   if ((rate.w === null || stale) && weekly && config.lowSevenDay < 100 && weekly.usedPercent >= config.lowSevenDay) {
     return { ...withNested, state: 'low', over, low: { window: 'w', by: 'level' } }
+  }
+  // The monthly quota has no threshold of its own: the weekly one stands for every long window.
+  if ((rate.w === null || stale) && monthly && config.lowSevenDay < 100 && monthly.usedPercent >= config.lowSevenDay) {
+    return { ...withNested, state: 'low', over, low: { window: 'mo', by: 'level' } }
   }
   if (rotateModel && (rate.m === null || stale) && model && config.lowSevenDay < 100 && model.usedPercent >= config.lowSevenDay) {
     return { ...withNested, state: 'low', over, low: { window: 'm', by: 'level' } }
@@ -224,11 +236,11 @@ function weeklyResetOf(seat: Seat): number {
   return seat.usage.known && !seat.usage.weekly?.reset ? (seat.usage.weekly?.resetsAt ?? Number.POSITIVE_INFINITY) : Number.POSITIVE_INFINITY
 }
 
-/** Least room across the 5-hour and weekly (plus model when `modelWindowPolicy === 'rotate'`) windows; unknown counts as the middle. */
+/** Least room across the 5-hour, weekly, monthly (plus model when `modelWindowPolicy === 'rotate'`) windows; unknown counts as the middle. */
 export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'modelWindowPolicy'>): number {
   if (!seat.usage.known) return 50
   const m = config?.modelWindowPolicy === 'rotate' ? (seat.usage.model?.usedPercent ?? 0) : 0
-  return 100 - Math.max(seat.usage.session?.usedPercent ?? 0, seat.usage.weekly?.usedPercent ?? 0, m)
+  return 100 - Math.max(seat.usage.session?.usedPercent ?? 0, seat.usage.weekly?.usedPercent ?? 0, seat.usage.monthly?.usedPercent ?? 0, m)
 }
 
 /**
@@ -239,6 +251,7 @@ export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'model
  * 4. weekly quota that would expire unused;
  * 5. the sooner weekly reset;
  * 6. more headroom;
+ * 7. sustainable whole-window pace (no nested overrun, or gentler projected overrun);
  * then the next account after the current one.
  */
 export function rank(candidates: readonly Candidate[], config: Config): Candidate[] {
@@ -250,6 +263,7 @@ export function rank(candidates: readonly Candidate[], config: Config): Candidat
     c.expiring ? 0 : 1,
     weeklyResetOf(c.seat),
     -headroom(c.seat, config),
+    c.assessment.nestedOverrun ? Math.round(c.assessment.nestedOverrun.projectedPercent) : 0,
     c.turn
   ]
   return [...candidates].sort((a, b) => {
@@ -326,7 +340,7 @@ export function shortWait(sourceResetsAt: number | null | undefined, targetProje
 
 // ---- words ------------------------------------------------------------------------------
 
-const WINDOW_NAME: Record<WindowName, string> = { s: '5h', w: 'week', m: 'model' }
+const WINDOW_NAME: Record<ReportWindow, string> = { s: '5h', w: 'week', m: 'model', mo: 'month' }
 
 function duration(ms: number): string {
   const minutes = Math.max(1, Math.round(ms / MIN))
@@ -342,6 +356,7 @@ export function levels(seat: Pick<Seat, 'usage'>, now: number): string {
   const parts: string[] = []
   if (u.session) parts.push(`${u.origin === 'devin-profile' ? 'day' : '5h'} ${Math.round(u.session.usedPercent)} %`)
   if (u.weekly) parts.push(`week ${Math.round(u.weekly.usedPercent)} %`)
+  if (u.monthly) parts.push(`month ${Math.round(u.monthly.usedPercent)} %`)
   const reset = u.weekly?.resetsAt
   if (typeof reset === 'number' && reset > now && reset - now < EXPIRING_WITHIN_MS) parts.push(`weekly resets in ${duration(reset - now)}`)
   return parts.join(', ')

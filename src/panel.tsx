@@ -38,10 +38,10 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import { HELD_WORDS, minLeft, percentLeft, PROVIDER_NAME, REASON_WORDS, resultWords, runwayWords, seatOrder } from './core/labels.ts'
+import { accountGroups, HELD_WORDS, minLeft, percentLeft, PROVIDER_NAME, REASON_WORDS, resultWords, runwayWords } from './core/labels.ts'
 import type { SettingValues, Snapshot, UnsentDraft } from './protocol'
 import { ADVANCED_SETTINGS, applies, BASIC_SETTINGS, checked, type SettingSpec } from './core/settings.ts'
-import { PROVIDERS, type Provider } from './core/types.ts'
+import type { Provider } from './core/types.ts'
 import { VERSION } from './core/version.ts'
 
 /** The panel's first line, the switch for everything: named as the panel is in Orca's sidebar
@@ -330,12 +330,15 @@ type Window = NonNullable<SeatRow['usage']['session']>
  *  is a bright filled green dot, as the worktree sidebar marks a running agent; a healthy standby is
  *  a dimmer hollow green ring, so the two never read alike. Trouble is always a filled dot in warning or danger. */
 type SeatStatus = { tone: Tone; word: string; filled: boolean; dim?: boolean }
-function seatStatus(seat: SeatRow, now: number): SeatStatus {
+/** `elsewhere`: the session on screen is known to run on another account of this service, so the
+ *  account new sessions start on is not the one in use, and says so. */
+function seatStatus(seat: SeatRow, now: number, elsewhere = false): SeatStatus {
   if (seat.cooldownUntil && seat.cooldownUntil > now) return { tone: 'danger', word: 'limited', filled: true }
   const left = minLeft(seat)
   if (left !== undefined && left <= 10) return { tone: 'danger', word: 'drained', filled: true }
   if (left !== undefined && left <= 20) return { tone: 'warning', word: 'low', filled: true }
-  if (seat.active) return { tone: 'success', word: 'active', filled: true }
+  if (seat.inUse) return { tone: 'success', word: 'active', filled: true }
+  if (seat.active) return elsewhere ? { tone: 'success', word: 'new sessions', filled: false } : { tone: 'success', word: 'active', filled: true }
   if (!seat.usage.known) return { tone: 'neutral', word: 'no data', filled: false, dim: true }
   return { tone: 'success', word: 'ready', filled: false }
 }
@@ -461,11 +464,11 @@ function SmallAction({ label, tooltip, disabled, main, onPress }: { label: strin
   )
 }
 
-function SeatCard({ seat, now, switchable, place }: { seat: SeatRow; now: number; switchable: boolean; place?: { first: boolean; last: boolean } }) {
+function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; now: number; switchable: boolean; elsewhere: boolean; place?: { first: boolean; last: boolean } }) {
   const cooling = !!seat.cooldownUntil && seat.cooldownUntil > now
-  const status = seatStatus(seat, now)
+  const status = seatStatus(seat, now, elsewhere)
   const name = PROVIDER_NAME[seat.provider]
-  const handOff = switchable && !seat.active && !cooling
+  const handOff = switchable && !(elsewhere ? seat.inUse : seat.active) && !cooling
   const draft = read(draftAsk)?.seatKey === seat.key ? read(draftAsk)!.draft : undefined
   const confirm = !draft && read(confirming) === seat.key
   const asking = !!draft || confirm
@@ -758,13 +761,13 @@ function SettingsView() {
   )
 }
 
-function ServiceSection({ provider, snap, now }: { provider: Provider; snap: Snapshot; now: number }) {
-  const seats = snap.seats.filter((s) => s.provider === provider)
+function ServiceSection({ provider, seats, snap, now }: { provider: Provider; seats: Snapshot['seats']; snap: Snapshot; now: number }) {
   const on = snap.services?.[provider] !== false
   const name = PROVIDER_NAME[provider]
   // Ready means there is room to hand off to: a limited account (cooling down) and a drained one
   // (10 % or less left in a window) are not, and are counted apart.
-  const states = seats.map((s) => seatStatus(s, now).word)
+  const elsewhere = seats.some((s) => s.inUse)
+  const states = seats.map((s) => seatStatus(s, now, elsewhere).word)
   const limited = states.filter((w) => w === 'limited').length
   const drained = states.filter((w) => w === 'drained').length
   const summary = [
@@ -775,17 +778,16 @@ function ServiceSection({ provider, snap, now }: { provider: Provider; snap: Sna
     .filter(Boolean)
     .join(' · ')
   const rank: Tone[] = ['danger', 'warning', 'success', 'neutral']
-  const active = seats.find((s) => s.active)
+  const active = seats.find((s) => s.inUse) ?? seats.find((s) => s.active)
   // The service light follows the account in use; with none in use, the worst standby.
   const light: SeatStatus = active
-    ? seatStatus(active, now)
-    : { tone: rank.find((t) => seats.some((s) => seatStatus(s, now).tone === t)) ?? 'neutral', word: '', filled: false, dim: true }
+    ? seatStatus(active, now, elsewhere)
+    : { tone: rank.find((t) => seats.some((s) => seatStatus(s, now, elsewhere).tone === t)) ?? 'neutral', word: '', filled: false, dim: true }
   // The service of the agent the user is working with (see `Snapshot.focused`) is outlined in
   // the accent so it stands out from the other services at a glance. No wash behind any service:
   // colour is kept for state, and the brand tile carries the brand.
   const focused = snap.focused === provider
   const order = snap.order?.[provider]
-  const sorted = order ? [...seats].sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key)) : [...seats].sort(seatOrder(now))
   return (
     <Box border={focused ? 'accent' : true} radius="lg" padding="sm" gap="xs">
       {/* The header: the service and its own switch on one line; under it, how many accounts
@@ -846,13 +848,14 @@ function ServiceSection({ provider, snap, now }: { provider: Provider; snap: Sna
       ) : null}
       {/* Custom order: the accounts in that order, with arrows to change it; otherwise in use
           first, then by room. Rows split by hairlines, not cards inside the block. */}
-      {sorted.map((s, i, all) => (
+      {seats.map((s, i, all) => (
         <Stack key={s.key} gap="none">
           <Separator />
           <SeatCard
             seat={s}
             now={now}
             switchable={focused && seats.length > 1}
+            elsewhere={elsewhere}
             {...(order && all.length > 1 ? { place: { first: i === 0, last: i === all.length - 1 } } : {})}
           />
         </Stack>
@@ -863,10 +866,7 @@ function ServiceSection({ provider, snap, now }: { provider: Provider; snap: Sna
 
 function Accounts({ snap }: { snap: Snapshot }) {
   const now = Date.now()
-  // Orca's order, except that the service of the agent the user is working with comes first.
-  const providers = PROVIDERS.filter((p) => snap.seats.some((s) => s.provider === p)).sort(
-    (a, b) => Number(b === snap.focused) - Number(a === snap.focused)
-  )
+  const groups = accountGroups(snap, now)
   // Accounts belong to the Orca that runs the agent: for a project on a paired server the tab
   // shows that server's accounts and says so, since they differ from this computer's.
   const where = (
@@ -883,7 +883,7 @@ function Accounts({ snap }: { snap: Snapshot }) {
       ) : null}
     </>
   )
-  if (providers.length === 0) {
+  if (groups.length === 0) {
     return (
       <Stack gap="md">
         {where}
@@ -896,8 +896,8 @@ function Accounts({ snap }: { snap: Snapshot }) {
   return (
     <Stack gap="md">
       {where}
-      {providers.map((p) => (
-        <ServiceSection key={p} provider={p} snap={snap} now={now} />
+      {groups.map(({ provider, seats }) => (
+        <ServiceSection key={provider} provider={provider} seats={seats} snap={snap} now={now} />
       ))}
     </Stack>
   )

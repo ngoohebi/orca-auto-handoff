@@ -24,6 +24,19 @@ export const AGY_QUOTA = [
   '? for shortcuts                                       auto · Gemini 4 Argon · medium'
 ]
 
+/** REAL: the Claude Code screen while it is waiting to continue automatically. */
+export const CLAUDE_AUTO_CONTINUE_LIMIT = [
+  "  ⎿  You've hit your 5-hour limit · resets 3:20pm (Asia/Taipei)",
+  '⏺ Usage limit reached · set to continue automatically at 3:20pm',
+  '───────────────────────────────────────────────',
+  '❯',
+  '───────────────────────────────────────────────',
+  '  ⚠ Usage limit reached · limit resets 3:20pm',
+  '    Continuing automatically at 3:20pm · Esc to cancel',
+  '  ▶ work      5h ████████ 100%  7d ████████ 100%',
+  '  ⏵⏵ bypass permissions on (shift+tab to cycle)'
+]
+
 export const CLAUDE_SESSION_LIMIT = [
   '⏺ I updated the parser and the tests pass.',
   '',

@@ -17,6 +17,7 @@ import {
   uninstallFromSettings
 } from './statusline.ts'
 import { ConsoleStatusLine, memoryFiles, nodeFiles } from './statusline-files.ts'
+import { antigravityFooter } from '../cli/statusline.ts'
 import type { Snapshot } from './types.ts'
 import { likeOrca } from '../fixtures'
 import { activateWith } from '../worker'
@@ -95,6 +96,18 @@ test('status file: accounts in the order the panel shows them, not the order Orc
     .filter((l) => l.startsWith('seat\t'))
     .map((l) => l.split('\t')[2])
   assert.deepEqual(ids, ['active', 'fresh', 'low', 'unknown', 'limited', 'drained'])
+})
+
+test('status file: the account in use is listed first and marked, as the panel does', () => {
+  const snap = snapshot()
+  snap.seats = [
+    seat('codex', 'x1', 'team@example.com', { active: true }),
+    seat('codex', 'x2', 'solo@example.com', { inUse: true })
+  ]
+  const rows = renderStatusFile(snap, '', NOW).split('\n').filter((l) => l.startsWith('seat\t')).map((l) => l.split('\t'))
+  assert.deepEqual(rows.map((r) => [r[2], r[4]]), [['x2', '1'], ['x1', '0']])
+  const footer = antigravityFooter(renderStatusFile({ ...snap, seats: snap.seats.map((s) => ({ ...s, provider: 'antigravity' as const })) }, '', NOW))
+  assert.match(footer.split('\n')[0]!, /^▶ .*solo/)
 })
 
 test('labels keep the domain when the accounts of a service differ in it', () => {

@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { Seat, SeatUsage, UsageWindow } from '../core/types.ts'
 
@@ -56,11 +56,15 @@ function readKeychainSecret(service: string, account?: string): Promise<string> 
 
 export function parseClaudeOAuthQuota(payload: Json, now: number): SeatUsage {
   const window = (value: Json | null | undefined) => parseWindow({ percent: value?.utilization, resets_at: value?.resets_at })
-  const session = window(payload.five_hour)
-  const weekly = window(payload.seven_day)
+  const session = window(payload?.five_hour)
+  const weekly = window(payload?.seven_day)
   let model: SeatUsage['model']
-  for (const name of ['opus', 'sonnet', 'fable']) {
-    const usage = window(payload[`seven_day_${name}`])
+  for (const [key, raw] of Object.entries(payload ?? {})) {
+    const match = key.match(/^seven_day_([a-z0-9_-]+)$/i)
+    if (!match) continue
+    const name = match[1]!.toLowerCase()
+    if (name === 'oauth_apps') continue
+    const usage = window(raw as Json | null | undefined)
     if (usage && (!model || usage.usedPercent > model.usedPercent)) model = { ...usage, name }
   }
   return {
@@ -143,10 +147,15 @@ export function parseAntigravityQuota(payload: Json, now: number): SeatUsage {
       buckets.set(bucket.bucketId, { usedPercent: Math.round((1 - remaining) * 10_000) / 100, resetsAt: toMs(bucket.resetTime) })
     }
   }
-  const session = buckets.get('gemini-5h') ?? buckets.get('3p-5h')
+  const gemini5h = buckets.get('gemini-5h')
+  const paid5h = buckets.get('3p-5h')
+  // The account's own window is Gemini's: a full Claude/GPT bucket alone must not make the whole
+  // account look exhausted. That bucket is reported as the `model` window (below).
+  const session = gemini5h ?? paid5h
   const weekly = buckets.get('gemini-weekly') ?? buckets.get('3p-weekly')
-  const sharedPaidModels = buckets.get('3p-weekly')
-  const model = weekly !== sharedPaidModels && sharedPaidModels ? { ...sharedPaidModels, name: 'Claude and GPT weekly' } : undefined
+  const paidWeekly = buckets.get('3p-weekly')
+  const fullerPaid = paidWeekly && paid5h ? (paid5h.usedPercent > paidWeekly.usedPercent ? paid5h : paidWeekly) : (paidWeekly ?? paid5h)
+  const model = fullerPaid && weekly !== fullerPaid ? { ...fullerPaid, name: fullerPaid === paid5h ? 'Claude and GPT 5h' : 'Claude and GPT weekly' } : undefined
   return {
     known: !!(session || weekly),
     source: 'live',
@@ -332,7 +341,7 @@ async function probeDevinProfile(file: string, now: () => number): Promise<SeatU
     const credentials = devinCredentials(file)
     if (!credentials) return { known: false, reason: 'sign-in' }
     const version = await new Promise<string>((resolve) => {
-      execFile('devin', ['version'], { timeout: 2000, maxBuffer: 16 * 1024 },
+      execFile('devin', ['version'], { cwd: tmpdir(), timeout: 2000, maxBuffer: 16 * 1024 },
         (error, stdout) => resolve((!error && stdout.match(/\b\d+(?:\.\d+){2,}\b/)?.[0]) || '3000.11.205'))
     })
     const response = await fetch('https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus', {
@@ -611,7 +620,7 @@ export function probeClaudeUsage(opts: { claudeBin?: string; timeoutMs?: number;
   const now = opts.now ?? (() => Date.now())
   // Never a token from the environment: the account is the config folder's.
   const { CLAUDE_CODE_OAUTH_TOKEN: _token, ...env } = process.env
-  const options = { timeout, maxBuffer: 2 * 1024 * 1024, ...(opts.configDir ? { env: { ...env, CLAUDE_CONFIG_DIR: opts.configDir } } : {}) }
+  const options = { cwd: tmpdir(), timeout, maxBuffer: 2 * 1024 * 1024, ...(opts.configDir ? { env: { ...env, CLAUDE_CONFIG_DIR: opts.configDir } } : {}) }
   return new Promise((resolve) => {
     execFile(bin, ['-p', '/usage', '--output-format', 'json'], options, (err, stdout) => {
       if (err) {

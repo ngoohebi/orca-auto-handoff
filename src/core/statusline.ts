@@ -7,7 +7,7 @@
 //
 // The worker writes `~/.orca/account-rotator/status.tsv` whenever the snapshot changes; the script
 // reads it, so the line needs no CLI call and stays under Claude's status line budget.
-import { displayLabels, seatOrder } from './labels.ts'
+import { accountGroups, displayLabels } from './labels.ts'
 import type { Snapshot } from './types.ts'
 
 export { displayLabels }
@@ -55,7 +55,7 @@ const pct = (n: number | undefined) => (typeof n === 'number' ? String(Math.roun
 export const DEFAULT_BAR_WIDTH = 8
 
 /** The tab-separated file the script reads. One `seat` row per account, every provider, in the
- *  order the panel lists them (`seatOrder`), so the line and the panel agree. */
+ *  shared display order. The Claude wrapper prints only the Claude accounts. */
 
 export function renderStatusFile(snapshot: Snapshot, format: string, now: number, barWidth = DEFAULT_BAR_WIDTH, dirs: [string, string][] = []): string {
   const width = Number.isInteger(barWidth) && barWidth >= 1 && barWidth <= 99 ? barWidth : DEFAULT_BAR_WIDTH
@@ -65,10 +65,12 @@ export function renderStatusFile(snapshot: Snapshot, format: string, now: number
     `width\t${width}`,
     `paused\t${snapshot.paused ? 1 : 0}`
   ]
-  const providers = [...new Set(snapshot.seats.map((s) => s.provider))]
-  for (const provider of providers) {
-    const labels = displayLabels(snapshot.seats, provider)
-    for (const seat of snapshot.seats.filter((s) => s.provider === provider).sort(seatOrder(now))) {
+  for (const { provider, seats } of accountGroups(snapshot, now)) {
+    const labels = displayLabels(seats, provider)
+    // The marked account is the one the panel calls active: the account the session on screen
+    // runs on, else (none known) the one new sessions start on.
+    const elsewhere = seats.some((s) => s.inUse)
+    for (const seat of seats) {
       const cooldown = seat.cooldownUntil && seat.cooldownUntil > now ? Math.ceil(seat.cooldownUntil / 1000) : 0
       lines.push(
         [
@@ -76,7 +78,7 @@ export function renderStatusFile(snapshot: Snapshot, format: string, now: number
           seat.provider,
           clean(seat.accountId),
           clean(labels.get(seat.key) ?? seat.label),
-          seat.active ? 1 : 0,
+          (elsewhere ? seat.inUse : seat.active) ? 1 : 0,
           // An account Orca has no fresh numbers for (it has not run yet) is unknown, not 0 % used.
           pct(seat.usage.known ? seat.usage.session?.usedPercent : undefined),
           pct(seat.usage.known ? seat.usage.weekly?.usedPercent : undefined),

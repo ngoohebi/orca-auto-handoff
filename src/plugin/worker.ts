@@ -2,9 +2,12 @@
 // Connects to `oahd` over its Unix domain socket (auto-starting `oahd` on demand), registers as
 // the live Orca host bridge (for `agent.resume`, `notifications.show`, etc.), forwards Orca events
 // to `oahd`, relays panel RPCs & commands to `oahd`, and pushes `oahd` updates to the panel.
+import { existsSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { OahClient } from '../cli/client.ts'
+import { ALL_SETTINGS, checked, LEGACY_KEYS, upgradedValues, wasManual } from '../core/settings.ts'
+import { PROVIDERS, type Snapshot } from '../core/types.ts'
 import { createLineParser, encodeMessage, type WireMessage } from '../daemon/ipc.ts'
 import { resolveOahHome, socketPathFor } from '../daemon/store.ts'
 import '../protocol.ts'
@@ -19,10 +22,158 @@ type BridgeHandle = {
   stop(): void
 }
 
+type SettingsSyncHooks = {
+  onDaemonSettings(values: Record<string, unknown>): void
+  onDaemonSnapshot(snap: Snapshot): void
+  onChainChanged(): void
+  stop(): void
+}
+
+function setupSettingsSync(
+  orca: OrcaWorkerApi,
+  rpc: <T = any>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
+): SettingsSyncHooks | undefined {
+  if (!orca.settings?.get || !orca.settings?.set) return undefined
+
+  const lastPushed = new Map<string, unknown>()
+  let stopped = false
+
+  const pushOne = async (key: string, value: unknown): Promise<void> => {
+    if (stopped || value === undefined || value === null) return
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return
+    if (lastPushed.get(key) === value) return
+    lastPushed.set(key, value)
+    await orca.settings.set(key, value).catch(() => undefined)
+  }
+
+  const initSync = async (): Promise<void> => {
+    try {
+      const orcaStored = { ...((await orca.settings.get()) as Record<string, unknown>) }
+      for (const legacyKey of LEGACY_KEYS) {
+        if (orcaStored[legacyKey] !== undefined) continue
+        const v = await orca.settings.get(legacyKey).catch(() => undefined)
+        if (v !== undefined && v !== null) orcaStored[legacyKey] = v
+      }
+      if (stopped) return
+
+      const exported = await rpc<{ settings?: Record<string, unknown> }>('sync.export', {})
+      if (stopped) return
+      const raw = exported?.settings ?? {}
+
+      const upgraded = upgradedValues(orcaStored)
+      for (const [k, v] of Object.entries(upgraded)) {
+        if (v !== undefined) await pushOne(k, v)
+      }
+      const effective = { ...orcaStored, ...upgraded }
+
+      const seed: Record<string, unknown> = {}
+      for (const spec of ALL_SETTINGS) {
+        if (raw[spec.key] === undefined) {
+          const v = checked(spec, effective[spec.key])
+          if (v !== undefined && v !== spec.default) {
+            seed[spec.key] = v
+            lastPushed.set(spec.key, v)
+          }
+        } else if (orcaStored[spec.key] !== raw[spec.key]) {
+          await pushOne(spec.key, raw[spec.key])
+        } else {
+          lastPushed.set(spec.key, raw[spec.key])
+        }
+      }
+
+      for (const p of PROVIDERS) {
+        const skey = `service_${p}`
+        if (raw[skey] === undefined) {
+          if (typeof effective[skey] === 'boolean' && effective[skey] !== true) {
+            seed[skey] = effective[skey]
+            lastPushed.set(skey, effective[skey])
+          }
+        } else if (typeof raw[skey] === 'boolean') {
+          if (orcaStored[skey] !== raw[skey]) await pushOne(skey, raw[skey])
+          else lastPushed.set(skey, raw[skey])
+        }
+      }
+
+      if (raw.chain === undefined) {
+        if (typeof effective.chain === 'string' && effective.chain.trim() !== '') {
+          seed.chain = effective.chain
+          lastPushed.set('chain', effective.chain)
+        }
+      } else if (typeof raw.chain === 'string') {
+        if (orcaStored.chain !== raw.chain) await pushOne('chain', raw.chain)
+        else lastPushed.set('chain', raw.chain)
+      }
+
+      if (Object.keys(seed).length > 0 && !stopped) {
+        await rpc('sync.import', { config: seed })
+      }
+
+      const unseededDaemon = Object.keys(raw).filter((k) => k !== 'quotaLinks').length === 0
+      if (unseededDaemon && wasManual(orcaStored) && !stopped) {
+        const alreadyMigrated = await orca.storage?.get?.('migrated-manual').catch(() => true)
+        if (alreadyMigrated !== true) {
+          await rpc('pause', { paused: true }).catch(() => undefined)
+          await orca.storage?.set?.('migrated-manual', true).catch(() => undefined)
+        }
+      }
+    } catch (err) {
+      orca.log(`settings sync init failed: ${String((err as Error)?.message ?? err)}`)
+    }
+  }
+
+  const sub = orca.settings.onDidChange?.((change) => {
+    const key = change?.key
+    if (!key || stopped) return
+    void (async () => {
+      const val = await orca.settings.get(key).catch(() => undefined)
+      if (stopped || val === undefined || val === null || lastPushed.get(key) === val) return
+      lastPushed.set(key, val)
+      if (key.startsWith('service_')) {
+        const provider = key.slice('service_'.length)
+        if ((PROVIDERS as readonly string[]).includes(provider) && typeof val === 'boolean') {
+          await rpc('setService', { provider, enabled: val }).catch(() => undefined)
+        }
+      } else if (key === 'chain' || ALL_SETTINGS.some((s) => s.key === key)) {
+        await rpc('settings', { key, value: val }).catch(() => undefined)
+      }
+    })()
+  })
+
+  void initSync()
+
+  return {
+    onDaemonSettings(values: Record<string, unknown>) {
+      if (!values || typeof values !== 'object') return
+      for (const spec of ALL_SETTINGS) {
+        if (values[spec.key] !== undefined) void pushOne(spec.key, values[spec.key])
+      }
+    },
+    onDaemonSnapshot(snap: Snapshot) {
+      if (!snap?.services) return
+      for (const p of PROVIDERS) {
+        if (typeof snap.services[p] === 'boolean') void pushOne(`service_${p}`, snap.services[p])
+      }
+    },
+    onChainChanged() {
+      void rpc<{ settings?: Record<string, unknown> }>('sync.export', {})
+        .then((res) => {
+          const chain = res?.settings?.chain
+          if (typeof chain === 'string') return pushOne('chain', chain)
+        })
+        .catch(() => undefined)
+    },
+    stop() {
+      stopped = true
+      sub?.dispose()
+    }
+  }
+}
+
 function connectBridge(
   orca: OrcaWorkerApi,
   sockPath: string,
-  ensure: () => Promise<void>
+  ensure: () => Promise<void>,
+  syncHooks?: SettingsSyncHooks
 ): BridgeHandle {
   let stopped = false
   let sock: Socket | null = null
@@ -54,9 +205,15 @@ function connectBridge(
 
     const parse = createLineParser((msg: WireMessage) => {
       if (msg.type === 'event') {
-        if (msg.event === 'snapshot') orca.panels.post('rotator.changed', msg.data as any)
-        else if (msg.event === 'settings') orca.panels.post('rotator.settings', msg.data as any)
-        else if (msg.event === 'consoleLine') orca.panels.post('rotator.consoleLine', msg.data as any)
+        if (msg.event === 'snapshot') {
+          syncHooks?.onDaemonSnapshot(msg.data as Snapshot)
+          orca.panels.post('rotator.changed', msg.data as any)
+        } else if (msg.event === 'settings') {
+          syncHooks?.onDaemonSettings(msg.data as Record<string, unknown>)
+          orca.panels.post('rotator.settings', msg.data as any)
+        } else if (msg.event === 'consoleLine') {
+          orca.panels.post('rotator.consoleLine', msg.data as any)
+        }
         return
       }
       if (msg.type === 'req' && msg.method === 'host.call') {
@@ -99,6 +256,7 @@ function connectBridge(
   return {
     stop() {
       stopped = true
+      syncHooks?.stop()
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
@@ -112,6 +270,7 @@ function connectBridge(
 let activeBridge: BridgeHandle | undefined
 
 export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions = {}): Promise<BridgeHandle> {
+  activeBridge?.stop()
   const home = opts.home ?? resolveOahHome()
   const sockPath = opts.sockPath ?? socketPathFor(home)
   const client = new OahClient(home, sockPath)
@@ -123,7 +282,8 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
     return client.call<T>(method, params, timeoutMs)
   }
 
-  const bridge = connectBridge(orca, sockPath, ensure)
+  const syncHooks = setupSettingsSync(orca, rpc)
+  const bridge = connectBridge(orca, sockPath, ensure, syncHooks)
   activeBridge = bridge
 
   // Forward Orca host events to oahd.
@@ -135,8 +295,13 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.events.on('workspace.changed', async () => {
     await rpc('event.workspace', {}).catch(() => undefined)
   })
-  orca.hooks.on('agent.launch.before', (event) => {
-    void rpc('event.launchBefore', (event ?? {}) as Record<string, unknown>).catch(() => undefined)
+  orca.hooks.on('agent.launch.before', async (event) => {
+    const params = (event ?? {}) as Record<string, unknown>
+    if (existsSync(sockPath)) {
+      await client.call('event.launchBefore', params, 1200).catch(() => undefined)
+    } else {
+      void rpc('event.launchBefore', params).catch(() => undefined)
+    }
   })
 
   // Relay Orca commands to oahd.
@@ -148,7 +313,7 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
     return (await rpc<{ message: string }>('nextAccount', { provider: 'codex' })).message
   })
   orca.commands.register('rotator.swapThisPane', async () => {
-    return (await rpc<{ message: string }>('handoff', {})).message
+    return (await rpc<{ message: string }>('handoff', {}, 120_000)).message
   })
   orca.commands.register('rotator.togglePause', async () => {
     const snap = await rpc<{ paused: boolean }>('snapshot', {})
@@ -174,12 +339,16 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.panels.handle('rotator.pause', (input) => rpc('pause', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.setService', (input) => rpc('setService', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.settings', (input) => rpc('settings', (input ?? {}) as Record<string, unknown>))
-  orca.panels.handle('rotator.moveSeat', (input) => rpc('moveSeat', (input ?? {}) as Record<string, unknown>))
+  orca.panels.handle('rotator.moveSeat', async (input) => {
+    const res = await rpc<{ ok: true }>('moveSeat', (input ?? {}) as Record<string, unknown>)
+    syncHooks?.onChainChanged()
+    return res
+  })
   orca.panels.handle('rotator.clearCooldown', (input) => rpc('clearCooldown', (input ?? {}) as Record<string, unknown>))
-  orca.panels.handle('rotator.switchTo', (input) => rpc('switchTo', (input ?? {}) as Record<string, unknown>, 60_000))
+  orca.panels.handle('rotator.switchTo', (input) => rpc('switchTo', (input ?? {}) as Record<string, unknown>, 120_000))
   orca.panels.handle('rotator.focus', () => rpc('focus', {}))
   orca.panels.handle('rotator.cancelWaiting', (input) => rpc('cancelWaiting', (input ?? {}) as Record<string, unknown>))
-  orca.panels.handle('rotator.handoffNow', (input) => rpc('handoffNow', (input ?? {}) as Record<string, unknown>, 60_000))
+  orca.panels.handle('rotator.handoffNow', (input) => rpc('handoffNow', (input ?? {}) as Record<string, unknown>, 120_000))
   orca.panels.handle('rotator.declineHandoff', (input) => rpc('declineHandoff', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.consoleLine', (input) => rpc('consoleLine', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.debug', () => rpc('debug', {}))

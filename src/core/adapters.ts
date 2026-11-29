@@ -21,16 +21,17 @@ export type Adapter = {
 
 /** Error/status markers the agent CLIs put in front of their own messages (Codex `■`,
  *  Antigravity `⚠`, …). Agent prose that merely mentions a limit has none of them. */
-const ERROR_MARK = /^\s*(■|⚠|✗|✘|×|❌|⎿|\[?error\]?\b|error:)/i
+const ERROR_MARK = /^\s*(?:│\s*)?(■|⚠|✗|✘|×|❌|⎿|\[?error\]?\b|error:)/i
+const CLAUDE_LIMIT_WARNING = /^\s*⚠\s+Usage limit reached\b/i
+const CLAUDE_LIMIT_RESET = /^\s*⏺\s+Usage limit reset\s*·\s*Continuing automatically\s*$/i
 
 const CLAUDE: Adapter = {
   provider: 'claude',
   resume: 'by-session-id',
   modelSwitch: (model) => `/model ${model}`,
   prose: /^\s*⏺/,
-  // Claude Code prints limits and API errors as `⎿` result lines or unindented system lines;
-  // indented lines are the continuation of the agent's own reply.
-  banner: /^(\s*⎿|\S)/,
+  // Claude also puts its usage-limit warning below the prompt, with indentation.
+  banner: /^(\s*⎿|\S)|^\s*⚠\s+Usage limit reached\b/i,
   rules: [
     {
       kind: 'auth',
@@ -44,7 +45,7 @@ const CLAUDE: Adapter = {
     },
     {
       kind: 'rate_limit',
-      re: /(usage limit reached|(session|weekly|5-hour|five-hour|usage) limit (reached|hit)|(hit|reached) your (session |weekly |usage )?limit|out of extra usage|rate_limit_error|limit will reset at)/i
+      re: /(usage limit reached|(session|weekly|5-hour|five-hour|usage) limit (reached|hit)|(hit|reached) your ((session|weekly|5-hour|five-hour|usage) )?limit|out of extra usage|rate_limit_error|limit will reset at)/i
     },
     {
       kind: 'api_error',
@@ -108,6 +109,7 @@ export const ADAPTERS: Record<Provider, Adapter> = {
 /** A row of the plugin's own console status line (statusline.ts): `▶ work  5h ███████░  78%  7d …`.
  *  Claude prints one per account under the input box, so they are on every screen read. */
 const STATUS_ROW = '[▶·]\\s.*\\s5h\\s+[█░·]{2,}'
+const INPUT_LINE = /^\s*(?:│\s*)?(?:›|❯|>)(?:\s|$)/
 
 /** Lines that are the agent's input box or footer, never a status message. */
 export const CHROME = new RegExp(`^\\s*(›|❯|>|✻|⏵|◐|←|\\? for shortcuts|─{6,}|╭|╰|│\\s*>|${STATUS_ROW})`)
@@ -124,9 +126,11 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
     .filter((l) => l.trim() !== '' && !CHROME.test(l))
     .slice(-TAIL_WINDOW)
   // Newest line first: the most recent banner decides.
+  let claudeWarning: Signal | undefined
   for (let i = tail.length - 1; i >= 0; i--) {
     if (tail.length - 1 - i > MAX_LINES_AFTER) break
     const line = tail[i]!
+    if (provider === 'claude' && CLAUDE_LIMIT_RESET.test(line)) break
     if (adapter.prose?.test(line) || !adapter.banner.test(line)) continue
     for (const rule of adapter.rules) {
       const m = line.match(rule.re)
@@ -143,10 +147,30 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
       if (resetsAt !== undefined) signal.resetsAt = resetsAt
       const model = rule.model?.(m)
       if (model) signal.model = model
+      if (provider === 'claude' && CLAUDE_LIMIT_WARNING.test(line)) {
+        claudeWarning ??= signal
+        break
+      }
+      if (claudeWarning) {
+        // A resumed pane may redraw the result line without the live warning. Remember the
+        // result line when both describe the same limit, so the redraw is not a new limit.
+        if (/^\s*⎿/.test(line) && (signal.kind === 'rate_limit' || signal.kind === 'model_cap') &&
+            signal.resetsAt !== undefined && signal.resetsAt === claudeWarning.resetsAt) return signal
+        return claudeWarning
+      }
       return signal
     }
   }
-  return null
+  return claudeWarning ?? null
+}
+
+/** A periodic check requires the live warning below Claude's prompt. A transcript can keep
+ *  showing a previous limit after the session has resumed. */
+export function classifyClaudeScreenLimit(lines: readonly string[], now: number): Signal | null {
+  const input = lines.map((line) => INPUT_LINE.test(line)).lastIndexOf(true)
+  if (!lines.slice(input + 1).some((line) => CLAUDE_LIMIT_WARNING.test(line))) return null
+  const signal = classify('claude', lines, now)
+  return signal?.kind === 'rate_limit' || signal?.kind === 'model_cap' ? signal : null
 }
 
 /** Input-box placeholders the CLIs show when nothing is typed. */
@@ -166,7 +190,7 @@ export function hasDraft(lines: readonly string[]): boolean {
 /** The unsent text `hasDraft` sees in the input box, or null when the box is empty. */
 export function draftOf(lines: readonly string[]): string | null {
   const content = lines.map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim() !== '')
-  const at = content.map((l) => /^\s*(│\s*)?(›|❯|>)(\s|$)/.test(l)).lastIndexOf(true)
+  const at = content.map((l) => INPUT_LINE.test(l)).lastIndexOf(true)
   if (at < 0 || !content.slice(at + 1).every((l) => FOOTER.test(l))) return null
   const text = content[at]!
     .replace(/^\s*(│\s*)?(›|❯|>)\s?/, '')
@@ -211,6 +235,12 @@ export function parseReset(text: string, now: number): number | undefined {
   const epoch = text.match(/\|(\d{10})(\d{3})?\b/)
   if (epoch) return Number(epoch[1]) * 1000
 
+  const iso = text.match(/(?:resets?(?:\s+at)?|try again at|available again at|limit will reset at)\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))/i)
+  if (iso) {
+    const parsed = Date.parse(iso[1]!)
+    if (Number.isFinite(parsed) && parsed > now) return parsed
+  }
+
   const dur = text.match(/(?:resets?|try again|available again|retry)\s+in\s+([0-9a-z ,]+)/i)
   if (dur) {
     let total = 0
@@ -219,6 +249,32 @@ export function parseReset(text: string, now: number): number | undefined {
       total += Number(part[1]) * (UNIT_MS[part[2]![0]!.toLowerCase()] ?? 0)
     }
     if (total > 0) return now + total
+  }
+
+  // "resets Dec 3 at 4pm" / "resets Nov 25, 9:30 AM": calendar month + day + clock time.
+  const monthDay = text.match(
+    /(?:resets?(?:\s+on)?|try again(?:\s+on)?|available again(?:\s+on)?)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
+  )
+  if (monthDay) {
+    const monthIdx = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(monthDay[1]!.toLowerCase())
+    const dayNum = Number(monthDay[2])
+    let hour = Number(monthDay[3])
+    const minute = monthDay[4] ? Number(monthDay[4]) : 0
+    const ampm = monthDay[5]?.toLowerCase()
+    if (ampm === 'pm' && hour < 12) hour += 12
+    if (ampm === 'am' && hour === 12) hour = 0
+    if (monthIdx >= 0 && dayNum >= 1 && dayNum <= 31 && hour <= 23 && minute <= 59) {
+      const at = new Date(now)
+      at.setHours(hour, minute, 0, 0)
+      at.setMonth(monthIdx, dayNum)
+      if (at.getTime() <= now) {
+        // A date already past is a banner read after its reset (a stale screen): it says nothing
+        // about the future. Only one far behind is next year's ("resets Jan 2" read in December).
+        if (now - at.getTime() < 180 * 24 * 3_600_000) return undefined
+        at.setFullYear(at.getFullYear() + 1)
+      }
+      return at.getTime()
+    }
   }
 
   // "resets Mon 9am" (weekly and model caps): the next such weekday.
