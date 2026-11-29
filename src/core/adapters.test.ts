@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { classify, classifyClaudeScreenLimit, draftOf, hasDraft, isClaudeHint, parseModelFallback, parseReset } from './adapters.ts'
+import { classify, classifyClaudeScreenLimit, draftOf, exitedSessionId, hasDraft, isClaudeHint, parseModelFallback, parseReset } from './adapters.ts'
 import * as fx from '../fixtures'
 
 const NOW = new Date(2026, 10, 18, 10, 0, 0).getTime()
@@ -203,4 +203,20 @@ test('parseReset: a month-day reset already past is a stale banner, not next yea
   assert.equal(new Date(parseReset('resets Nov 19 at 4pm', NOW)!).getFullYear(), 2026)
   // Far behind: next year's date ("resets Jan 2" read in November).
   assert.equal(new Date(parseReset('resets Jan 2 at 9am', NOW)!).getFullYear(), 2027)
+})
+
+test('the session id an agent prints when it ends: Codex, Antigravity, Claude', () => {
+  const id = '019a2b3c-4d5e-7f60-8123-456789abcdef'
+  assert.equal(exitedSessionId('codex', ['Token usage: total=1', `To continue this session, run codex resume ${id}`, '~/repo $']), id)
+  assert.equal(exitedSessionId('antigravity', ['Resume with -c (or command below):', 'agy --conversation=cv_9f8e7d6c5b4a', '$ ']), 'cv_9f8e7d6c5b4a')
+  assert.equal(exitedSessionId('antigravity', ['agy --resume 9f8e7d6c-5b4a']), '9f8e7d6c-5b4a')
+  assert.equal(exitedSessionId('claude', ['Resume this session with:', `claude --resume ${id}`, '$']), id)
+  // Only the last few lines: an older resume line higher up (an earlier run in the pane) is not it.
+  const older = [`To continue this session, run codex resume ${id}`, '$ codex', ...Array.from({ length: 10 }, (_, i) => `line ${i}`)]
+  assert.equal(exitedSessionId('codex', older), undefined)
+  // Nothing printed, another agent's line, a service with no exit line, or no real id.
+  assert.equal(exitedSessionId('codex', ['■ You hit your usage limit.']), undefined)
+  assert.equal(exitedSessionId('codex', [`claude --resume ${id}`]), undefined)
+  assert.equal(exitedSessionId('opencode', [`codex resume ${id}`]), undefined)
+  assert.equal(exitedSessionId('codex', ['codex resume $(rm -rf ~)']), undefined)
 })

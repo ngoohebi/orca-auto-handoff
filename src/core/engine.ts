@@ -1,6 +1,6 @@
 // The rotator: reacts to agent status, classifies the terminal tail, and swaps seats.
 // Every side effect goes through Deps so tests run it with a fake host, CLI and clock.
-import { ADAPTERS, CHROME, classify, classifyClaudeScreenLimit, countCopies, draftOf, isClaudeHint, parseModelFallback } from './adapters.ts'
+import { ADAPTERS, CHROME, classify, classifyClaudeScreenLimit, countCopies, draftOf, exitedSessionId, isClaudeHint, parseModelFallback } from './adapters.ts'
 import { parseAccounts, type AccountView } from './accounts.ts'
 import { HELD_WORDS, PROVIDER_NAME, clockWords, displayLabels, whyMove } from './labels.ts'
 import { parseLive } from './live-usage.ts'
@@ -2569,6 +2569,10 @@ export class Rotator {
   ): Promise<string | undefined> {
     let reselected = false
     const canResume = this.resumes(pane)
+    // Codex and Antigravity: resumed by id when that works, with a summary hand-off when not.
+    const tryResume = !canResume && config.exactResume && ADAPTERS[pane.agent].resume === 'try-session-id'
+    // What `exactResume` did: the resumed pane, the session id, and whether the old session ended.
+    let exact: { terminalId?: string; sessionId?: string; ended: boolean } = { ended: false }
     const agentId = pane.agentId ?? pane.agent
     const service = PROVIDER_NAME[pane.agent]
     const toLabel = displayLabels(view.seats, pane.agent).get(target.key) ?? target.label
@@ -2679,7 +2683,7 @@ export class Rotator {
       // Note the terminal shown on the host before closing `pane`, so after placing the new
       // background terminal into a real tab below, focus can return to what the user was viewing.
       const restoreTo = await this.focusBefore(pane)
-      let newTerminal: string
+      let newTerminal = ''
       let placed = false
       if (canResume) {
         // agent.resume refuses while the session still runs, so the old pane goes first.
@@ -2693,9 +2697,21 @@ export class Rotator {
         newTerminal = resumed.terminalId
         if (!resumed.started) throw new Error('agent.resume did not start: the session already runs in another pane')
       } else {
+        // Unsent text never goes with these (`goes` above), so the session is tried by id only
+        // with an empty input box.
+        if (tryResume && box === null) {
+          exact = await this.exactResume(pane, agentId)
+          if (exact.ended) closing = true
+        }
+      }
+      if (exact.terminalId) {
+        newTerminal = exact.terminalId
+      } else if (!canResume) {
         // A handoff starts a new session: launch it first, wait until it is ready and has the
         // hand-off summary prompt, and close the old pane only once that succeeds, so a failed
-        // launch or stalled sign-in loses nothing.
+        // launch or stalled sign-in loses nothing. (After a resume by id that failed, the old
+        // session has ended already: nothing of it is waited for or closed again.)
+        const ended = exact.ended
         const launched = await this.deps.host.call('agent.launch', {
           workspaceId: pane.workspaceId,
           agent: agentId,
@@ -2711,7 +2727,7 @@ export class Rotator {
             pane.server,
             async () => {
               if (reason !== 'manual' && !(await this.allowed(pane.agent))) return false
-              return (await this.turnState(pane)) === 'idle'
+              return ended || (await this.turnState(pane)) === 'idle'
             },
             async () => {
               if (placed) return
@@ -2742,7 +2758,7 @@ export class Rotator {
           }
           // Waiting for the new session took seconds: re-check that the old pane is still idle,
           // its input box is not changing, and automatic hand-off was not paused meanwhile.
-          const afterWait = await this.lastLook(pane, box, lines)
+          const afterWait = ended ? null : await this.lastLook(pane, box, lines)
           if (afterWait) {
             await this.abandonLaunch(newTerminal, pane.server)
             this.deps.log(`${pane.agent} ${pane.terminalId}: ${afterWait === 'busy' ? 'in the middle of a turn again' : afterWait === 'unchecked' ? 'could not check the session' : 'the input box is changing'}, keeping the old pane open`)
@@ -2763,12 +2779,18 @@ export class Rotator {
           throw error
         }
         closing = true
-        await this.closePane(pane)
+        if (!ended) await this.closePane(pane)
+        // The agent ended in its pane, which printed no id: only its shell is left there.
+        else if (!exact.sessionId) await this.closePane(pane)
       }
       // Orca's `agent.resume` and `agent.launch` start the new pane with `presentation: 'background'`,
       // leaving it headless outside any real tab group (which can leave a paired client showing a
       // black pane for the closed tab). Adopt it into a real tab now, then restore host focus.
       if (!placed) await this.placePane(newTerminal, restoreTo, pane.server)
+      // The session went on as itself: resumed by id, Claude's way or (`tryResume`) by the id
+      // Orca had or the agent printed when it ended.
+      const resumedAs = canResume || !!exact.terminalId
+      const sessionNow = pane.sessionId ?? exact.sessionId
       // The resumed session redraws the same transcript, old banner included, possibly a while
       // after it starts: carry what this pane had already handled over to the new one.
       // With a session id the record is per session and carries over by itself.
@@ -2783,7 +2805,7 @@ export class Rotator {
         provider: pane.agent,
         terminalId: newTerminal,
         reason,
-        result: canResume ? 'resumed' : 'handoff',
+        result: resumedAs ? 'resumed' : 'handoff',
         ...(from ? { from: from.key } : {}),
         to: target.key,
         why: whyLine
@@ -2793,9 +2815,9 @@ export class Rotator {
       this.publishNow()
       // Why the first message was not typed into the resumed pane, if it was not.
       let left: 'busy' | 'blocked' | 'draft' | 'unchecked' | 'untyped' | null = null
-      if (canResume) {
-        const readyState = await this.waitReady(newTerminal, pane.workspaceId, pane.sessionId)
-        await this.seedSeen(newTerminal, pane.agent, pane.sessionId)
+      if (resumedAs) {
+        const readyState = await this.waitReady(newTerminal, pane.workspaceId, sessionNow)
+        await this.seedSeen(newTerminal, pane.agent, sessionNow)
         // The first message makes the agent work: it is typed only where work was interrupted (a
         // limit, or the wake of a session parked at one). A session that had finished its turn
         // and was moved as advice (early, idle, expiring quota, switch-back) or by hand is
@@ -2806,7 +2828,7 @@ export class Rotator {
         } else if (config.autoMessage && closesUnasked) {
           // The resumed pane takes a while to be ready, and the user can be in it already: typing
           // would send their unsent text with the message, or land in a turn they started.
-          const resumed: PaneInfo = { ...pane, terminalId: newTerminal }
+          const resumed: PaneInfo = { ...pane, terminalId: newTerminal, ...(sessionNow ? { sessionId: sessionNow } : {}) }
           const turn = await this.turnState(resumed)
           // (A resumed pane Orca does not list yet is typed into as before, once its box is known to be empty.)
           left = turn === 'busy' ? 'busy' : turn === 'unknown' ? 'unchecked' : await this.draftIn(resumed, [])
@@ -2904,12 +2926,15 @@ export class Rotator {
       }
       // The unsent text that was to go along is kept in full, whatever became of the old pane
       // (unless the pane was not closed and another account is tried: it is still in its box).
-      this.record({ provider: pane.agent, terminalId: pane.terminalId, reason, result: 'failed', ...(from ? { from: from.key } : {}), to: target.key, detail: message.slice(0, 200), ...(carry && !again ? { unsent: carry } : {}) })
+      // The old session was ended to read its id (or closed to resume it): how to go on with it.
+      const exitCmd = exact.ended && exact.sessionId ? ADAPTERS[pane.agent].exit?.command(exact.sessionId) : undefined
+      const resumeNote = exitCmd ? ` The old session was ended; to continue it, open a new tab and run: ${exitCmd}` : ''
+      this.record({ provider: pane.agent, terminalId: pane.terminalId, reason, result: 'failed', ...(from ? { from: from.key } : {}), to: target.key, detail: `${message.slice(0, 200)}${exitCmd ? ` · to continue the old session: ${exitCmd}` : ''}`, ...(carry && !again ? { unsent: carry } : {}) })
       await this.save()
       // Nothing was closed when another account is tried, so the text is still in the input box.
       const kept = carry && !again ? ` Your unsent text is kept in History: “${fullQuote(carry)}”.` : ''
       const next = again ? ' The session was not closed; another account is tried next.' : ''
-      await this.deps.notify('Auto Hand-off', `${service}: hand-off to ${toLabel} failed: ${message.replace(/[.\s]+$/, '')}.${next}${kept}`)
+      await this.deps.notify('Auto Hand-off', `${service}: hand-off to ${toLabel} failed: ${message.replace(/[.\s]+$/, '')}.${next}${kept}${resumeNote}`)
       this.publishNow()
       return `Hand-off to ${toLabel} failed: ${message}`
     } finally {
@@ -2917,6 +2942,55 @@ export class Rotator {
       this.boxes.delete(pane.terminalId)
       // The pane was replaced: the next focus read starts afresh rather than count as the user.
       this.lastScene = undefined
+    }
+  }
+
+  /** A `try-session-id` service (Codex, Antigravity): the same session resumed on the new
+   *  account by its id. Orca's id when it has one; else the agent is ended in its pane (`/exit`)
+   *  and the id read from the resume line it prints then. `terminalId` once the resumed session
+   *  is up; otherwise the caller hands off with a summary. `ended`: the old session no longer
+   *  runs (its pane closed, or the agent in it ended); `sessionId`: its id, when known. */
+  private async exactResume(pane: PaneInfo, agentId: string): Promise<{ terminalId?: string; sessionId?: string; ended: boolean }> {
+    const exit = ADAPTERS[pane.agent].exit
+    let sessionId = pane.sessionId
+    if (!sessionId) {
+      if (!exit) return { ended: false }
+      try {
+        await this.type(pane.terminalId, exit.text, pane.server)
+      } catch (error) {
+        this.deps.log(`${pane.agent} ${pane.terminalId}: could not end it to read its session id: ${String((error as Error)?.message ?? error)}`)
+        return { ended: false }
+      }
+      for (let i = 0; i < 20 && !sessionId; i++) {
+        await this.deps.sleep(500)
+        const read = await this.deps.host.call('terminal.read', { terminalId: pane.terminalId, maxLines: 80 }).catch(() => null)
+        if (read) sessionId = exitedSessionId(pane.agent, read.lines)
+      }
+      if (!sessionId) {
+        // No id: the session ended only if Orca no longer lists an agent in the pane. Otherwise
+        // `/exit` did not take (or the agent asked something back): it still runs, and the
+        // summary hand-off treats it as running (it waits for a turn the user starts there).
+        const ended = (await this.turnState(pane)) === 'gone'
+        this.deps.log(`${pane.agent} ${pane.terminalId}: ${ended ? 'ended, but printed no session id' : '/exit did not end it'}; handing off with a summary`)
+        return { ended }
+      }
+      this.deps.log(`${pane.agent} ${pane.terminalId}: ended; it printed session ${sessionId}`)
+    }
+    // agent.resume refuses while the session still runs, so the old pane goes first.
+    await this.closePane(pane)
+    try {
+      const resumed = await this.deps.host.call('agent.resume', { workspaceId: pane.workspaceId, agent: agentId as any, sessionId })
+      if (!resumed.started) throw new Error('the session already runs in another pane')
+      // A session the new account cannot open exits (its pane leaves Orca's list) and never
+      // becomes ready: the summary hand-off takes over.
+      if ((await this.waitReady(resumed.terminalId, pane.workspaceId, sessionId)) === 'timeout') {
+        await this.abandonLaunch(resumed.terminalId, pane.server)
+        throw new Error('the resumed session did not become ready')
+      }
+      return { terminalId: resumed.terminalId, sessionId, ended: true }
+    } catch (error) {
+      this.deps.log(`${pane.agent} ${pane.terminalId}: resuming session ${sessionId} failed (${String((error as Error)?.message ?? error)}); handing off with a summary`)
+      return { sessionId, ended: true }
     }
   }
 

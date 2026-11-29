@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "oah",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "OAH (Orca Auto Hand-off): CLI-first automatic account hand-off daemon (`oah` / `oahd`) with a thin Orca panel and event bridge.",
   "author": {
     "name": "ngoohebi",
@@ -20,7 +20,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.7.2",
+        "title": "OAH (Orca Auto Hand-off) v0.7.3",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -221,6 +221,13 @@
         "type": "number",
         "default": 10,
         "description": "One reminder when the session on screen has waited this long to hand off. 0 = none. 0 to 1440 min."
+      },
+      {
+        "key": "exact_resume",
+        "title": "Advanced: Resume Codex and Antigravity sessions by ID",
+        "type": "boolean",
+        "default": true,
+        "description": "Codex and Antigravity: at a limit, or when you hand off by hand, the same session is resumed on the next account by its ID (Orca's, or the one the agent prints when OAH ends it with /exit), and a summary hand-off is used only when that fails. Off: always a new session with a summary."
       },
       {
         "key": "restore_unsent_text",

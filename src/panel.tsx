@@ -701,7 +701,7 @@ const USAGE_KEYS = ['direct_quota', 'console_statusline']
 const ADVANCED_GROUPS: { title: string; keys: string[] }[] = [
   { title: 'Early hand-offs', keys: ['away_minutes', 'early_minutes', 'early_percent_left', 'idle_minutes', 'switch_cooldown_minutes'] },
   { title: 'Session on screen', keys: ['active_countdown_seconds', 'active_presence_seconds', 'active_reminder_minutes'] },
-  { title: 'Limits and errors', keys: ['restore_unsent_text', 'auto_message', 'max_api_retries', 'model_fallback', 'model_window_policy', 'default_cooldown_minutes'] },
+  { title: 'Limits and errors', keys: ['exact_resume', 'restore_unsent_text', 'auto_message', 'max_api_retries', 'model_fallback', 'model_window_policy', 'default_cooldown_minutes'] },
   { title: 'Other', keys: [] }
 ]
 

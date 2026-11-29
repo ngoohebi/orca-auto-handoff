@@ -1,4 +1,4 @@
-# OAH (Orca Auto Hand-off) v0.7.2
+# OAH (Orca Auto Hand-off) v0.7.3
 
 **Hit a rate limit? Auto-switch to your next account and keep working.**
 
@@ -27,7 +27,8 @@ Product page: <https://ngoohebi.github.io/orca-auto-handoff/>
 
 ### Same-Service Account Pooling & Hand-off
 - **Claude (exact resume):** Cools down the limited account, selects the next healthy Claude account (`orca account select`), safely closes the old pane, resumes the exact same session (`agent.resume`), types `"Continue."` (only after a limit or API error interruption), restores plain unsent text via bracketed paste, and adopts the new pane into a real tab.
-- **Codex, Antigravity, OpenCode, Devin (summary hand-off):** These providers cannot resume a session by ID on another account, so OAH hands them off only at a real limit (or when you click **Early hand off**) into a new session with a structured summary (≤4,096 chars) laid out like Orca's own **Hand off to agent** prompt: the stop reason, session title and Orca task, branch, the session's **last user prompt** and **last assistant update** (read with `orca agent list`/`read`; nudges like `Continue.` or `cont` are skipped), `git status`, `git diff --stat`, and the newest terminal output to fill the rest. It marks the quoted context as reference data only (not instructions), and tells the new agent to check the workspace first, then continue, or say the task is done and wait. The old pane closes only once the new session has the summary. If the new session stops on a trust or sign-in prompt, the old pane stays open and OAH asks you to answer the prompt instead of launching again.
+- **Codex and Antigravity (exact resume, summary as fallback):** At a real limit (or when you click **Early hand off**), OAH resumes the same session on the next account by its ID (`agent.resume`): Orca's session ID when it has one; otherwise OAH ends the agent with `/exit` and reads the resume line it prints (`codex resume <id>`, `agy --conversation=<id>`). If no ID is printed, or the new account cannot open the session, it falls back to the summary hand-off below. If both fail after the agent was ended, the notification gives the command to resume it by hand. Turn this off with `exact_resume` to always use the summary.
+- **OpenCode, Devin (summary hand-off):** OAH hands them off only at a real limit (or when you click **Early hand off**) into a new session with a structured summary (≤4,096 chars) laid out like Orca's own **Hand off to agent** prompt: the stop reason, session title and Orca task, branch, the session's **last user prompt** and **last assistant update** (read with `orca agent list`/`read`; nudges like `Continue.` or `cont` are skipped), `git status`, `git diff --stat`, and the newest terminal output to fill the rest. It marks the quoted context as reference data only (not instructions), and tells the new agent to check the workspace first, then continue, or say the task is done and wait. The old pane closes only once the new session has the summary. If the new session stops on a trust or sign-in prompt, the old pane stays open and OAH asks you to answer the prompt instead of launching again.
 - **When every account is used up:** Sessions wait for the earliest reset and continue automatically (or stop if *When everything is used up* is set to *Stop*). If a waiting session's own account resets first, it continues right where it is.
 
 ### Direct Live Quota (on by default)
@@ -51,7 +52,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Per-Model Weekly Cap Policy (`model_window_policy`):** Choose `fallback-model` (try `/model <next>` first), `rotate` (proactively rotate away on model weekly caps like Claude Fable and avoid accounts with 0% left in that bucket), or `ignore`.
 
 ### Quiet 3-Tab Orca Panel
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.7.2`), with current state, reading age, and refresh icon directly below.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.7.3`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows with one-line service headers, status beside each account name, and right-aligned actions (**Early hand off**, **End cooldown**). **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone).
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, and explicit **Save / Undo** buttons for typed values.
@@ -91,6 +92,7 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 | `active_countdown_seconds` | `60` | `10–3600` s | Countdown duration before moving an on-screen session |
 | `active_presence_seconds` | `300` | `10–3600` s | How long activity counts as being at Orca |
 | `active_reminder_minutes` | `10` | `0–1440` min | One reminder when an on-screen session waits this long (`0` = none) |
+| `exact_resume` | `true` | boolean | Resume Codex/Antigravity sessions by ID (Orca's, or the one printed after `/exit`), summary hand-off as fallback |
 | `restore_unsent_text` | `true` | boolean | Restore plain unsent text via bracketed paste (Claude) |
 | `auto_message` | `Continue.` | text | First message typed after a limit/API error interruption |
 | `max_api_retries` | `6` | `0–50` | Fibonacci-backoff retries on 5xx / overloaded errors |
@@ -113,7 +115,7 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 ## Known Limitations
 
 - Closing a pane stops background shell jobs or dev servers running inside that pane.
-- Codex, Antigravity, OpenCode, and Devin start a new session with a ≤4,096-char summary at real limits only.
+- Codex and Antigravity are resumed by ID only at real limits or by hand (never as early/idle advice); OpenCode and Devin start a new session with a ≤4,096-char summary at real limits only.
 - Antigravity direct quota checks apply to the account signed in on this Mac; other saved profiles fall back to Orca's cached readings.
 - Scroll position is not preserved across pane hand-offs.
 - The Claude console status line is a POSIX `sh` script (macOS/Linux/WSL).

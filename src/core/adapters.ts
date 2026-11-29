@@ -7,8 +7,13 @@ type Rule = { kind: SignalKind; re: RegExp; model?: (m: RegExpMatchArray) => str
 
 export type Adapter = {
   provider: Provider
-  /** How the plugin continues a session on another seat of the same provider. */
-  resume: 'by-session-id' | 'handoff-only'
+  /** How the plugin continues a session on another seat of the same provider: resumed by its id
+   *  (`by-session-id`); resumed by its id at a limit or by hand, with a summary hand-off when that
+   *  fails (`try-session-id`); or a new session with a summary (`handoff-only`). */
+  resume: 'by-session-id' | 'try-session-id' | 'handoff-only'
+  /** Ending the agent in its pane, and the line it prints then that names the session: how the
+   *  session id is had when Orca has none. `command(id)` resumes it by hand. */
+  exit?: { text: string; resumeLine: RegExp; command: (id: string) => string }
   rules: Rule[]
   /** Lines that are the agent's own prose (never a CLI banner), e.g. Claude's `⏺` replies. */
   prose?: RegExp
@@ -25,9 +30,13 @@ const ERROR_MARK = /^\s*(?:│\s*)?(■|⚠|✗|✘|×|❌|⎿|\[?error\]?\b|err
 const CLAUDE_LIMIT_WARNING = /^\s*⚠\s+Usage limit reached\b/i
 const CLAUDE_LIMIT_RESET = /^\s*⏺\s+Usage limit reset\s*·\s*Continuing automatically\s*$/i
 
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+
 const CLAUDE: Adapter = {
   provider: 'claude',
   resume: 'by-session-id',
+  // "Resume this session with:" / "claude --resume <id>".
+  exit: { text: '/exit', resumeLine: new RegExp(`\\bclaude\\s+--resume\\s+(${UUID})\\b`, 'i'), command: (id) => `claude --resume ${id}` },
   modelSwitch: (model) => `/model ${model}`,
   prose: /^\s*⏺/,
   // Claude also puts its usage-limit warning below the prompt, with indentation.
@@ -56,9 +65,12 @@ const CLAUDE: Adapter = {
 
 const CODEX: Adapter = {
   provider: 'codex',
-  // Each Orca Codex account keeps its own sessions/ folder, so a session id from one seat may not
-  // exist on another. Until a live check proves otherwise the engine hands off instead.
-  resume: 'handoff-only',
+  // Orca's Codex accounts share one sessions/ folder (live: each account's `sessions` links to
+  // ~/.codex/sessions), and Orca's `agent.resume` takes Codex. Still untried on every setup: a
+  // resume that does not come up falls back to a summary hand-off.
+  resume: 'try-session-id',
+  // "To continue this session, run codex resume <id>".
+  exit: { text: '/exit', resumeLine: new RegExp(`\\bcodex\\s+resume\\s+(${UUID})\\b`, 'i'), command: (id) => `codex resume ${id}` },
   modelSwitch: (model) => `/model ${model}`,
   banner: ERROR_MARK,
   rules: [
@@ -73,7 +85,10 @@ const CODEX: Adapter = {
 
 const ANTIGRAVITY: Adapter = {
   provider: 'antigravity',
-  resume: 'handoff-only',
+  // Accounts are sign-ins only; conversations stay in one ~/.gemini/antigravity for all of them.
+  resume: 'try-session-id',
+  // "Resume with -c (or command below):" / "agy --conversation=<id>" (also -r / --resume <id>).
+  exit: { text: '/exit', resumeLine: /\bagy\s+(?:--conversation=|--resume\s+|-r\s+)([A-Za-z0-9_-]{8,128})(?![A-Za-z0-9_-])/, command: (id) => `agy --conversation=${id}` },
   banner: ERROR_MARK,
   rules: [
     { kind: 'auth', re: /(sign in again|not signed in|unauthenticated)/i },
@@ -328,4 +343,18 @@ export function parseModelFallback(text: string): Partial<Record<Provider, strin
       .filter(Boolean)
   }
   return out
+}
+
+/** The session id an agent printed when it ended (its resume line), from the last few lines of
+ *  its pane: the line it prints on exit is just above the shell prompt, and an older one higher
+ *  up (an earlier run in the same pane) is not taken. */
+export function exitedSessionId(provider: Provider, lines: readonly string[], within = 8): string | undefined {
+  const exit = ADAPTERS[provider].exit
+  if (!exit) return undefined
+  const tail = lines.filter((l) => l.trim()).slice(-within)
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const m = tail[i]!.match(exit.resumeLine)
+    if (m?.[1]) return m[1]
+  }
+  return undefined
 }

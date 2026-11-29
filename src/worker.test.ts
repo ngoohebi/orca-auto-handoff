@@ -95,6 +95,11 @@ function world(options: {
   conversations?: Record<string, { prompts: string[]; reply: string | null }>
   /** What the daemon finds of a Claude session Orca has no id for (session-lookup.ts). */
   claudeResume?: Deps['claudeResume']
+  /** What a pane shows once `/exit` is typed into it: its agent ends (Orca lists it no more)
+   *  and these lines are its screen (live: Codex prints how to resume, then the shell prompt). */
+  exits?: Record<string, string[]>
+  /** `agent.resume` fails for this agent (live: a session the new account cannot open). */
+  resumeFails?: (agent: string) => boolean
 }) {
   // Each world gets its own copy of the lines: tests add to a pane's tail (`w.tails.t1!.push`), and
   // the fixtures are shared. (Until fix round 15 such a push changed `fx.CLAUDE_SESSION_LIMIT`
@@ -109,6 +114,13 @@ function world(options: {
   const cliCalls: string[] = []
   const lateFrom: Record<string, string> = {}
   const deliver = (terminalId: string, text: string) => {
+    const exited = text === '/exit' ? options.exits?.[terminalId] : undefined
+    if (exited) {
+      options.tails[terminalId] = [...exited]
+      const i = panes.findIndex((p) => p.terminalId === terminalId)
+      if (i >= 0) panes.splice(i, 1)
+      return
+    }
     const from = lateFrom[terminalId]
     if (from) {
       options.tails[terminalId] = [...(options.tails[from] ?? []), `❯ ${text}`]
@@ -255,6 +267,7 @@ function world(options: {
         return { closed: true }
       },
       'agent.resume': ({ agent, sessionId }: { agent: string; sessionId: string }) => {
+        if (options.resumeFails?.(agent)) throw Object.assign(new Error(`no ${agent} session ${sessionId}`), { code: 'action_failed' })
         const from = Object.keys(options.tails).find((t) => panes.every((p) => p.terminalId !== t) && options.tails[t]?.length)
         act('resume', { agent, sessionId })
         return { terminalId: spawn(agent, sessionId, from), started: true }
@@ -690,6 +703,7 @@ test('same service only: every Claude account limited parks the session, never h
 
 test('Codex hand-off prompt: Orca-style layout with the last prompt and reply, skipping OAH\'s own Continue.', async () => {
   const w = world({
+    settings: { exact_resume: false },
     panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'cs1', title: 'fix parser', task: { title: 'Parser fixes' } } as any],
     tails: { t1: fx.CODEX_USAGE_LIMIT },
     conversations: { t1: { prompts: ['Continue.', 'Make the parser accept trailing commas'], reply: 'Added a test; the fix in parser.ts is half done.' } }
@@ -711,6 +725,7 @@ test('Codex hand-off prompt: Orca-style layout with the last prompt and reply, s
 
 test('Codex hand-off prompt: a long conversation still fits Orca\'s 4,096-character limit', async () => {
   const w = world({
+    settings: { exact_resume: false },
     panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'cs1', title: 'fix parser' }],
     tails: { t1: [...Array.from({ length: 200 }, (_, i) => `output line ${i} ${'x'.repeat(60)}`), ...fx.CODEX_USAGE_LIMIT] },
     conversations: { t1: { prompts: ['p'.repeat(9000)], reply: 'r'.repeat(9000) } }
@@ -726,6 +741,7 @@ test('Codex hand-off prompt: a long conversation still fits Orca\'s 4,096-charac
 
 test('Codex limit: next Codex account, continued by a same-service handoff with git context', async () => {
   const w = world({
+    settings: { exact_resume: false },
     panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'cs1', title: 'fix parser' }],
     tails: { t1: fx.CODEX_USAGE_LIMIT }
   })
@@ -745,6 +761,95 @@ test('Codex limit: next Codex account, continued by a same-service handoff with 
   const state = w.host.data().storage.state as RotatorState
   assert.equal(state.history.at(-1)?.result, 'handoff')
   assert.equal(state.paneSeat.t2, 'codex:system')
+  await worker.deactivate()
+})
+
+const CODEX_ID = '019a2b3c-4d5e-7f60-8123-456789abcdef'
+/** What Codex prints when it ends (live 0.172): usage, how to resume, then the shell prompt. */
+const CODEX_EXIT = ['Token usage: total=12,345 input=10,000 output=2,345', 'To continue this session, run codex resume 019a2b3c-4d5e-7f60-8123-456789abcdef', '~/repo $']
+
+test('Codex limit, Orca knows the session: the same session is resumed on the next account', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'cs1', title: 'fix parser' }],
+    tails: { t1: fx.CODEX_USAGE_LIMIT }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(w.cliCalls.filter((c) => c.startsWith('select')), ['select codex system'])
+  assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'codex', sessionId: 'cs1' }])
+  assert.equal(w.host.callsOf('agent.launch').length, 0)
+  assert.deepEqual(w.typed.filter((t) => t.terminalId === 't1'), [])
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  // Work stopped at a limit: the first message goes into the resumed session.
+  assert.deepEqual(w.typed.filter((t) => t.terminalId === 't2').map((t) => t.text), ['Continue.'])
+  const state = stored(w)
+  assert.equal(state.history.at(-1)?.result, 'resumed')
+  assert.equal(state.paneSeat.t2, 'codex:system')
+  await worker.deactivate()
+})
+
+test('Codex limit, Orca has no session id: Codex is ended, and the session id it prints is resumed', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'done', title: 'fix parser' }],
+    tails: { t1: [...fx.CODEX_USAGE_LIMIT] },
+    exits: { t1: CODEX_EXIT }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(w.typed.filter((t) => t.terminalId === 't1').map((t) => t.text), ['/exit'])
+  assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'codex', sessionId: CODEX_ID }])
+  assert.equal(w.host.callsOf('agent.launch').length, 0)
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  assert.equal(stored(w).history.at(-1)?.result, 'resumed')
+  await worker.deactivate()
+})
+
+test('Codex: /exit that does not end it (no id printed, still running) falls back to a summary, old pane closed only after', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'done', title: 'fix parser' }],
+    tails: { t1: [...fx.CODEX_USAGE_LIMIT] }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(w.typed.filter((t) => t.terminalId === 't1').map((t) => t.text), ['/exit'])
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(w.host.callsOf('agent.launch').length, 1)
+  const order = w.acts.filter((a) => a.kind === 'launch' || a.kind === 'close').map((a) => a.kind)
+  assert.deepEqual(order, ['launch', 'close'])
+  assert.equal(stored(w).history.at(-1)?.result, 'handoff')
+  await worker.deactivate()
+})
+
+test('Codex: a resume the new account refuses falls back to a summary hand-off', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'done', title: 'fix parser' }],
+    tails: { t1: [...fx.CODEX_USAGE_LIMIT] },
+    exits: { t1: CODEX_EXIT },
+    resumeFails: (agent) => agent === 'codex'
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(w.host.callsOf('agent.resume').length, 1)
+  const launches = w.host.callsOf('agent.launch') as { prompt: string }[]
+  assert.equal(launches.length, 1)
+  assert.match(launches[0]!.prompt, /usage limit/)
+  assert.equal(stored(w).history.at(-1)?.result, 'handoff')
+  await worker.deactivate()
+})
+
+test('Codex: when the resume and the summary both fail, the notice says how to continue the ended session', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'done', title: 'fix parser' }],
+    tails: { t1: [...fx.CODEX_USAGE_LIMIT] },
+    exits: { t1: CODEX_EXIT },
+    resumeFails: (agent) => agent === 'codex'
+  })
+  const worker = await w.mount()
+  w.host.respond('agent.launch', () => { throw Object.assign(new Error('launch refused'), { code: 'action_failed' }) })
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  const notes = w.host.callsOf('notifications.show').map((n: any) => String(n.body))
+  assert.ok(notes.some((n) => n.includes(`codex resume ${CODEX_ID}`)), notes.join('\n'))
+  assert.match(stored(w).history.at(-1)?.detail ?? '', new RegExp(`to continue the old session: codex resume ${CODEX_ID}`))
   await worker.deactivate()
 })
 
@@ -3408,6 +3513,7 @@ test('unsent text: a limit on a paused or switched-off service is only noted, as
 
 test('unsent text: a Codex limit (handoff) launches nothing and closes nothing until it is gone', async () => {
   const w = world({
+    settings: { exact_resume: false },
     panes: [{ terminalId: 'k1', agent: 'codex', state: 'done', sessionId: 'cs1' }],
     tails: { k1: [...fx.CODEX_USAGE_LIMIT, '', '› and bump the version', '  gpt-5 default · ~/projects/demo'] }
   })
@@ -4600,6 +4706,7 @@ test('fail closed, by hand: a session that cannot be checked once the account is
 test('services that cannot resume a session (Codex): a running pane moves only at a real limit, never as advice', async () => {
   // x1 is at 100 %: a finished turn there, and then an idle pane, would be moved as advice.
   const w = world({
+    settings: { exact_resume: false },
     panes: [{ terminalId: 'k1', agent: 'codex', state: 'done', sessionId: 'cs1' }],
     tails: { k1: ['• Updated the parser.', '', '› Ask Codex to do anything', '  gpt-5 default · ~/projects/demo'] },
     state: { paneSeat: { k1: 'codex:x1' } }
@@ -5353,6 +5460,7 @@ test('a service that starts a new session: text typed while the summary is put t
   const drafts: Record<string, string> = {}
   let typing = true
   const w = world({
+    settings: { exact_resume: false },
     panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'cs1', title: 'fix parser' }],
     tails: { t1: fx.CODEX_USAGE_LIMIT },
     drafts,
@@ -5663,7 +5771,7 @@ test('unsent text: a Codex session that waits for it says so once, also with Put
   const w = world({
     panes: [{ terminalId: 'k1', agent: 'codex', state: 'done', sessionId: 'cs1' }],
     tails: { k1: [...fx.CODEX_USAGE_LIMIT, '', '› and bump the version', '  gpt-5 default · ~/projects/demo'] },
-    settings: { restore_unsent_text: true }
+    settings: { exact_resume: false, restore_unsent_text: true }
   })
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('k1'))
@@ -5690,7 +5798,7 @@ test('Codex hand-off after a wait: the summary names the limit and never repeats
   const w = world({
     panes: [{ terminalId: 'k1', agent: 'codex', state: 'done', sessionId: 'cs1' }],
     tails: { k1: fx.CODEX_USAGE_LIMIT },
-    settings: { active_terminal: 'wait' },
+    settings: { exact_resume: false, active_terminal: 'wait' },
     activeTerminals: ['k1'],
     focusedTerminals: ['k1']
   })
@@ -6249,6 +6357,9 @@ async function madeUp(seed: number, hard = false) {
     when_all_used: r.pick(['wait', 'wait', 'stop']),
     active_terminal: r.pick(['ask', 'careful', 'wait', 'now']),
     restore_unsent_text: restore,
+    // A third of the situations resume Codex and Antigravity by id first, the rest hand them off with a
+    // summary; from the seed, so the rest of each situation stays as it was.
+    exact_resume: seed % 3 === 0,
     away_minutes: r.pick([0, 0, 10]),
     idle_minutes: r.pick([15, 15, 0]),
     model_fallback: r.chance(0.4) ? 'claude=sonnet,haiku' : '',
@@ -6779,7 +6890,7 @@ test('a service that starts a new session: the summary is never longer than Orca
     const w = world({
       panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'cs1', title: 'fix parser' }],
       tails: { t1: [...output, ...fx.CODEX_USAGE_LIMIT] },
-      settings: { handoff_max_chars: max }
+      settings: { exact_resume: false, handoff_max_chars: max }
     })
     const worker = await w.mount()
     await worker.emit('agent.status.changed', statusEvent('t1'))
@@ -7880,7 +7991,7 @@ test('Antigravity early hand-off waits for agy sign-in, sends the dropped summar
     async draft() { return '' }
   }
   const host = mockHost({
-    settings: {},
+    settings: { exact_resume: false },
     storage: {},
     results: {
       'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'feat/theme', hostId: 'local' }], truncated: false },
@@ -7965,7 +8076,7 @@ test('Antigravity early hand-off does not send a duplicate prompt when Orca alre
     async draft() { return '' }
   }
   const host = mockHost({
-    settings: {},
+    settings: { exact_resume: false },
     storage: {},
     results: {
       'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
@@ -8144,7 +8255,7 @@ test('summary hand-off blocked by an input choice surfaces the new terminal, wai
     async draft() { return '' }
   }
   const host = mockHost({
-    settings: {},
+    settings: { exact_resume: false },
     storage: {},
     results: {
       'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
@@ -8218,7 +8329,7 @@ test('summary hand-off stuck on an unclassified input choice never types into it
     async draft() { return '' }
   }
   const host = mockHost({
-    settings: {},
+    settings: { exact_resume: false },
     storage: {},
     results: {
       'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },

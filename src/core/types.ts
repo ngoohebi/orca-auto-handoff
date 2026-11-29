@@ -271,6 +271,8 @@ export type Config = {
   reminderMinutes: number
   /** Put plain unsent text from the input box back into the moved session's input box. */
   restoreUnsent: boolean
+  /** Codex and Antigravity are resumed by id first (setting `exact_resume`). */
+  exactResume: boolean
   /** "Early when away": early moves start only this long after the last sign of the user; 0 = always. */
   awayMinutes: number
   /** How per-model weekly caps (e.g. Claude Fable) are handled: fallback-model, rotate, or ignore. */
@@ -327,6 +329,7 @@ export const DEFAULT_CONFIG: Config = {
   presenceSeconds: 300,
   reminderMinutes: 10,
   restoreUnsent: true,
+  exactResume: true,
   awayMinutes: 10,
   modelWindowPolicy: 'fallback-model',
   pins: {},

@@ -138,6 +138,7 @@ export function configFrom(s: Record<string, unknown>): Config {
     presenceSeconds: num('active_presence_seconds'),
     reminderMinutes: num('active_reminder_minutes'),
     restoreUnsent: v.restore_unsent_text as boolean,
+    exactResume: v.exact_resume !== false,
     directQuota: v.direct_quota !== false,
     awayMinutes: num('away_minutes'),
     modelWindowPolicy: v.model_window_policy as Config['modelWindowPolicy'],
