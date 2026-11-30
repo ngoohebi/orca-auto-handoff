@@ -60,7 +60,7 @@ const isBusy = (key: string): boolean => read(busy).includes(key)
 const busyWith = (prefix: string): boolean => read(busy).some((k) => k.startsWith(prefix))
 /** A hand-off, or an answer about a session that would move, is on its way: the other hand-off
  *  controls wait for it, since two at once would race for the same session. */
-const MOVING = /^(switch|now|decline|cancel):/
+const MOVING = /^(switch|now|decline|cancel|keep|stay|back):/
 const moving = (): boolean => read(busy).some((k) => MOVING.test(k))
 /** What the last action did. `at` is where it is said: under the setting or switch that was
  *  changed, so it is seen where the change was made; without it, at the top of the panel. */
@@ -202,6 +202,9 @@ async function load(refresh = false, directQuota = false): Promise<void> {
  *  gets 30 s by default, after which a switch that worked would read as failed. */
 const SWITCH_TIMEOUT_MS = 120_000
 
+/** *Move back* is offered for a hand-off this recent (the worker refuses older ones too). */
+const MOVE_BACK_MS = 10 * 60_000
+
 /** Said after an action that worked when the list could not be read again afterwards. */
 const NOT_REFRESHED = "Couldn't refresh the list; it updates shortly."
 
@@ -241,12 +244,11 @@ function NoteLine({ at }: { at?: string }) {
   const note = read(message)
   if (!note || note.at !== at) return null
   return (
-    <Row justify="between" align="center" gap="sm">
+    <SplitRow min={96} actions={<IconButton icon="close" label="Dismiss" variant="ghost" size="xs" onPress={() => set(message, null)} />}>
       <Text size="xs" tone={note.tone} muted={note.tone === 'neutral'}>
         {note.text}
       </Text>
-      <IconButton icon="close" label="Dismiss" variant="ghost" size="xs" onPress={() => set(message, null)} />
-    </Row>
+    </SplitRow>
   )
 }
 
@@ -398,10 +400,66 @@ function seatStatus(seat: SeatRow, now: number, elsewhere = false): SeatStatus {
 /** The status light: a filled circle for the account in use, the same circle hollow for a
  *  standby in the same colour, muted when there is nothing to say. */
 function StatusDot({ tone, filled, dim }: { tone: Tone; filled: boolean; dim?: boolean }) {
+  // Never squeezed: beside a truncated name it would otherwise lose its gap.
   return (
-    <Text size="xs" tone={tone} muted={!!dim}>
-      {filled ? '●' : '○'}
-    </Text>
+    <Box shrink={false}>
+      <Text size="xs" tone={tone} muted={!!dim}>
+        {filled ? '●' : '○'}
+      </Text>
+    </Box>
+  )
+}
+
+// ---- responsive layout --------------------------------------------------------------------
+// Orca tells a components panel nothing about its width (no size, resize event or breakpoint),
+// and the right sidebar runs from about 220 px to the whole window. So the layout responds by
+// flow alone: a row's text side starts at a small width and grows into the free space, its
+// controls keep their size, and the row wraps (controls to the right edge of the next line)
+// when both do not fit. Wide panels get columns from `Grid minItemWidth`, and the whole panel
+// stops at a readable width.
+
+/** The narrowest a usage bar's track gets before its reading moves to the next line. */
+const BAR_MIN = 40
+/** The reading's width beside a bar ("100% left · 28m"), so the bars of one account line up. */
+const READING_MIN = 96
+/** The narrowest an account's name gets before its actions move to the next line. */
+const NAME_MIN = 128
+/** The narrowest a sentence gets beside its buttons before they move to the next line. */
+const SENTENCE_MIN = 160
+/** The panel's widest: past this, lines and bars get too long to read in one sweep. */
+const PANEL_MAX = 960
+/** A column's starting width: two fit side by side from a panel about 600 px wide, three from
+ *  about 900. Alone on its line a column shrinks to the panel, so a narrow sidebar never
+ *  scrolls sideways (Orca's `Grid minItemWidth` keeps its minimum even past the panel's edge). */
+const COLUMN_MIN = 280
+/** A column's widest, so a service or setting alone on the last line does not stretch out. */
+const COLUMN_MAX = 480
+
+/** Items one under another in a sidebar, side by side in columns once the panel is wide. */
+function Columns({ items }: { items: readonly { key: string; node: OrcaNode }[] }) {
+  return (
+    <Box direction="row" align="start" gap="md" wrap>
+      {items.map(({ key, node }) => (
+        <Box key={key} grow width={COLUMN_MIN} maxWidth={COLUMN_MAX}>
+          {node}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+/** A sentence and its controls on one line, the controls at the right edge; when both do not
+ *  fit, the controls wrap to the right edge of the next line. */
+function SplitRow({ children, actions, min = SENTENCE_MIN }: { children: OrcaNode; actions: OrcaNode; min?: number }) {
+  return (
+    <Box direction="row" align="center" justify="end" gap="sm" wrap>
+      <Box grow width={min}>
+        {children}
+      </Box>
+      <Box direction="row" align="center" gap="xs" shrink={false}>
+        {actions}
+      </Box>
+    </Box>
   )
 }
 
@@ -415,14 +473,16 @@ function UsageBar({ name, window }: { name: string; window: Window | undefined }
   // Orca paints the fill solid. Components only tint a background but paint a border solid, so
   // the fill is two 2 px strips that are all border: one solid 4 px bar in the tone.
   const fill: Tone = tone === 'neutral' ? 'success' : tone
+  // Responsive: the bar never shrinks below a readable track. In a narrow sidebar the reading
+  // wraps under the bar, at the right edge, rather than squeezing the bar to a sliver.
   return (
-    <Box direction="row" align="center" gap="sm">
+    <Box direction="row" align="center" justify="end" gap="sm" wrap>
       <Box width={40} shrink={false}>
         <Text size="xs" muted truncate>
           {name}
         </Text>
       </Box>
-      <Box grow height={4} radius="full" background="muted">
+      <Box grow width={BAR_MIN} height={4} radius="full" background="muted">
         {left ? (
           <Box width={`${left}%`} gap="none" radius="full">
             <Box height={2} radius="full" border={fill} />
@@ -430,7 +490,7 @@ function UsageBar({ name, window }: { name: string; window: Window | undefined }
           </Box>
         ) : null}
       </Box>
-      <Box width={104} shrink={false} direction="row" justify="end" gap="xs">
+      <Box minWidth={READING_MIN} shrink={false} direction="row" justify="end" gap="xs">
         <Text size="xs" tone={tone} muted={tone === 'neutral'}>
           {reading}
         </Text>
@@ -527,17 +587,20 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
   return (
     <Box gap="xs" paddingY="xs">
       {/* Who, its state, and what can be done with it, on one line; its usage right under it. */}
-      <Box direction="row" justify="between" align="center" gap="sm">
+      <Box direction="row" justify="end" align="center" gap="sm" wrap>
         {/* Who and its state on the left; the actions on the right edge, in line with the
-            right edge of the bars. */}
-        <Row gap="xs" align="center">
+            right edge of the bars. The name gives way first (truncated), its state never
+            breaks; in a narrow sidebar the actions wrap to the right of the next line. */}
+        <Box direction="row" align="center" gap="xs" grow width={NAME_MIN}>
           <StatusDot tone={status.tone} filled={status.filled} dim={status.dim} />
           <Text truncate>{seat.label}</Text>
-          <Text size="xs" tone={status.tone} muted={!!status.dim}>
-            {`· ${status.word}`}
-          </Text>
-        </Row>
-        <Row gap="xs" align="center">
+          <Box shrink={false}>
+            <Text size="xs" tone={status.tone} muted={!!status.dim}>
+              {`· ${status.word}`}
+            </Text>
+          </Box>
+        </Box>
+        <Box direction="row" gap="xs" align="center" shrink={false}>
           {/* Custom order: the account's place in its service's ranking. */}
           {place ? (
             <>
@@ -568,7 +631,7 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
               }}
             />
           ) : null}
-        </Row>
+        </Box>
       </Box>
       {seat.usage.known ? (
         <Stack gap="xs">
@@ -606,7 +669,7 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
           <Text size="xs" muted>
             {draft.queued ? 'Hand off anyway?' : 'Hand off anyway? The text would be lost.'}
           </Text>
-          <Row justify="end" gap="xs">
+          <Row justify="end" gap="xs" wrap>
             <SmallAction label="Cancel" onPress={() => set(draftAsk, null)} />
             <SmallAction
               main
@@ -626,7 +689,7 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
           <Text size="xs" muted>
             {`New ${name} sessions start here, and the session on screen moves if it is between turns. Automatic hand-off stays on and may move sessions again by its usual rules.`}
           </Text>
-          <Row justify="end" gap="xs">
+          <Row justify="end" gap="xs" wrap>
             <SmallAction label="Cancel" onPress={() => set(confirming, null)} />
             <SmallAction
               main
@@ -712,7 +775,15 @@ function SettingRow({ spec, values }: { spec: SettingSpec; values: SettingValues
     // Typed and not saved: said in the accent, with Save and Undo, so it is not left behind.
     if (typed !== undefined && typed !== String(value)) {
       unsaved = (
-        <Row justify="between" align="center" gap="sm">
+        <SplitRow
+          min={120}
+          actions={
+            <>
+              <SmallAction label="Undo" onPress={() => dropDraft(spec.key)} />
+              <SmallAction main label="Save" disabled={disabled || valid === undefined} onPress={() => valid !== undefined && saveSetting(spec, valid)} />
+            </>
+          }
+        >
           <Text size="xs" tone={valid === undefined ? 'danger' : 'accent'}>
             {valid === undefined && spec.kind === 'number'
               ? `Not saved: enter a number, ${spec.min}–${spec.max}.`
@@ -720,11 +791,7 @@ function SettingRow({ spec, values }: { spec: SettingSpec; values: SettingValues
                 ? `Not saved yet. Saves as ${valid} (${spec.min}–${spec.max}).`
                 : 'Not saved yet. Press Enter or Save.'}
           </Text>
-          <Row gap="xs">
-            <SmallAction label="Undo" onPress={() => dropDraft(spec.key)} />
-            <SmallAction main label="Save" disabled={disabled || valid === undefined} onPress={() => valid !== undefined && saveSetting(spec, valid)} />
-          </Row>
-        </Row>
+        </SplitRow>
       )
     }
   }
@@ -753,7 +820,7 @@ const USAGE_KEYS = ['direct_quota', 'console_statusline']
 const ADVANCED_GROUPS: { title: string; keys: string[] }[] = [
   { title: 'Early hand-offs', keys: ['away_minutes', 'early_minutes', 'early_percent_left', 'idle_minutes', 'switch_cooldown_minutes'] },
   { title: 'Session on screen', keys: ['active_countdown_seconds', 'active_presence_seconds', 'active_reminder_minutes'] },
-  { title: 'Limits and errors', keys: ['exact_resume', 'restore_unsent_text', 'auto_message', 'max_api_retries', 'model_fallback', 'model_window_policy', 'default_cooldown_minutes'] },
+  { title: 'Limits and errors', keys: ['exact_resume', 'restore_unsent_text', 'protect_background_jobs', 'auto_message', 'max_api_retries', 'model_fallback', 'model_window_policy', 'default_cooldown_minutes'] },
   { title: 'Other', keys: [] }
 ]
 
@@ -805,16 +872,23 @@ function SettingsView() {
   return (
     <Stack gap="md">
       {/* What matters most first: how and when sessions hand off. */}
+      {/* One column in a sidebar; side by side once the panel is wide enough for two. */}
       <Heading level={2}>Hand-off</Heading>
-      {BASIC_SETTINGS.filter((spec) => !USAGE_KEYS.includes(spec.key)).map((spec) => (
-        <SettingRow key={spec.key} spec={spec} values={values} />
-      ))}
+      <Columns
+        items={BASIC_SETTINGS.filter((spec) => !USAGE_KEYS.includes(spec.key)).map((spec) => ({
+          key: spec.key,
+          node: <SettingRow spec={spec} values={values} />
+        }))}
+      />
       {/* Where usage comes from and where it is shown: Live quota, then the Claude status line,
           which shows that usage in Claude Code. */}
       <Heading level={2}>Usage</Heading>
-      {BASIC_SETTINGS.filter((spec) => USAGE_KEYS.includes(spec.key)).map((spec) => (
-        <SettingRow key={spec.key} spec={spec} values={values} />
-      ))}
+      <Columns
+        items={BASIC_SETTINGS.filter((spec) => USAGE_KEYS.includes(spec.key)).map((spec) => ({
+          key: spec.key,
+          node: <SettingRow spec={spec} values={values} />
+        }))}
+      />
       <Collapsible title="Advanced" description="Fine-tuning. The defaults suit most people.">
         <Stack gap="lg">
           {advancedGroups().map((g) => (
@@ -965,9 +1039,13 @@ function Accounts({ snap }: { snap: Snapshot }) {
   return (
     <Stack gap="md">
       {where}
-      {groups.map(({ provider, seats }) => (
-        <ServiceSection key={provider} provider={provider} seats={seats} snap={snap} now={now} />
-      ))}
+      {/* One service under another in a sidebar; side by side once the panel is wide. */}
+      <Columns
+        items={groups.map(({ provider, seats }) => ({
+          key: provider,
+          node: <ServiceSection provider={provider} seats={seats} snap={snap} now={now} />
+        }))}
+      />
     </Stack>
   )
 }
@@ -993,6 +1071,12 @@ function History({ snap }: { snap: Snapshot }) {
     return <EmptyState title="No hand-offs yet" description="Hand-offs of the last 7 days appear here." icon="activity" />
   }
   const now = Date.now()
+  // *Move back* goes with the newest hand-off that resumed a session, for a few minutes, while
+  // the account it left is not cooling: a hand-off the user did not want is undone in one press.
+  const newest = entries.find((h) => h.result === 'resumed')
+  const left = snap.seats.find((s) => s.key === newest?.from)
+  const back =
+    newest?.terminalId && left && now - newest.at < MOVE_BACK_MS && !(left.cooldownUntil && left.cooldownUntil > now) ? newest : undefined
   return (
     <Stack gap="xs">
       <Text size="xs" muted>
@@ -1014,18 +1098,24 @@ function History({ snap }: { snap: Snapshot }) {
               ) : null}
               <Separator />
               <Box paddingY="sm" gap="none">
-                <Row justify="between" align="center" gap="sm">
+                <SplitRow min={140} actions={<RelativeTime at={h.at} format="short" muted />}>
                   <Row gap="xs" align="center" wrap>
                     <Text size="sm" weight="medium">
                       {PROVIDER_NAME[h.provider] ?? h.provider} · {REASON_WORDS[h.reason] ?? h.reason}
                     </Text>
                     <Badge tone={RESULT_TONE[h.result] ?? 'neutral'}>{resultWords(h)}</Badge>
                   </Row>
-                  <RelativeTime at={h.at} format="short" muted />
-                </Row>
+                </SplitRow>
                 <Text size="xs" muted truncate>
                   {h.to && h.to !== h.from ? `${label(h.from)} → ${label(h.to)}` : label(h.from)}
                 </Text>
+                {h === back ? (
+                  <SplitRow actions={<SmallAction label="Move back" disabled={moving()} onPress={() => moveBack(h.terminalId!)} />}>
+                    <Text size="xs" muted>
+                      {`Not what you wanted? Move the session back to ${label(h.from)}.`}
+                    </Text>
+                  </SplitRow>
+                ) : null}
                 {h.why ? <Text size="xs">{capital(h.why)}</Text> : null}
                 {h.detail ? (
                   <Text size="xs" muted>
@@ -1066,6 +1156,31 @@ function handOffNow(terminalId: string): Promise<void> {
   return act(`now:${terminalId}`, async () => (await plugin.request('rotator.handoffNow', { terminalId })).message)
 }
 
+/** *Keep text in History and hand off*: the text as shown goes back with the request, so the worker
+ *  hands off only while the input box still holds exactly that. */
+function keepTextHandOff(terminalId: string, text: string): Promise<void> {
+  return act(`keep:${terminalId}`, async () => (await plugin.request('rotator.keepTextHandoff', { terminalId, acceptDraft: text }, { timeoutMs: SWITCH_TIMEOUT_MS })).message)
+}
+
+/** *Wait here for reset*: the session waits for its own account and continues there. */
+function waitHere(terminalId: string): Promise<void> {
+  return act(`stay:${terminalId}`, async () => (await plugin.request('rotator.waitHere', { terminalId })).message)
+}
+
+/** *Move back*: the newest hand-off's session goes back to the account it left. */
+function moveBack(terminalId: string): Promise<void> {
+  return act(`back:${terminalId}`, async () => (await plugin.request('rotator.moveBack', { terminalId }, { timeoutMs: SWITCH_TIMEOUT_MS })).message)
+}
+
+/** What a waiting session's input box holds is more than plain text: queued messages, or a pasted
+ *  image or block, which keeping the text in History cannot keep. */
+const notPlain = (w: Snapshot['waiting'][number]) => !!w.queued || /\[(Image|Pasted text)[^\]]*#\d+/.test(w.draft ?? '')
+
+/** *Wait here for reset* is offered for a session waiting at a limit (not a sign-in problem, nor
+ *  a wait it chose already) whose account is listed: it can wait for that account instead. */
+const canWaitHere = (w: Snapshot['waiting'][number], snap: Snapshot) =>
+  w.hold === undefined && (w.reason === undefined || w.reason === 'rate_limit' || w.reason === 'model_cap') && !!w.fromSeat && snap.seats.some((s) => s.key === w.fromSeat)
+
 /** *Not now*: the session on screen waits for another tab, with no countdown. */
 function notNow(terminalId: string): Promise<void> {
   return act(`decline:${terminalId}`, async () => {
@@ -1088,11 +1203,14 @@ function Waiting({ snap }: { snap: Snapshot }) {
   // that, not the question or a countdown.
   // (Asked under "Ask me first" and the setting changed since: its line then says what the new
   // setting does, without the question's "then counts down".)
-  const asks = (w: Snapshot['waiting'][number]) => w.activeSince !== undefined && w.asked && !w.declined && !w.draftAt && (snap.activeTerminal ?? 'ask') === 'ask'
+  const asks = (w: Snapshot['waiting'][number]) => w.activeSince !== undefined && w.asked && !w.declined && !w.draftAt && !w.jobsAt && (snap.activeTerminal ?? 'ask') === 'ask'
   // A hand-off at a limit that is tried again at the next look (the last look found the session
   // busy or being typed in, or the hand-off failed and another account is next).
-  const retrying = (w: Snapshot['waiting'][number]) => w.reason !== undefined && w.reason !== 'reset' && w.activeSince === undefined && !w.draftAt
-  const held = snap.waiting.some((w) => w.activeSince !== undefined || w.draftAt !== undefined || retrying(w))
+  const retrying = (w: Snapshot['waiting'][number]) => w.reason !== undefined && w.reason !== 'reset' && w.activeSince === undefined && !w.draftAt && !w.jobsAt
+  // Held for jobs in its tab: only the user's answer (or the jobs ending) moves it.
+  const forJobs = (w: Snapshot['waiting'][number]) => w.jobsAt !== undefined && !w.jobsOk && !w.draftAt
+  const name = (key: string | undefined) => snap.seats.find((s) => s.key === key)?.label ?? key ?? 'its account'
+  const held = snap.waiting.some((w) => w.activeSince !== undefined || w.draftAt !== undefined || forJobs(w) || retrying(w))
   const asking = snap.waiting.some(asks)
   return (
     <Callout tone="warning" title={asking ? 'Hand off the session on screen?' : held ? 'Waiting to hand off' : 'Waiting for a limit to reset'}>
@@ -1117,58 +1235,83 @@ function Waiting({ snap }: { snap: Snapshot }) {
                   'If you do not answer, it waits while you are using Orca, then counts down.'
                 )}
               </Text>
-              <Row justify="end" gap="xs">
+              <Row justify="end" gap="xs" wrap>
+                {canWaitHere(w, snap) ? <SmallAction label="Wait here for reset" disabled={moving()} onPress={() => waitHere(w.terminalId)} /> : null}
                 <SmallAction label="Not now" disabled={moving()} onPress={() => notNow(w.terminalId)} />
                 <SmallAction main label="Hand off now" disabled={moving()} onPress={() => handOffNow(w.terminalId)} />
               </Row>
             </Stack>
           ) : (
-          <Row key={w.terminalId} justify="between" align="center" gap="sm">
-            <Text size="xs">
-              {stopped(w) ? (
+          // The sentence first; its buttons at the right edge, or under it in a narrow sidebar
+          // (where the buttons themselves wrap too).
+          <Box key={w.terminalId} direction="row" align="center" justify="end" gap="sm" wrap>
+            <Box grow width={SENTENCE_MIN}>
+              <Text size="xs">
+                {stopped(w) ? (
+                  <>
+                    {PROVIDER_NAME[w.agent] ?? w.agent} session waits. {stoppedWords(w)}
+                  </>
+                ) : w.draftAt && w.unchecked ? (
+                  <>{PROVIDER_NAME[w.agent] ?? w.agent} session hands off once Orca can say that it is between turns with an empty input box</>
+                ) : w.draftAt && w.queued ? (
+                  <>{PROVIDER_NAME[w.agent] ?? w.agent} session hands off once its queued messages are sent or cleared</>
+                ) : w.draftAt ? (
+                  <>{PROVIDER_NAME[w.agent] ?? w.agent} session hands off once the text typed in it is sent or cleared</>
+                ) : forJobs(w) ? (
+                  `A job runs in this session's tab (${(w.jobs ?? []).join(', ') || 'a job'}). Handing off would stop it.`
+                ) : w.hold === 'stay' ? (
+                  <>
+                    {PROVIDER_NAME[w.agent] ?? w.agent} session waits for {name(w.fromSeat)} to reset and continues there <RelativeTime at={w.wakeAt} />
+                  </>
+                ) : w.activeSince !== undefined && w.countdownUntil !== undefined ? (
+                  <>
+                    {PROVIDER_NAME[w.agent] ?? w.agent} session on screen hands off <RelativeTime at={w.countdownUntil} />
+                  </>
+                ) : w.activeSince !== undefined ? (
+                  <>
+                    {PROVIDER_NAME[w.agent] ?? w.agent} session on screen hands off when you switch to another tab
+                    {w.declined || snap.activeTerminal === 'wait' ? '' : ' or step away'}
+                  </>
+                ) : retrying(w) ? (
+                  `${PROVIDER_NAME[w.agent] ?? w.agent} session hands off in a moment${w.failures ? ', to another account' : ''}`
+                ) : (
+                  <>
+                    {PROVIDER_NAME[w.agent] ?? w.agent} session resumes <RelativeTime at={w.wakeAt} />
+                  </>
+                )}
+              </Text>
+            </Box>
+            <Box direction="row" gap="xs" align="center" justify="end" wrap>
+              {/* Held for text that cannot go along: hand off anyway, the text kept in History. */}
+              {w.draftAt && !w.unchecked && w.draft !== undefined && !stopped(w) ? (
                 <>
-                  {PROVIDER_NAME[w.agent] ?? w.agent} session waits. {stoppedWords(w)}
+                  {notPlain(w) ? (
+                    <Text size="xs" tone="warning">
+                      Pasted images will not go along.
+                    </Text>
+                  ) : null}
+                  <SmallAction label="Keep text in History and hand off" disabled={moving()} onPress={() => keepTextHandOff(w.terminalId, w.draft!)} />
                 </>
-              ) : w.draftAt && w.unchecked ? (
-                <>{PROVIDER_NAME[w.agent] ?? w.agent} session hands off once Orca can say that it is between turns with an empty input box</>
-              ) : w.draftAt && w.queued ? (
-                <>{PROVIDER_NAME[w.agent] ?? w.agent} session hands off once its queued messages are sent or cleared</>
-              ) : w.draftAt ? (
-                <>{PROVIDER_NAME[w.agent] ?? w.agent} session hands off once the text typed in it is sent or cleared</>
-              ) : w.activeSince !== undefined && w.countdownUntil !== undefined ? (
-                <>
-                  {PROVIDER_NAME[w.agent] ?? w.agent} session on screen hands off <RelativeTime at={w.countdownUntil} />
-                </>
-              ) : w.activeSince !== undefined ? (
-                <>
-                  {PROVIDER_NAME[w.agent] ?? w.agent} session on screen hands off when you switch to another tab
-                  {w.declined || snap.activeTerminal === 'wait' ? '' : ' or step away'}
-                </>
-              ) : retrying(w) ? (
-                `${PROVIDER_NAME[w.agent] ?? w.agent} session hands off in a moment${w.failures ? ', to another account' : ''}`
-              ) : (
-                <>
-                  {PROVIDER_NAME[w.agent] ?? w.agent} session resumes <RelativeTime at={w.wakeAt} />
-                </>
-              )}
-            </Text>
-            <Row gap="xs" align="center">
+              ) : null}
+              {canWaitHere(w, snap) && !stopped(w) ? <SmallAction label="Wait here for reset" disabled={moving()} onPress={() => waitHere(w.terminalId)} /> : null}
               {/* Not now: no countdown, it waits for another tab (Cancel gives up the hand-off). */}
-              {w.activeSince !== undefined && !w.declined && snap.activeTerminal !== 'wait' && !stopped(w) ? (
+              {w.activeSince !== undefined && !w.declined && snap.activeTerminal !== 'wait' && !stopped(w) && !forJobs(w) ? (
                 <SmallAction label="Not now" disabled={moving()} onPress={() => notNow(w.terminalId)} />
               ) : null}
-              {w.activeSince !== undefined ? (
+              {forJobs(w) ? (
+                <SmallAction main label="Hand off anyway" disabled={moving()} onPress={() => handOffNow(w.terminalId)} />
+              ) : w.activeSince !== undefined ? (
                 <SmallAction main label="Hand off now" disabled={moving()} onPress={() => handOffNow(w.terminalId)} />
               ) : null}
               <SmallAction
-                label={w.activeSince !== undefined ? "Don't hand off" : 'Cancel'}
+                label={w.activeSince !== undefined || forJobs(w) ? "Don't hand off" : 'Cancel'}
                 disabled={moving()}
                 onPress={() => act(`cancel:${w.terminalId}`, async () => {
                   await plugin.request('rotator.cancelWaiting', { terminalId: w.terminalId })
                 })}
               />
-            </Row>
-          </Row>
+            </Box>
+          </Box>
           )
         )}
       </Stack>
@@ -1264,7 +1407,7 @@ function RunLine({ u }: { u: UpdateState }) {
   switch (run.phase) {
     case 'running':
       return (
-        <Row gap="xs" align="center">
+        <Row gap="xs" align="center" wrap>
           <Spinner label="Updating" labelHidden />
           <Text size="xs">{`Updating ${run.from}${run.to ? ` → ${run.to}` : ''}… the panel reloads by itself.`}</Text>
         </Row>
@@ -1272,10 +1415,9 @@ function RunLine({ u }: { u: UpdateState }) {
     case 'done':
       return (
         <Callout tone="success" title={`Updated to ${run.to ?? u.current}`}>
-          <Row justify="between" align="center" gap="sm">
+          <SplitRow min={120} actions={dismiss}>
             <Text size="xs">{run.message ?? ''}</Text>
-            {dismiss}
-          </Row>
+          </SplitRow>
         </Callout>
       )
     case 'approval':
@@ -1285,7 +1427,7 @@ function RunLine({ u }: { u: UpdateState }) {
             <Text size="xs">{run.message ?? 'This version asks Orca for more access.'}</Text>
             {run.approveCommand ? <Code block>{run.approveCommand}</Code> : null}
             <Text size="xs" muted>Run it in a terminal: Orca lists what the new version asks for before anything changes.</Text>
-            <Row gap="xs">
+            <Row gap="xs" align="center" wrap>
               {u.notesUrl ? <Link href={u.notesUrl}>What changed</Link> : null}
               {dismiss}
             </Row>
@@ -1295,10 +1437,9 @@ function RunLine({ u }: { u: UpdateState }) {
     case 'unchanged':
       return (
         <Callout tone="neutral" title="Already up to date">
-          <Row justify="between" align="center" gap="sm">
+          <SplitRow min={120} actions={dismiss}>
             <Text size="xs">{run.message ?? ''}</Text>
-            {dismiss}
-          </Row>
+          </SplitRow>
         </Callout>
       )
     default:
@@ -1454,77 +1595,86 @@ export default function Panel() {
   const stored = read(tab)
   const current = (TABS as readonly string[]).includes(stored) ? stored : 'accounts'
   return (
-    <Stack gap="md">
-      {/* Orca's panel header already names the panel, so the top is the one control for
-          everything, alone on its line; under it, what it is doing now on the left, and how
-          fresh the numbers are with the way to refresh them on the right. The state words are
-          left out while every service only counts as off (`Snapshot.held`): the callout below
-          says what is happening, and a green "on" beside it would say the opposite. */}
-      <Stack gap="xs">
-        <Switch
-          label={PANEL_TITLE}
-          checked={!snap.paused}
-          disabled={isBusy('pause')}
-          onChange={(on: boolean) =>
-            act('pause', async () => {
-              await plugin.request('rotator.pause', { paused: !on })
-            })
-          }
-        />
-        <Row justify="between" align="center" gap="sm">
-          {snap.paused || (snap.mode && !snap.held)
-            ? (() => {
-                const state = handOffState(snap)
-                return (
-                  <Text size="xs" weight="medium" tone={state.tone} muted={state.tone === 'neutral'}>
-                    {state.label}
-                  </Text>
-                )
-              })()
-            : <Box />}
-          <Row gap="xs" align="center">
-            {snap.updatedAt ? <RelativeTime at={snap.updatedAt} format="short" muted /> : null}
-            <IconButton
-              icon="refresh"
-              label="Refresh usage"
-              variant="ghost"
-              size="sm"
-              disabled={isBusy('refresh')}
-              onPress={() => act('refresh', () => load(true, snap.seats.some((s) => s.quotaLinked)))}
-            />
+    <Box maxWidth={PANEL_MAX}>
+      <Stack gap="md">
+        {/* Orca's panel header already names the panel, so the top is the one control for
+            everything, alone on its line; under it, what it is doing now on the left, and how
+            fresh the numbers are with the way to refresh them on the right. The state words are
+            left out while every service only counts as off (`Snapshot.held`): the callout below
+            says what is happening, and a green "on" beside it would say the opposite. */}
+        <Stack gap="xs">
+          <Switch
+            label={PANEL_TITLE}
+            checked={!snap.paused}
+            disabled={isBusy('pause')}
+            onChange={(on: boolean) =>
+              act('pause', async () => {
+                await plugin.request('rotator.pause', { paused: !on })
+              })
+            }
+          />
+          {/* The state on the left; the age and refresh at the right edge, under it when narrow. */}
+          <Row justify="end" align="center" gap="sm" wrap>
+            <Box grow>
+              {snap.paused || (snap.mode && !snap.held)
+                ? (() => {
+                    const state = handOffState(snap)
+                    return (
+                      <Text size="xs" weight="medium" tone={state.tone} muted={state.tone === 'neutral'}>
+                        {state.label}
+                      </Text>
+                    )
+                  })()
+                : null}
+            </Box>
+            <Row gap="xs" align="center">
+              {snap.updatedAt ? <RelativeTime at={snap.updatedAt} format="short" muted /> : null}
+              <IconButton
+                icon="refresh"
+                label="Refresh usage"
+                variant="ghost"
+                size="sm"
+                disabled={isBusy('refresh')}
+                onPress={() => act('refresh', () => load(true, snap.seats.some((s) => s.quotaLinked)))}
+              />
+            </Row>
           </Row>
-        </Row>
+        </Stack>
+
+        {/* Every service counts as off though nobody turned one off: why, and that it ends by itself. */}
+        {snap.held && HELD_WORDS[snap.held] ? (
+          <Callout tone="warning" title={HELD_WORDS[snap.held].title}>
+            {HELD_WORDS[snap.held].body}
+          </Callout>
+        ) : null}
+        {snap.error ? (
+          <Callout tone="danger" title="Cannot read accounts">
+            {snap.error}
+          </Callout>
+        ) : null}
+        <Waiting snap={snap} />
+        {current !== 'update' ? <UpdateReminder /> : null}
+        <NoteLine />
+
+        {/* Orca's tab strip neither wraps nor scrolls, and four tabs are wider than a narrow
+            sidebar: there it scrolls sideways on its own, instead of the whole panel. */}
+        <Box scroll="x">
+          <Tabs label="View" value={current} onChange={(v: string) => set(tab, v)}>
+            <Tab value="accounts" label="Accounts">
+              <Accounts snap={snap} />
+            </Tab>
+            <Tab value="history" label="History">
+              <History snap={snap} />
+            </Tab>
+            <Tab value="settings" label="Settings">
+              <SettingsView />
+            </Tab>
+            <Tab value="update" label={updateWaiting(read(update)) ? 'Update · new' : 'Update'}>
+              <UpdateView />
+            </Tab>
+          </Tabs>
+        </Box>
       </Stack>
-
-      {/* Every service counts as off though nobody turned one off: why, and that it ends by itself. */}
-      {snap.held && HELD_WORDS[snap.held] ? (
-        <Callout tone="warning" title={HELD_WORDS[snap.held].title}>
-          {HELD_WORDS[snap.held].body}
-        </Callout>
-      ) : null}
-      {snap.error ? (
-        <Callout tone="danger" title="Cannot read accounts">
-          {snap.error}
-        </Callout>
-      ) : null}
-      <Waiting snap={snap} />
-      {current !== 'update' ? <UpdateReminder /> : null}
-      <NoteLine />
-
-      <Tabs label="View" value={current} onChange={(v: string) => set(tab, v)}>
-        <Tab value="accounts" label="Accounts">
-          <Accounts snap={snap} />
-        </Tab>
-        <Tab value="history" label="History">
-          <History snap={snap} />
-        </Tab>
-        <Tab value="settings" label="Settings">
-          <SettingsView />
-        </Tab>
-        <Tab value="update" label={updateWaiting(read(update)) ? 'Update · new' : 'Update'}>
-          <UpdateView />
-        </Tab>
-      </Tabs>
-    </Stack>
+    </Box>
   )
 }

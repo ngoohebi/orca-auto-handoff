@@ -1,4 +1,4 @@
-# OAH (Orca Auto Hand-off) v0.9.2
+# OAH (Orca Auto Hand-off) v0.10.0
 
 **Hit a rate limit? Auto-switch to your next account and keep working.**
 
@@ -18,7 +18,7 @@ Product page: <https://ngoohebi.github.io/orca-auto-handoff/>
    ```
 
    Orca lists the requested capabilities and prints the exact approval command (`orca plugin install ngoohebi/orca-auto-handoff --approve ap1-…`). Run that command to enable the plugin.
-   *(From 0.9.0 the panel's **Update** tab tells you when a new version is out and updates OAH for you; on 0.8.1 or earlier, run `orca plugin update ngoohebi.oah` once; 0.9 adds two settings, so Orca asks you to approve that update with the `--approve` command it prints. To install from a local checkout, run `orca plugin install . --json` and approve with the printed fingerprint.)*
+   *(From 0.9.0 the panel's **Update** tab tells you when a new version is out and updates OAH for you; on 0.8.1 or earlier, run `orca plugin update ngoohebi.oah` once; 0.9 adds two settings, so Orca asks you to approve that update with the `--approve` command it prints. 0.10 changes the settings too (adds `protect_background_jobs`, drops `handoff_max_chars`), so its update also needs that approval; the Update tab shows the command. To install from a local checkout, run `orca plugin install . --json` and approve with the printed fingerprint.)*
 3. **Open the OAH panel:** Click the **OAH** gauge icon in Orca's right sidebar. Everything works out of the box with **Auto · Early when away**, **Live quota** on, and **Claude status line** on — no configuration needed.
 
 ---
@@ -52,7 +52,8 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Per-Model Weekly Cap Policy (`model_window_policy`):** Choose `fallback-model` (try `/model <next>` first), `rotate` (proactively rotate away on model weekly caps like Claude Fable and avoid accounts with 0% left in that bucket), or `ignore`.
 
 ### Quiet 4-Tab Orca Panel
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.9.2`), with current state, reading age, and refresh icon directly below.
+- **Fits any sidebar width:** In a narrow sidebar, usage bars keep a readable track and their readings, account actions and waiting-session buttons wrap to the next line instead of squeezing, and only the tab strip scrolls sideways. In a wide sidebar, services and the main settings sit side by side in columns, and the panel stops at a readable width (960 px).
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.10.0`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows with one-line service headers, status beside each account name, and right-aligned actions (**Early hand off**, **End cooldown**). **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone).
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, and explicit **Save / Undo** buttons for typed values.
@@ -65,7 +66,10 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Approval:** a version that asks Orca for more access (new capabilities, settings, commands or panels) is never installed by itself. Orca answers `approval_required`; the Update tab shows the exact `orca plugin update … --approve …` command to run, so you see what it asks for first.
 
 ### Session Safety & Global Claude Status Line
-- **Session-on-screen care (`active_terminal`):** `ask` (default), `careful` (presence-aware countdown), `wait` (wait for tab switch), or `now`.
+- **Session-on-screen care (`active_terminal`):** `ask` (default: asks in the panel, waits while you are using Orca, then counts down), `wait` (wait for tab switch), or `now`. A `careful` setting from 0.9 reads as `ask`.
+- **Jobs in the session's tab (`protect_background_jobs`, on by default):** a hand-off closes the session's tab, and with it whatever else runs there. Before closing it, OAH looks at the tab's processes (`ps`, by Orca's terminal handle; `lsof` for listening ports). When something you started there still runs (a dev server, a build, a watcher), a limit does not close the tab: the session waits, you are told once, and the panel offers **Hand off anyway** or **Don't hand off**. It hands off by itself once the job ends. Early and idle hand-offs simply leave such a session alone. The agent's own tools don't count, except a server it started that listens on a port. Tabs on a paired Orca server are not looked at.
+- **Waiting sessions, your call:** a session held for unsent text that cannot go along (a pasted image, queued messages, a service that starts anew) offers **Keep text in History and hand off**: it hands off only while the input box still holds the text shown, and the text is kept with the History entry to copy. Any session waiting at a limit offers **Wait here for reset**: it stops looking for another account and continues where it is once its own account resets.
+- **Move back:** for 10 minutes after a hand-off, History offers **Move back** on the newest one, which moves the session back to the account it left (unless that account is cooling, or the session is mid-turn).
 - **Unsent draft guard:** Reads the input box twice before closing; aborts if typing is in progress, restores plain text (≤4,000 chars) unsent on Claude, and parks panes with queued messages or pasted images.
 - **Global Claude status line (`console_statusline`, on by default):** One switch in Settings shows live multi-account usage bars at the bottom of Claude Code across every workspace on this computer (~40 ms), in Orca terminals only (Claude started from another terminal shows just your own status line), keeping any existing status line above OAH's rows and matching launcher config dirs (such as ClaudeBar) automatically.
 - **Instant `StopFailure` hook:** Optional zero-regex Claude limit trigger for Terminal and Chat sessions. When the hook sends only a folder, OAH acts only if exactly one Claude pane runs in that worktree.
@@ -87,7 +91,7 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 | **Pick the next account** | `pick` | `smart` | `smart`, `my-order` | Auto (runway + expiring quota) vs. Custom order |
 | **When to hand off** | `timing` | `early` | `early`, `at-limit` | Early when away (Claude) vs. At limit only |
 | **When everything is used up** | `when_all_used` | `wait` | `wait`, `stop` | Wait for earliest reset vs. Stop |
-| **Session on screen** | `active_terminal` | `ask` | `ask`, `careful`, `wait`, `now` | Extra care for the session currently shown in Orca |
+| **Session on screen** | `active_terminal` | `ask` | `ask`, `wait`, `now` | Extra care for the session currently shown in Orca |
 | **Live quota** | `direct_quota` | `true` | boolean | Fill missing/stale Orca readings directly from providers |
 | **Claude status line** | `console_statusline` | `true` | boolean | Show multi-account usage rows in Claude Code across workspaces |
 | **Check for updates** | `update_check` | `true` | boolean | Look for a new OAH version every 12 h and remind once per version (Update tab) |
@@ -102,17 +106,17 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 | `idle_minutes` | `15` | `0–1440` min | Idle hand-off threshold (`0` = never) |
 | `switch_cooldown_minutes` | `5` | `0–240` min | Minimum interval between automatic early switches |
 | `active_countdown_seconds` | `60` | `10–3600` s | Countdown duration before moving an on-screen session |
-| `active_presence_seconds` | `300` | `10–3600` s | How long activity counts as being at Orca |
+| `active_presence_seconds` | `900` | `10–3600` s | How long activity counts as being at Orca |
 | `active_reminder_minutes` | `10` | `0–1440` min | One reminder when an on-screen session waits this long (`0` = none) |
 | `exact_resume` | `true` | boolean | Resume Codex/Antigravity sessions by ID (Orca's, or the one printed after `/exit`), summary hand-off as fallback |
 | `restore_unsent_text` | `true` | boolean | Restore plain unsent text via bracketed paste (Claude) |
+| `protect_background_jobs` | `true` | boolean | Keep a session whose tab runs a job you started (dev server, build) until you say **Hand off anyway** or the job ends; early hand-offs leave it alone |
 | `auto_message` | `Continue.` | text | First message typed after a limit/API error interruption |
 | `max_api_retries` | `6` | `0–50` | Fibonacci-backoff retries on 5xx / overloaded errors |
 | `model_fallback` | empty | `claude=sonnet,haiku` | In-place `/model` fallback list per service |
 | `model_window_policy` | `fallback-model` | `fallback-model`, `rotate`, `ignore` | Per-model weekly cap (Fable/Opus) behavior |
 | `default_cooldown_minutes` | `60` | `1–1440` min | Cooldown when a limit banner omits a reset time |
 | `poll_interval_seconds` | `60` | `15–3600` s | Background Orca usage poll cadence |
-| `handoff_max_chars` | `6000` | `500–50000` chars | Max summary length for summary-only services (Orca caps at 4,096) |
 | `skip_shell_wrappers` | `true` | boolean | Start agents with `command claude` / `command codex` / … so a shell function or alias of the same name (e.g. ClaudeBar's **In use**) can't override the account Orca chose. A custom **Command** set in Orca is left alone |
 | `orca_cli_path` | empty | path | Custom `orca` CLI binary path if not auto-detected |
 
@@ -126,7 +130,7 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 
 ## Known Limitations
 
-- Closing a pane stops background shell jobs or dev servers running inside that pane.
+- A hand-off closes the old pane, which stops whatever runs in it. OAH holds the hand-off for a job you started there (`protect_background_jobs`), but not for panes on a paired Orca server (their processes are not visible from this computer), when the setting is off, or after **Hand off anyway**.
 - Codex and Antigravity are resumed by ID only at real limits or by hand (never as early/idle advice); OpenCode and Devin start a new session with a ≤4,096-char summary at real limits only.
 - Antigravity direct quota checks apply to the account signed in on this Mac; other saved profiles fall back to Orca's cached readings.
 - Scroll position is not preserved across pane hand-offs.

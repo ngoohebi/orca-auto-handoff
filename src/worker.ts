@@ -131,13 +131,13 @@ export function configFrom(s: Record<string, unknown>): Config {
     defaultCooldownMinutes: num('default_cooldown_minutes'),
     pollIntervalSeconds: num('poll_interval_seconds'),
     usageCacheMaxAgeHours: d.usageCacheMaxAgeHours,
-    handoffMaxChars: num('handoff_max_chars'),
     orcaCliPath: str('orca_cli_path'),
     activeTerminal: v.active_terminal as Config['activeTerminal'],
     countdownSeconds: num('active_countdown_seconds'),
     presenceSeconds: num('active_presence_seconds'),
     reminderMinutes: num('active_reminder_minutes'),
     restoreUnsent: v.restore_unsent_text as boolean,
+    protectBackgroundJobs: v.protect_background_jobs !== false,
     exactResume: v.exact_resume !== false,
     directQuota: v.direct_quota !== false,
     awayMinutes: num('away_minutes'),
@@ -583,6 +583,24 @@ export async function activateWith(
     rotator.notePresence()
     const message = await rotator.handoffNow(terminalId)
     return message ? { ok: true as const, message } : { ok: true as const }
+  })
+  orca.panels.handle('rotator.keepTextHandoff', async ({ terminalId, acceptDraft }) => {
+    if (typeof terminalId !== 'string' || typeof acceptDraft !== 'string') throw invalid('terminalId and acceptDraft are required')
+    rotator.notePresence()
+    const message = await rotator.handoffNow(terminalId, acceptDraft)
+    return message ? { ok: true as const, message } : { ok: true as const }
+  })
+  orca.panels.handle('rotator.waitHere', async ({ terminalId }) => {
+    if (typeof terminalId !== 'string') throw invalid('terminalId is required')
+    rotator.notePresence()
+    return { ok: true as const, message: await rotator.waitHere(terminalId) }
+  })
+  orca.panels.handle('rotator.moveBack', async ({ terminalId }) => {
+    if (typeof terminalId !== 'string') throw invalid('terminalId is required')
+    rotator.notePresence()
+    const res = await rotator.moveBack(terminalId)
+    if (res.moved) rotator.publishNow()
+    return res
   })
   orca.panels.handle('rotator.declineHandoff', async ({ terminalId }) => {
     if (typeof terminalId !== 'string') throw invalid('terminalId is required')

@@ -11,6 +11,7 @@ import { Rotator, type Cli, type Deps, type HostLike, type StatusEvent } from '.
 import { PROVIDER_NAME } from '../core/labels.ts'
 import { liveFileName } from '../core/live-usage.ts'
 import { findClaudeSession, resumeCommand, shareTranscript, within } from '../core/session-lookup.ts'
+import { nodePaneJobs } from '../core/pane-jobs.ts'
 import { homedir } from 'node:os'
 import { ConsoleStatusLine, nodeFiles, type Files } from '../core/statusline-files.ts'
 import { PROVIDERS, type Provider, type Snapshot } from '../core/types.ts'
@@ -175,6 +176,9 @@ export class OahDaemon {
       readLive: async (liveKey) => this.store.readLive(liveFileName(liveKey)),
       loadSamples: async () => this.store.loadSamples(),
       saveSamples: async (s) => this.store.saveSamples(s),
+      // What else runs in a pane's tab (a dev server, a build), looked at with `ps` and `lsof`
+      // before a hand-off closes it; at most 5 s, null when it cannot be told.
+      paneJobs: opts.cli ? undefined : nodePaneJobs(this.now),
       claudeResume: opts.cli ? undefined : async (terminalId) => {
         // At most 10 s: the limit sweep waits for it.
         const found = await within(findClaudeSession(terminalId, (fileName) => this.store.readLive(fileName)), 10_000, null)
@@ -591,6 +595,24 @@ export class OahDaemon {
         this.rotator.notePresence()
         const message = await this.rotator.handoffNow(p.terminalId)
         return message ? { ok: true, message } : { ok: true }
+      }
+      case 'keepTextHandoff': {
+        if (typeof p.terminalId !== 'string' || typeof p.acceptDraft !== 'string') throw new Error('terminalId and acceptDraft are required')
+        this.rotator.notePresence()
+        const message = await this.rotator.handoffNow(p.terminalId, p.acceptDraft)
+        return message ? { ok: true, message } : { ok: true }
+      }
+      case 'waitHere': {
+        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        this.rotator.notePresence()
+        return { ok: true, message: await this.rotator.waitHere(p.terminalId) }
+      }
+      case 'moveBack': {
+        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        this.rotator.notePresence()
+        const res = await this.rotator.moveBack(p.terminalId)
+        if (res.moved) this.rotator.publishNow()
+        return res
       }
       case 'declineHandoff': {
         if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')

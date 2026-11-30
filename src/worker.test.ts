@@ -100,6 +100,8 @@ function world(options: {
   exits?: Record<string, string[]>
   /** `agent.resume` fails for this agent (live: a session the new account cannot open). */
   resumeFails?: (agent: string) => boolean
+  /** The jobs running in a pane's tab (the daemon's `ps` look, pane-jobs.ts); read on every look. */
+  paneJobs?: Deps['paneJobs']
 }) {
   // Each world gets its own copy of the lines: tests add to a pane's tail (`w.tails.t1!.push`), and
   // the fixtures are shared. (Until fix round 15 such a push changed `fx.CLAUDE_SESSION_LIMIT`
@@ -308,7 +310,8 @@ function world(options: {
           cli,
           now: () => clock,
           sleep: async (ms: number) => options.onSleep?.(ms),
-          ...(options.claudeResume ? { claudeResume: options.claudeResume } : {})
+          ...(options.claudeResume ? { claudeResume: options.claudeResume } : {}),
+          ...(options.paneJobs ? { paneJobs: options.paneJobs } : {})
         },
         options.timers ? { timers: options.timers } : { tick: false }
       )
@@ -4876,9 +4879,10 @@ const onTab = (extra: Partial<Parameters<typeof world>[0]> = {}) => {
     activeTerminals: ['t1'],
     focusedTerminals: ['t1'],
     ...extra,
-    // These tests are about "Wait, then count down" unless they say otherwise ("Ask me first" is
-    // the default, and adds a question on top of it).
-    settings: { active_terminal: 'careful', ...(extra.settings ?? {}) }
+    // "Ask me first" (the default; 0.9's "Wait, then count down" reads as it now): it waits while
+    // you are here, then counts down. These tests count the user as here for 5 minutes after a sign
+    // of them, as before the default became 15.
+    settings: { active_terminal: 'ask', active_presence_seconds: 300, ...(extra.settings ?? {}) }
   }
   return { options, w: world(options) }
 }
@@ -4893,7 +4897,8 @@ test('the terminal you are on: a limit there waits out a countdown with no sign 
   assert.equal(w.host.callsOf('agent.resume').length, 0)
   const held = w.rotator.snapshot().waiting.find((x) => x.terminalId === 't1')
   assert.ok(held?.activeSince !== undefined && held.countdownUntil !== undefined, JSON.stringify(held))
-  assert.ok(bodies(w).some((b) => /The session on screen hands off to .* in 60 s unless you are using it\./.test(b)), bodies(w).join(' | '))
+  // ("Ask me first" asks, and says the countdown in the same notice.)
+  assert.ok(bodies(w).some((b) => /Hand off the session on screen to .* now\?.* If you do not answer, it hands off in 60 s\./.test(b)), bodies(w).join(' | '))
   assert.equal(stored(w).history.at(-1)?.result, 'waiting')
   // Not yet: half the countdown.
   w.advance(30_000)
@@ -5520,7 +5525,7 @@ test('the session on screen: one countdown notice and one "not handed off" notic
     await worker.request('rotator.clearCooldown', { seatKey: 'claude:c9' })
     await w.rotator.tick()
   }
-  assert.equal(bodies(w).filter((b) => /hands off to .* in 60 s/.test(b)).length, 1, bodies(w).join(' | '))
+  assert.equal(bodies(w).filter((b) => /hands off (to .* )?in 60 s/.test(b)).length, 1, bodies(w).join(' | '))
   assert.equal(bodies(w).filter((b) => /was not handed off/.test(b)).length, 1, bodies(w).join(' | '))
   await worker.deactivate()
 })
@@ -5556,9 +5561,9 @@ test('notifications name the service and say times in local clock words', async 
   await worker.deactivate()
 })
 
-test('settings: "Keep the session on screen waiting" is 5 minutes in the engine’s defaults too', () => {
-  assert.equal(DEFAULT_CONFIG.presenceSeconds, 300)
-  assert.equal(configFrom({}).presenceSeconds, 300)
+test('settings: "Keep the session on screen waiting" is 15 minutes in the engine’s defaults too', () => {
+  assert.equal(DEFAULT_CONFIG.presenceSeconds, 900)
+  assert.equal(configFrom({}).presenceSeconds, 900)
 })
 
 test('session on screen: an answer given while the hand-off is under way is kept (Not now, Don\u2019t hand off, pausing)', async () => {
@@ -8568,4 +8573,263 @@ test('Claude resume blocked by an input choice exits waitReady immediately, skip
   const state = host.data().storage.state as RotatorState
   assert.equal(state.history.at(-1)?.unsent, 'keep this draft')
   await worker.deactivate()
+})
+
+// ---- 0.10: jobs in a session's tab, keeping text, waiting here, moving back --------------------
+
+/** A pane whose tab runs a dev server, as the daemon's `ps` look reports it; `jobs.t1 = []` ends it. */
+const withJobs = (jobs: Record<string, { pid: number; command: string }[]>, looks: string[] = []) => async (terminalId: string) => {
+  looks.push(terminalId)
+  return jobs[terminalId] ?? []
+}
+const DEV = [{ pid: 300, command: 'node /usr/local/bin/npm run dev' }]
+
+test('jobs in the tab: a limit holds the session, says so once, and looks again cheaply until the job ends', async () => {
+  const jobs: Record<string, { pid: number; command: string }[]> = { t1: DEV }
+  const looks: string[] = []
+  const w = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT }, paneJobs: withJobs(jobs, looks) })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  const held = stored(w).waiting[0]
+  assert.ok(held?.jobsAt !== undefined && !held.jobsOk, JSON.stringify(held))
+  assert.deepEqual(held?.jobs, ['node /usr/local/bin/npm run dev'])
+  assert.equal(stored(w).history.at(-1)?.detail, 'a job runs in its tab')
+  const said = bodies(w).filter((b) => /A job runs in that session's tab \(node \/usr\/local\/bin\/npm run dev\); handing off would stop it\. Open Auto Hand-off and press Hand off anyway, or Don't hand off\./.test(b))
+  assert.equal(said.length, 1, bodies(w).join(' | '))
+  // The panel sees why it waits.
+  assert.deepEqual(w.rotator.snapshot().waiting[0]?.jobs, ['node /usr/local/bin/npm run dev'])
+  // Ticks while the job runs: held, nothing new said, and the accounts are not read for it.
+  const lists = w.cliCalls.filter((c) => c === 'list').length
+  const notices = bodies(w).length
+  for (let i = 0; i < 3; i++) {
+    w.advance(20_000)
+    await w.rotator.tick()
+  }
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(bodies(w).length, notices)
+  assert.ok(looks.length >= 4, 'looked at again on each tick')
+  assert.ok(w.cliCalls.filter((c) => c === 'list').length <= lists + 1, `at most the tick's own read: ${w.cliCalls.join(',')}`)
+  // The job ends: the next tick hands it off.
+  jobs.t1 = []
+  w.advance(20_000)
+  await w.rotator.tick()
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  assert.equal(w.host.callsOf('agent.resume').length, 1)
+  assert.equal(stored(w).waiting.length, 0)
+  await worker.deactivate()
+})
+
+test('jobs in the tab: Hand off anyway hands off over them; with the setting off nothing is held', async () => {
+  const w = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT }, paneJobs: withJobs({ t1: DEV }) })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  const answer = await worker.request('rotator.handoffNow', { terminalId: 't1' })
+  assert.equal(answer.message, undefined, JSON.stringify(answer))
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  assert.equal(w.host.callsOf('agent.resume').length, 1)
+  await worker.deactivate()
+
+  const off = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT }, paneJobs: withJobs({ t1: DEV }), settings: { protect_background_jobs: false } })
+  const w2 = await off.mount()
+  await w2.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(off.host.callsOf('agent.resume').length, 1)
+  assert.equal(stored(off).waiting.length, 0)
+  await w2.deactivate()
+
+  // A look that cannot tell (null) is taken as no job: handed off as before.
+  const unknown = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT }, paneJobs: async () => null })
+  const w3 = await unknown.mount()
+  await w3.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(unknown.host.callsOf('agent.resume').length, 1)
+  await w3.deactivate()
+})
+
+test('jobs in the tab: an early hand-off leaves the session where it is, and asks nothing', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'waiting', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_TALKING_ABOUT_LIMITS },
+    claudeUsage: { session: 100, weekly: 10 },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    paneJobs: withJobs({ t1: DEV })
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1', 'waiting'))
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(stored(w)?.waiting.length ?? 0, 0)
+  assert.equal(bodies(w).filter((b) => /A job runs/.test(b)).length, 0)
+  await worker.deactivate()
+})
+
+test('jobs in the tab: a pane on a paired server is not looked at; it hands off as before', async () => {
+  const looks: string[] = []
+  const remotePanes: { terminalId: string; agent: string; state: 'done' | 'waiting'; sessionId: string }[] = [{ terminalId: 'tr1', agent: 'claude', state: 'done', sessionId: 'sr1' }]
+  const cli: Cli = {
+    async listAccounts(server) {
+      return server === 'remote-box'
+        ? {
+            claude: { accounts: [{ id: 'r1', email: 'r1@example.com' }, { id: 'r2', email: 'r2@example.com' }], activeAccountId: 'r1' },
+            rateLimits: {
+              claude: {
+                r1: { provider: 'claude', session: { usedPercent: 100, resetsAt: null }, weekly: { usedPercent: 20, resetsAt: null } },
+                r2: { provider: 'claude', session: { usedPercent: 10, resetsAt: null }, weekly: { usedPercent: 10, resetsAt: null } }
+              }
+            }
+          }
+        : fx.accountList({ claudeActive: 'c1' })
+    },
+    async select() {},
+    async closeTerminal(id) {
+      const i = remotePanes.findIndex((p) => p.terminalId === id)
+      if (i >= 0) remotePanes.splice(i, 1)
+    },
+    async activeTerminals() {
+      return []
+    },
+    async sendText() {},
+    async git() {
+      return ''
+    },
+    async draft() {
+      return ''
+    }
+  }
+  const host = mockHost({
+    settings: { restore_unsent_text: false, active_terminal: 'now' },
+    storage: { 'migrated-manual': true as never } as never,
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w_remote', kind: 'worktree', name: 'remote', path: '/remote', branch: 'main', hostId: 'runtime:remote-box' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w_remote', branch: 'main', displayName: 'remote', terminals: [] }),
+      'agents.list': () => ({ agents: remotePanes.map((p) => ({ title: null, task: null, stateStartedAt: 1, ...p })) }),
+      'terminal.read': () => ({ lines: fx.CLAUDE_SESSION_LIMIT, truncated: false }),
+      'terminal.close': () => {
+        throw Object.assign(new Error('outside focused workspace'), { code: 'action_failed' })
+      },
+      'agent.resume': ({ agent, sessionId }: { agent: string; sessionId: string }) => {
+        remotePanes.push({ terminalId: 'tr2', agent, state: 'waiting', sessionId })
+        return { terminalId: 'tr2', started: true }
+      },
+      'terminal.sendText': () => ({ accepted: true }),
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(
+    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined, paneJobs: withJobs({ tr1: DEV }, looks) }, { tick: false }) } },
+    { host }
+  )
+  await worker.emit('agent.status.changed', { workspaceId: 'w_remote', paneKey: 'pk', terminalId: 'tr1', state: 'done', receivedAt: 1_000_000, sessionId: 'sr1' })
+  assert.equal(host.callsOf('agent.resume').length, 1)
+  assert.deepEqual(looks, [])
+  await worker.deactivate()
+})
+
+test('Keep text in History and hand off: the session moves without its text, which History keeps; changed text is refused', async () => {
+  const drafts: Record<string, string> = { t1: 'also update the docs' }
+  const w = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT }, drafts })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  const held = stored(w).waiting[0]
+  assert.ok(held?.draftAt !== undefined)
+  assert.equal(held?.draft, 'also update the docs', 'the panel is given the text to show')
+  // The text changed since the panel showed it: nothing moves.
+  drafts.t1 = 'also update the docs and the site'
+  const refused = await worker.request('rotator.keepTextHandoff', { terminalId: 't1', acceptDraft: 'also update the docs' })
+  assert.match(refused.message ?? '', /unsent text changed/)
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(stored(w).waiting[0]?.draft, 'also update the docs and the site')
+  // With the text as it is now: handed off, the text kept in History.
+  const answer = await worker.request('rotator.keepTextHandoff', { terminalId: 't1', acceptDraft: 'also update the docs and the site' })
+  assert.equal(answer.message, undefined, JSON.stringify(answer))
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  const last = stored(w).history.at(-1)
+  assert.equal(last?.result, 'resumed')
+  assert.equal(last?.unsent, 'also update the docs and the site')
+  assert.equal(w.acts.filter((a) => a.kind === 'paste').length, 0, 'the text is not put back')
+  assert.ok(bodies(w).some((b) => /it is kept in History: “also update the docs and the site”/.test(b)), bodies(w).join(' | '))
+  await worker.deactivate()
+})
+
+test('Wait here for reset: the session never goes to another account, and continues where it is once its own is free', async () => {
+  const drafts: Record<string, string> = { t1: 'later' }
+  const w = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT }, drafts, inactiveClaude: { c2: { session: 5, weekly: 5 } } })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.ok(stored(w).waiting[0]?.draftAt !== undefined)
+  const answer = await worker.request('rotator.waitHere', { terminalId: 't1' })
+  assert.match(answer.message, /waits for .* to reset and continues there/)
+  const stay = stored(w).waiting[0]!
+  assert.equal(stay.hold, 'stay')
+  assert.equal(stay.draftAt, undefined)
+  assert.ok(stay.wakeAt > 1_000_000, String(stay.wakeAt))
+  // Another account has room, and the text is cleared: still no hand-off before the reset.
+  delete drafts.t1
+  const until = stay.wakeAt
+  for (let i = 0; i < 4; i++) {
+    w.advance(10 * MIN)
+    await w.rotator.tick()
+  }
+  assert.ok(1_000_000 + 40 * MIN < until, 'still before the reset')
+  assert.deepEqual(selects(w), [])
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(stored(w).waiting[0]?.hold, 'stay')
+  // Past the reset (and its own cooldown): it continues in its own pane.
+  w.advance(until - (1_000_000 + 40 * MIN) + MIN)
+  await w.rotator.tick()
+  // (A reading that still lags looks again a few minutes later.)
+  if (stored(w).waiting.length) {
+    w.advance(6 * MIN)
+    await w.rotator.tick()
+  }
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.deepEqual(selects(w), [])
+  assert.deepEqual(w.typed, [{ terminalId: 't1', text: 'Continue.' }])
+  assert.equal(stored(w).waiting.length, 0)
+  await worker.deactivate()
+})
+
+test('Move back: the newest hand-off goes back to the account it left, unless that one cools or the hand-off is old', async () => {
+  const w = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT } })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(stored(w).history.at(-1)?.terminalId, 't2')
+  // The account it left is cooling: refused.
+  const cooling = await worker.request('rotator.moveBack', { terminalId: 't2' })
+  assert.equal(cooling.moved, false)
+  assert.match(cooling.message, /is limited until/)
+  // Not the newest hand-off's pane: refused.
+  assert.equal((await worker.request('rotator.moveBack', { terminalId: 't1' })).moved, false)
+  // Its cooldown ended (bought more usage): it moves back.
+  await worker.request('rotator.clearCooldown', { seatKey: 'claude:c1' })
+  const back = await worker.request('rotator.moveBack', { terminalId: 't2' })
+  assert.equal(back.moved, true, back.message)
+  assert.deepEqual(w.host.callsOf('terminal.close').at(-1), { terminalId: 't2' })
+  assert.equal(stored(w).history.at(-1)?.to, 'claude:c1')
+  assert.equal(stored(w).paneSeat.t3, 'claude:c1')
+  await worker.deactivate()
+
+  const old = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT } })
+  const w2 = await old.mount()
+  await w2.emit('agent.status.changed', statusEvent('t1'))
+  await w2.request('rotator.clearCooldown', { seatKey: 'claude:c1' })
+  old.advance(11 * MIN)
+  const late = await w2.request('rotator.moveBack', { terminalId: 't2' })
+  assert.equal(late.moved, false)
+  assert.match(late.message, /more than 10 min/)
+  assert.equal(old.host.callsOf('agent.resume').length, 1)
+  await w2.deactivate()
+})
+
+test('settings: a stored "Wait, then count down" reads as Ask me first; the summary size is no setting; presence is 15 minutes', () => {
+  assert.equal(settingValues({ active_terminal: 'careful' }).active_terminal, 'ask')
+  assert.equal(configFrom({ active_terminal: 'careful' }).activeTerminal, 'ask')
+  assert.equal(configFrom({ active_terminal: 'wait' }).activeTerminal, 'wait')
+  assert.equal('handoff_max_chars' in settingValues({ handoff_max_chars: 9000 }), false)
+  assert.equal('handoffMaxChars' in configFrom({ handoff_max_chars: 9000 }), false)
+  assert.equal(settingValues({}).active_presence_seconds, 900)
+  assert.equal(settingValues({}).protect_background_jobs, true)
+  assert.equal(configFrom({ protect_background_jobs: false }).protectBackgroundJobs, false)
 })

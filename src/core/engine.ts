@@ -126,6 +126,10 @@ export type Deps = {
    *  transcript made available to the account new sessions start on, and the command that resumes
    *  it; null when it cannot be found. Only for a limit OAH cannot hand off itself. */
   claudeResume?(terminalId: string): Promise<ResumeHint | null>
+  /** The jobs running in a pane's tab on this computer besides its shell and its agent (a dev
+   *  server, a build: pane-jobs.ts), which closing the pane would stop; null when that cannot be
+   *  found out, which is taken as "none known" (the pane is closed as before). */
+  paneJobs?(terminalId: string): Promise<{ pid: number; command: string }[] | null>
 }
 
 /** What the plugin knows about one agent pane. */
@@ -178,6 +182,11 @@ export function rowOf(agents: readonly any[], pane: { terminalId: string; sessio
 
 /** How long a seat that failed to switch is skipped. */
 const FAILED_SWITCH_SKIP_MS = 10 * 60_000
+/** *Wait here for reset* whose account is not free at its reset time (a reading that lags): it
+ *  looks again this much later. */
+const STAY_RETRY_MS = 5 * 60_000
+/** *Move back* is offered for a hand-off at most this old. */
+const MOVE_BACK_MS = 10 * 60_000
 /** How many hand-offs of one session at a limit may fail before its wait ends (see `moveTo`). */
 const MAX_HANDOFF_FAILURES = 3
 /** A resume that failed after its pane was closed is tried again on the same account after this… */
@@ -328,6 +337,9 @@ const BUSY = 'The session is working, so it was not handed off.'
 const CHANGING = 'You are typing in this session, so it was not handed off.'
 const GONE = 'The session was closed.'
 const cannotGo = (service: string) => `${service}: the session has unsent text that cannot go along, so it was not handed off. Send or clear it first.`
+/** How many jobs a pane's are named by (`WaitingEntry.jobs`, the notification, the panel). */
+const JOBS_NAMED = 3
+const jobsWords = (jobs: readonly string[]) => `A job runs in this session's tab (${jobs.slice(0, JOBS_NAMED).join(', ')}); handing off would stop it.`
 
 /** Claude's hint for queued messages, which Orca reports as the input box's text: messages
  *  already sent, waiting in the session for its turn to end. */
@@ -451,6 +463,9 @@ export class Rotator {
   private onScreen: { terminalId: string; provider: Provider } | undefined
   /** The input box of each held active pane, as last read: a change is typing. */
   private boxes = new Map<string, string>()
+  /** *Keep text in History and hand off* under way, by terminal: the text the user agreed to leave
+   *  behind (`handoffNow`), read by the `wake` it starts. */
+  private keepText = new Map<string, string>()
   /** Each agent pane's last state, and when the plugin last typed into a pane: a turn that starts
    *  after the pane was between turns, and not after the plugin typed, is the user sending a prompt. */
   private paneStates = new Map<string, string>()
@@ -2455,9 +2470,9 @@ export class Rotator {
     if ((await this.shownPane(pane)) === false) return true
     const now = this.deps.now()
     const present = this.present(config)
-    // "Ask me first" waits and counts down like "Wait, then count down" until it is answered; "Not
+    // "Ask me first" waits, then counts down with no sign of the user, until it is answered; "Not
     // now" turns that entry into "Wait for me".
-    const careful = (config.activeTerminal === 'careful' || config.activeTerminal === 'ask') && !parked?.declined
+    const careful = config.activeTerminal === 'ask' && !parked?.declined
     const asking = config.activeTerminal === 'ask'
     if (careful && !present && parked?.countdownUntil !== undefined && parked.countdownUntil <= now && this.presenceAt <= (parked.countdownFrom ?? 0)) {
       return true
@@ -2548,7 +2563,7 @@ export class Rotator {
     if (this.state.paused) return undefined
     const now = this.deps.now()
     const ends = this.state.waiting
-      .filter((w) => w.countdownUntil !== undefined && w.countdownUntil > now && !w.draftAt && this.services[w.agent] !== false)
+      .filter((w) => w.countdownUntil !== undefined && w.countdownUntil > now && !w.draftAt && !w.jobsAt && this.services[w.agent] !== false)
       .map((w) => w.countdownUntil!)
     return ends.length ? Math.min(...ends) - now : undefined
   }
@@ -2567,7 +2582,7 @@ export class Rotator {
     }
     if (config.activeTerminal === 'now') return true
     if ((await this.shownPane(w)) === false) return true
-    const careful = (config.activeTerminal === 'careful' || config.activeTerminal === 'ask') && !w.declined
+    const careful = config.activeTerminal === 'ask' && !w.declined
     if (config.reminderMinutes > 0 && !w.reminded && w.activeSince !== undefined && now - w.activeSince >= config.reminderMinutes * 60_000) {
       w.reminded = true
       await this.save()
@@ -2640,20 +2655,32 @@ export class Rotator {
     this.publishNow()
   }
 
-  /** The panel's *Hand off now* for a held session. Returns why it was not handed off, in a short
-   *  sentence the panel shows, or undefined when it was. */
-  async handoffNow(terminalId: string): Promise<string | undefined> {
+  /** The panel's *Hand off now* for a held session, also *Hand off anyway* over jobs in its tab
+   *  (pressing it is the user's yes to stopping them), and, with `keepText`, *Keep text in History
+   *  and hand off* for a session held for unsent text that cannot go along: the text the panel
+   *  showed, which stays behind and is kept with the History entry. The move goes on only while
+   *  the input box holds exactly that text. Returns why it was not handed off, in a short sentence
+   *  the panel shows, or undefined when it was. */
+  async handoffNow(terminalId: string, keepText?: string): Promise<string | undefined> {
     const w = this.state.waiting.find((x) => x.terminalId === terminalId)
     if (!w) return 'This session is no longer waiting to hand off.'
+    if (keepText !== undefined && (!w.draftAt || w.unchecked)) return 'This session no longer waits for its unsent text.'
     if (this.state.paused) return 'Automatic hand-off is paused. Turn it on to hand off.'
     const config = await this.config()
     // (Not "turn it on": while the settings are held nobody turned it off.)
     if (config.held) return `${HELD_WORDS[config.held].title}. Nothing is handed off until then.`
     if (config.services[w.agent] === false) return `${PROVIDER_NAME[w.agent]}: automatic hand-off is off. Turn it on to hand off.`
+    if (w.jobsAt) w.jobsOk = true
     w.forceAt = this.deps.now()
     w.wakeAt = w.forceAt
     await this.save()
-    const why = await this.wake(w)
+    if (keepText !== undefined) this.keepText.set(terminalId, keepText)
+    let why: string | undefined
+    try {
+      why = await this.wake(w)
+    } finally {
+      this.keepText.delete(terminalId)
+    }
     // Not moved (typing right then, unsent text that cannot go along, nowhere to go): the press
     // is not kept for later, when it would move the session without asking.
     const still = this.state.waiting.find((x) => x.terminalId === terminalId)
@@ -2692,7 +2719,10 @@ export class Rotator {
     view: AccountView,
     config: Config,
     /** The reason line when Smart has a better one than the reason code alone. */
-    explained?: string
+    explained?: string,
+    /** *Keep text in History and hand off*: the unsent text the user was shown and agreed to leave
+     *  behind (`handoffNow`). Only exactly that text is: it is kept with the History entry. */
+    keptText?: string
   ): Promise<string | undefined> {
     let reselected = false
     const canResume = this.resumes(pane)
@@ -2729,9 +2759,12 @@ export class Rotator {
     // Unsent text goes along only with a session that resumes as itself: a service that starts a
     // new session from a summary is busy with it for a while, so the text is not put back there.
     const goes = box === null || (canResume && this.carriable(box, config))
+    // Text that cannot go along, which the user agreed to leave behind: the move goes on, and the
+    // text is kept in full with the History entry, to copy from the panel.
+    const kept = keptText !== undefined && box !== null && !goes && box === keptText.trim() ? box : null
     if (closesUnasked) {
       // Such a pane waits for the text to be sent or cleared.
-      if (!goes) {
+      if (!goes && kept === null) {
         await this.holdForDraft(pane, from, target, reason, signal?.model, view, false, box ?? undefined)
         return cannotGo(service)
       }
@@ -2749,11 +2782,23 @@ export class Rotator {
         await this.waitAgain(pane, from, reason, signal?.model)
         return BUSY
       }
+      // A job the user started in the session's tab (a dev server, a build) would stop with the
+      // pane: the move waits for their answer, or for the jobs to end.
+      const jobs = await this.jobsIn(pane, config)
+      if (jobs) return this.holdForJobs(pane, from, target, reason, signal?.model, view, jobs)
       if (!(await this.activeGate(pane, from, target, reason, signal?.model, view, config))) return 'The session on screen waits for you.'
-    } else if (reason !== 'manual' && !goes) {
+    } else if (reason !== 'manual') {
       // Advice (`advisoryOk` looked at the pane already, before the lock and the account read).
-      this.deps.log(`${pane.agent} ${pane.terminalId}: unsent text in the input box, not moving it`)
-      return cannotGo(service)
+      if (!goes) {
+        this.deps.log(`${pane.agent} ${pane.terminalId}: unsent text in the input box, not moving it`)
+        return cannotGo(service)
+      }
+      // Advice never stops a job: the session stays where it is, and nobody is asked.
+      const jobs = await this.jobsIn(pane, config)
+      if (jobs) {
+        this.deps.log(`${pane.agent} ${pane.terminalId}: a job runs in its tab (${jobs.join(', ')}), not moving it`)
+        return jobsWords(jobs)
+      }
     }
     // Unsent text that goes with the session: put back in the new pane's input box. A hand-off by
     // hand over text that cannot go along is one the user agreed to (`forceTo`): it is not carried.
@@ -2939,7 +2984,8 @@ export class Rotator {
         result: resumedAs ? 'resumed' : 'handoff',
         ...(from ? { from: from.key } : {}),
         to: target.key,
-        why: whyLine
+        why: whyLine,
+        ...(kept !== null ? { unsent: kept } : {})
       })
       if (reason !== 'manual') this.startProbation(target, config, this.deps.now(), pane.server)
       await this.save()
@@ -3011,7 +3057,9 @@ export class Rotator {
           ? ` Your unsent text was put back in its input box: “${shortQuote(carry!)}”.`
           : restored === false
             ? ` Your unsent text could not be put back; it is kept in History: “${fullQuote(carry!)}”.`
-            : ''
+            : kept !== null
+              ? ` Your unsent text stayed behind, as you chose; it is kept in History: “${fullQuote(kept)}”.`
+              : ''
       // The notification gives the reason in words, and says that Orca's own restart prompt
       // (shown whenever the selected account changes) needs no action.
       const plain = reason !== 'manual'
@@ -3066,14 +3114,14 @@ export class Rotator {
         detail: message.slice(0, 200),
         ...(endedId ? { sessionId: endedId } : {}),
         ...(exitCmd ? { resume: exitCmd } : {}),
-        ...(carry && !again ? { unsent: carry } : {})
+        ...(carry && !again ? { unsent: carry } : kept !== null && closing ? { unsent: kept } : {})
       })
       await this.save()
       // Nothing was closed when another account is tried, so the text is still in the input box.
-      const kept = carry && !again ? ` Your unsent text is kept in History: “${fullQuote(carry)}”.` : ''
+      const keptWords = carry && !again ? ` Your unsent text is kept in History: “${fullQuote(carry)}”.` : kept !== null && closing ? ` Your unsent text is kept in History: “${fullQuote(kept)}”.` : ''
       const next = again ? ' The session was not closed; another account is tried next.' : ''
       const triedWords = triedLabels.join(', then ')
-      await this.deps.notify('Auto Hand-off', `${service}: hand-off to ${triedWords} failed: ${message.replace(/[.\s]+$/, '')}.${next}${kept}${resumeNote}`)
+      await this.deps.notify('Auto Hand-off', `${service}: hand-off to ${triedWords} failed: ${message.replace(/[.\s]+$/, '')}.${next}${keptWords}${resumeNote}`)
       this.publishNow()
       return `Hand-off to ${triedWords} failed: ${message}`
     } finally {
@@ -3230,14 +3278,20 @@ export class Rotator {
     const service = PROVIDER_NAME[pane.agent]
     const queued = !unchecked && text !== undefined && QUEUED.test(text)
     this.deps.log(`${pane.agent} ${pane.terminalId}: ${unchecked ? 'could not check the session' : queued ? 'queued messages' : 'unsent text in the input box'}, not closing it`)
+    // The text itself goes with the entry for the panel to show (*Keep text in History and hand
+    // off*), unless it is too long to be worth keeping in the state and every snapshot.
+    const shown = !unchecked && text !== undefined && text.length <= MAX_CARRY_CHARS ? text : undefined
     if (parked) {
       parked.draftAt = now
       if (unchecked) parked.unchecked = true
       else delete parked.unchecked
       if (queued) parked.queued = true
       else delete parked.queued
+      if (shown !== undefined) parked.draft = shown
+      else delete parked.draft
     } else {
       const entry: WaitingEntry = { terminalId: pane.terminalId, workspaceId: pane.workspaceId, agent: pane.agent, wakeAt: now, draftAt: now, reason }
+      if (shown !== undefined) entry.draft = shown
       if (model) entry.model = model
       if (pane.sessionId) entry.sessionId = pane.sessionId
       if (pane.agentId) entry.agentId = pane.agentId
@@ -3268,6 +3322,81 @@ export class Rotator {
           : `${what} Send or clear the text you were typing and the session hands off to ${to}.`
     )
     this.publishNow()
+  }
+
+  /** The jobs running in the pane's tab that closing the pane would stop, by name (setting
+   *  `protect_background_jobs`); null when there are none, none are known, or the user already
+   *  said to hand off anyway. Panes on a paired server are not looked at: their processes run on
+   *  that server, which this computer's `ps` does not see. */
+  private async jobsIn(pane: Pick<PaneInfo, 'terminalId' | 'server'>, config: Config): Promise<string[] | null> {
+    if (!config.protectBackgroundJobs || pane.server || !this.deps.paneJobs) return null
+    if (this.state.waiting.find((w) => w.terminalId === pane.terminalId)?.jobsOk) return null
+    const jobs = await this.deps.paneJobs(pane.terminalId).catch(() => null)
+    return jobs && jobs.length > 0 ? jobs.map((j) => j.command) : null
+  }
+
+  /** A move that would close a pane whose tab runs jobs: the pane stays as it is, and the move
+   *  waits as a waiting entry until the jobs end (`wake` looks again, cheaply) or the user answers
+   *  (*Hand off anyway* or *Don't hand off*). There is no countdown: stopping a dev server or a
+   *  build is the user's call. Noted in the history and said once per wait. Returns why the
+   *  session was not handed off. */
+  private async holdForJobs(
+    pane: PaneInfo,
+    from: Seat | undefined,
+    target: Seat,
+    reason: SwapReason,
+    model: string | undefined,
+    view: AccountView,
+    jobs: string[]
+  ): Promise<string> {
+    const named = jobs.slice(0, JOBS_NAMED)
+    const parked = this.state.waiting.find((w) => w.terminalId === pane.terminalId)
+    if (parked?.jobsAt) {
+      // Held already: the names may have changed (one job ended, another began), nothing more is said.
+      if (parked.jobs?.join('\n') !== named.join('\n')) {
+        parked.jobs = named
+        await this.save()
+        this.publishNow()
+      }
+      return jobsWords(jobs)
+    }
+    const now = this.deps.now()
+    const labels = displayLabels(view.seats, pane.agent)
+    const to = labels.get(target.key) ?? target.label
+    const source = from ? (labels.get(from.key) ?? from.label) : undefined
+    const service = PROVIDER_NAME[pane.agent]
+    this.deps.log(`${pane.agent} ${pane.terminalId}: a job runs in its tab (${jobs.join(', ')}), not closing it`)
+    if (parked) {
+      parked.jobsAt = now
+      parked.jobs = named
+      parked.reason ??= reason
+    } else {
+      const entry: WaitingEntry = { terminalId: pane.terminalId, workspaceId: pane.workspaceId, agent: pane.agent, wakeAt: now, jobsAt: now, jobs: named, reason }
+      if (model) entry.model = model
+      if (pane.sessionId) entry.sessionId = pane.sessionId
+      if (pane.agentId) entry.agentId = pane.agentId
+      if (from) entry.fromSeat = from.key
+      if (pane.server) entry.server = pane.server
+      this.state.waiting = [...this.state.waiting, entry]
+    }
+    const freed = reason === 'reset'
+    this.record({
+      provider: pane.agent,
+      terminalId: pane.terminalId,
+      reason,
+      result: 'waiting',
+      ...(from ? { from: from.key } : {}),
+      detail: 'a job runs in its tab',
+      why: `${freed ? `${to} is free` : `${source ?? service} hit its limit`}; a job runs in the session's tab (${named.join(', ')}), which handing off would stop, so it hands off to ${to} once the job ends or you say so`
+    })
+    await this.save()
+    const what = freed ? `${service}: ${to} is free again.` : `${service} hit its limit.`
+    await this.deps.notify(
+      'Auto Hand-off',
+      `${what} A job runs in that session's tab (${named.join(', ')}); handing off would stop it. Open Auto Hand-off and press Hand off anyway, or Don't hand off.`
+    )
+    this.publishNow()
+    return jobsWords(jobs)
   }
 
   /** A resumed session redraws its transcript, old limit banner included: that copy is not new. */
@@ -3542,9 +3671,9 @@ export class Rotator {
     const lastPrompt = quoted(talk?.prompts.find((p) => !nudge(p)) ?? '')
     const lastReply = quoted(talk?.reply ?? '')
     // Orca takes a first message of at most ORCA_TEXT_MAX characters and refuses a longer one
-    // whole (the hand-off would fail), so the summary never is longer, whatever the setting. What
-    // gives way is the old screen output, oldest lines first; the rest is cut to a part of the room.
-    const max = Math.max(500, Math.min(config.handoffMaxChars, ORCA_TEXT_MAX))
+    // whole (the hand-off would fail), so the summary is that long at most. What gives way is the
+    // old screen output, oldest lines first; the rest is cut to a part of the room.
+    const max = ORCA_TEXT_MAX
     const clip = (text: string, room: number) => cut(text, Math.max(1, room))
     const block = (label: string, text: string) => {
       if (!text) return ''
@@ -3726,7 +3855,9 @@ export class Rotator {
             : pickNext(chain, undefined, this.healthOn(wServer), config, now)
         const ready = w.wakeAt <= now || sooner
         // A pane held in the tab the user is on is only tried again when that may have changed.
-        if (ready && w.activeSince !== undefined && !w.forceAt && !(await this.activeMayGo(w, config))) continue
+        // (One held for jobs in its tab is looked at by `wake`, cheaply, whatever the tab shown.)
+        const forJobs = !!w.jobsAt && !w.jobsOk
+        if (ready && w.activeSince !== undefined && !w.forceAt && !forJobs && !(await this.activeMayGo(w, config))) continue
         // One waiting session whose look fails (storage, a send) does not keep the others, the
         // selection for new sessions and the idle sweep from their turn.
         if (ready) await this.wake(w).catch((error) => this.deps.log(`look at waiting ${w.terminalId} failed: ${String((error as Error)?.message ?? error)}`))
@@ -4032,12 +4163,49 @@ export class Rotator {
         if (!screen) return `${NOT_CHECKED}.`
         const box = await this.unsentText(w.terminalId, w.server, screen.lines)
         if (box === UNCHECKED) return `${NOT_CHECKED}.`
+        // *Keep text in History and hand off* names the text the panel showed: the move goes on
+        // only while the box holds exactly that. Other text is the user's, typed since.
+        const keep = this.keepText.get(w.terminalId)
+        if (keep !== undefined && box !== null && box !== keep.trim()) {
+          if (w.draft !== box && box.length <= MAX_CARRY_CHARS) {
+            w.draft = box
+            await this.save()
+            this.publishNow()
+          }
+          return 'The unsent text changed since it was shown, so the session was not handed off. Look at it again first.'
+        }
         // As in `moveTo`: text goes along only with a session that resumes as itself. A service that
         // starts a new session keeps waiting for it, silently (it was said when the wait began).
-        if (box !== null && !(this.resumes(w) && this.carriable(box, config))) return cannotGo(service)
+        if (box !== null && keep === undefined && !(this.resumes(w) && this.carriable(box, config))) {
+          // The panel shows the text as it is now (it offers to keep it in History and hand off).
+          if (!w.unchecked && w.draft !== box && box.length <= MAX_CARRY_CHARS) {
+            w.draft = box
+            await this.save()
+            this.publishNow()
+          }
+          return cannotGo(service)
+        }
         delete w.draftAt
         delete w.unchecked
         delete w.queued
+        delete w.draft
+      }
+      if (w.jobsAt && !w.jobsOk) {
+        // The move waits for jobs in the pane's tab: looked at again before anything else is read
+        // (the accounts are a CLI call, live: seconds). Still there: nothing new to do or say.
+        const jobs = await this.jobsIn({ terminalId: w.terminalId, ...(w.server ? { server: w.server } : {}) }, config)
+        if (jobs) {
+          const named = jobs.slice(0, JOBS_NAMED)
+          if (w.jobs?.join('\n') !== named.join('\n')) {
+            w.jobs = named
+            await this.save()
+            this.publishNow()
+          }
+          return jobsWords(jobs)
+        }
+        this.deps.log(`${w.agent} ${w.terminalId}: the jobs in its tab ended, handing it off`)
+        delete w.jobsAt
+        delete w.jobs
       }
       const server = w.server ?? (await this.serverOfWorkspace(w.workspaceId))
       const view = await this.accountsFor(server, true)
@@ -4047,6 +4215,18 @@ export class Rotator {
       // The short wait is over and the account is back: the session continues where it is.
       if (w.hold === 'short' && source && isEligible(source, this.healthOf(source.key, server), now, config) && row) {
         return this.goOnThere(w, source, view, server, config)
+      }
+      // *Wait here for reset*: the session continues where it is once its own account is free, and
+      // never moves to another account. Not free yet (its reading lags, or the reset was put off):
+      // it waits again for the reset as now known.
+      if (w.hold === 'stay') {
+        if (source && row && isEligible(source, this.healthOf(source.key, server), now, config)) return this.goOnThere(w, source, view, server, config)
+        const label = source ? (displayLabels(view.seats, w.agent).get(source.key) ?? source.label) : (w.fromSeat ?? service)
+        const next = source ? this.resetOf(source, server, w.model, now) : null
+        w.wakeAt = next !== null && next > now ? next : now + STAY_RETRY_MS
+        await this.save()
+        this.publishNow()
+        return `${service}: ${label} has not reset yet; the session waits for it until ${clockWords(w.wakeAt, now)}.`
       }
       // Before its time, a wait for a model's bucket ends only on an account not known to be full
       // in it.
@@ -4106,7 +4286,7 @@ export class Rotator {
       }
       const reason = w.reason ?? 'reset'
       const why = reason === 'model_cap' && w.model ? this.why(reason, from, target, view, { model: w.model }) : undefined
-      return this.moveTo(pane, from, target, reason, lines, undefined, view, config, why)
+      return this.moveTo(pane, from, target, reason, lines, undefined, view, config, why, this.keepText.get(w.terminalId))
     })
   }
 
@@ -4322,50 +4502,64 @@ export class Rotator {
     if (!pane || pane.server !== server) return { message: selected, switched: true, provider }
     if (pane.sshHost) return { message: `${selected}; this session runs on SSH target ${pane.sshHost} with that machine's own login and is left alone`, switched: true, provider }
     if (pane.state !== 'waiting' && pane.state !== 'done') return { message: `${selected}; this session keeps its account while it works`, switched: true, provider }
-    let notMoved: string | undefined
-    const moved = await this.withLock(provider, async () => {
-      const fresh = await this.accountsFor(pane.server)
-      const at = this.locate(pane.terminalId, provider, fresh)
-      const target = fresh.seats.find((s) => s.key === seat.key)
-      if (!target || target.provider !== provider || at.seat?.key === target.key) return null
-      // Limited since the choice was made (another pane showed a banner while this waited).
-      const cooling = this.healthOf(target.key, pane.server)?.cooldownUntil
-      if (cooling && cooling > this.deps.now()) return null
-      const screen = await this.deps.host.call('terminal.read', { terminalId: pane.terminalId, maxLines: 80 }).catch(() => null)
-      // Unreadable: nothing shows that closing it is safe.
-      if (!screen) return 'unchecked'
-      // The user chose this account, so the guards of a move that is only advice (the headroom
-      // gap, the selection cooldown, probation) do not apply. What protects the session does:
-      // never in the middle of a turn, and never over unsent text that cannot go along, unless it
-      // is exactly the text the user was shown and agreed to lose. Text that came or changed
-      // since is theirs: the pane stays. (`moveTo` looks once more right before it closes.)
-      const turn = await this.turnState(pane)
-      if (turn === 'unknown' || turn === 'gone') return 'unchecked'
-      if (turn === 'busy') {
-        this.deps.log(`${pane.agent} ${pane.terminalId}: in the middle of a turn, not moving it`)
-        return 'busy'
-      }
-      const again = await this.deps.host.call('terminal.read', { terminalId: pane.terminalId, maxLines: 80 }).catch(() => null)
-      const text = await this.unsentText(pane.terminalId, pane.server, again?.lines ?? screen.lines)
-      // Orca cannot say what the box holds now: not even text the user agreed to lose is known
-      // to be all there is.
-      if (text === UNCHECKED) return 'unchecked'
-      const carried = text !== null && goes(pane, text)
-      if (text !== null && !carried && !agreed(pane.terminalId, text)) {
-        this.deps.log(`${pane.agent} ${pane.terminalId}: unsent text in the input box, not moving it`)
-        return 'draft'
-      }
-      if (text !== null) this.deps.log(`${pane.agent} ${pane.terminalId}: ${carried ? 'moving it with its unsent text' : 'moving it over the unsent text the user agreed to lose'}`)
-      const before = this.state.history.length
-      notMoved = await this.moveTo(pane, at.seat, target, 'manual', [...screen.lines], undefined, fresh, config)
-      return this.state.history.length > before ? this.state.history.at(-1)! : null
-    })
+    const { moved: result, notMoved } = await this.withLock(provider, () => this.moveByHand(pane, seat.key, config, agreed))
+    // (Limited since the choice was made: it keeps its account, as when it could not move.)
+    const moved = result === 'cooling' ? null : result
     if (moved === 'busy') return { message: `${selected}; this session keeps its account while it works`, switched: true, provider }
     if (moved === 'draft') return { message: `${selected}; this session has unsent text in its input box and keeps its account`, switched: true, provider }
     if (moved === 'unchecked') return { message: `${selected}; Orca could not be asked about this session, so it was not handed off and keeps its account`, switched: true, provider }
     if (moved && (moved.result === 'resumed' || moved.result === 'handoff')) return { message: `${selected}; this session was handed off${moved.result === 'handoff' ? ' (as a new session)' : ''}`, switched: true, provider }
     if (notMoved) return { message: `${selected}. ${notMoved.replace(/[.\s]+$/, '')}`, switched: true, provider }
     return { message: `${selected}; this session keeps its account until it is relaunched`, switched: true, provider }
+  }
+
+  /** The part of a move by hand (`forceTo`, `moveSessionTo`) that runs under the service's lock:
+   *  the pane moves to `seatKey` when it is still on another account, that account is not
+   *  cooling, and the pane is between turns with nothing in its input box that cannot go along
+   *  (unless `agreed` says the user agreed to lose exactly that text). `moved` is the History
+   *  entry of the move, or why there was none; `notMoved` what `moveTo` said when it did not move. */
+  private async moveByHand(
+    pane: PaneInfo,
+    seatKey: string,
+    config: Config,
+    agreed: (terminalId: string, text: string) => boolean
+  ): Promise<{ moved: 'busy' | 'draft' | 'unchecked' | 'cooling' | HistoryEntry | null; notMoved?: string }> {
+    const fresh = await this.accountsFor(pane.server)
+    const at = this.locate(pane.terminalId, pane.agent, fresh)
+    const target = fresh.seats.find((s) => s.key === seatKey)
+    if (!target || target.provider !== pane.agent || at.seat?.key === target.key) return { moved: null }
+    // Limited since the choice was made (another pane showed a banner while this waited).
+    const cooling = this.healthOf(target.key, pane.server)?.cooldownUntil
+    if (cooling && cooling > this.deps.now()) return { moved: 'cooling' }
+    const screen = await this.deps.host.call('terminal.read', { terminalId: pane.terminalId, maxLines: 80 }).catch(() => null)
+    // Unreadable: nothing shows that closing it is safe.
+    if (!screen) return { moved: 'unchecked' }
+    // The user chose this account, so the guards of a move that is only advice (the headroom
+    // gap, the selection cooldown, probation) do not apply. What protects the session does:
+    // never in the middle of a turn, and never over unsent text that cannot go along, unless it
+    // is exactly the text the user was shown and agreed to lose. Text that came or changed
+    // since is theirs: the pane stays. (`moveTo` looks once more right before it closes.)
+    const turn = await this.turnState(pane)
+    if (turn === 'unknown' || turn === 'gone') return { moved: 'unchecked' }
+    if (turn === 'busy') {
+      this.deps.log(`${pane.agent} ${pane.terminalId}: in the middle of a turn, not moving it`)
+      return { moved: 'busy' }
+    }
+    const again = await this.deps.host.call('terminal.read', { terminalId: pane.terminalId, maxLines: 80 }).catch(() => null)
+    const text = await this.unsentText(pane.terminalId, pane.server, again?.lines ?? screen.lines)
+    // Orca cannot say what the box holds now: not even text the user agreed to lose is known
+    // to be all there is.
+    if (text === UNCHECKED) return { moved: 'unchecked' }
+    const carried = text !== null && this.resumes(pane) && this.carriable(text, config)
+    if (text !== null && !carried && !agreed(pane.terminalId, text)) {
+      this.deps.log(`${pane.agent} ${pane.terminalId}: unsent text in the input box, not moving it`)
+      return { moved: 'draft' }
+    }
+    if (text !== null) this.deps.log(`${pane.agent} ${pane.terminalId}: ${carried ? 'moving it with its unsent text' : 'moving it over the unsent text the user agreed to lose'}`)
+    const before = this.state.history.length
+    const notMoved = await this.moveTo(pane, at.seat, target, 'manual', [...screen.lines], undefined, fresh, config)
+    const moved = this.state.history.length > before ? this.state.history.at(-1)! : null
+    return notMoved === undefined ? { moved } : { moved, notMoved }
   }
 
   /** The agent in the current terminal tab of the focused workspace, if it runs `provider`. */
@@ -4434,6 +4628,125 @@ export class Rotator {
     if (last.result === 'resumed' || last.result === 'handoff') return `${name}: handed off to ${label(last.to)}`
     if (last.result === 'selected') return `${name}: new sessions start on ${label(last.to)}`
     return `${name}: ${last.result}${last.detail ? ` — ${last.detail}` : ''}`
+  }
+
+  /** When an account is free again, as far as its readings and its cooldown say: the latest reset
+   *  of a window it has used up (and of the model's bucket for a wait for one), or the end of its
+   *  cooldown when that is later; null when nothing says. */
+  private resetOf(seat: Seat, server: string | undefined, model: string | undefined, now: number): number | null {
+    const u = seat.usage
+    const windows = [u.session, u.weekly, u.monthly, ...(model && u.model ? [u.model] : [])]
+    const times = windows.filter((w) => !!w && w.usedPercent >= 100 && typeof w.resetsAt === 'number' && w.resetsAt > now).map((w) => w!.resetsAt!)
+    const cooling = this.healthOf(seat.key, server)?.cooldownUntil
+    if (cooling && cooling > now) times.push(cooling)
+    return times.length ? Math.max(...times) : null
+  }
+
+  /** The panel's *Wait here for reset* for a session waiting at a limit: it no longer hands off to
+   *  another account, but waits for the account it ran on to reset and then continues where it is
+   *  (`hold: 'stay'`, `wake`). Whatever held it (the tab on screen, unsent text, jobs in its tab)
+   *  no longer matters: nothing is closed. Returns what happens now, in a sentence for the panel. */
+  async waitHere(terminalId: string): Promise<string> {
+    const w = this.state.waiting.find((x) => x.terminalId === terminalId)
+    if (!w) return 'This session is no longer waiting to hand off.'
+    const service = PROVIDER_NAME[w.agent]
+    if (!w.fromSeat) return `${service}: the account this session ran on is not known, so it cannot wait for it.`
+    const server = w.server ?? (await this.serverOfWorkspace(w.workspaceId))
+    return this.withLock(w.agent, async () => {
+      // Handed off, or ended, while this waited for its turn.
+      if (!this.state.waiting.includes(w)) return 'This session is no longer waiting to hand off.'
+      const config = await this.config()
+      const view = await this.accountsFor(server)
+      const now = this.deps.now()
+      const source = view.seats.find((s) => s.key === w.fromSeat)
+      const label = source ? (displayLabels(view.seats, w.agent).get(source.key) ?? source.label) : w.fromSeat!
+      const reset = source ? this.resetOf(source, server, w.model, now) : null
+      const free = !!source && isEligible(source, this.healthOf(source.key, server), now, config)
+      w.hold = 'stay'
+      w.wakeAt = reset ?? (free ? now : now + config.defaultCooldownMinutes * 60_000)
+      for (const k of ['reason', 'activeSince', 'countdownFrom', 'countdownUntil', 'asked', 'declined', 'reminded', 'toldCountdown', 'toldHeld', 'forceAt', 'failures', 'draftAt', 'unchecked', 'queued', 'draft', 'jobsAt', 'jobs', 'jobsOk'] as const) delete w[k]
+      this.boxes.delete(w.terminalId)
+      const at = clockWords(w.wakeAt, now)
+      this.record({ provider: w.agent, terminalId: w.terminalId, reason: 'manual', result: 'waiting', from: w.fromSeat, detail: `until ${at}`, why: `you chose to wait for ${label} to reset; the session continues there, on the same account` })
+      await this.save()
+      this.publishNow()
+      return `${service}: the session waits for ${label} to reset and continues there at ${at}.`
+    })
+  }
+
+  /** The agent pane with this terminal id, in whichever workspace runs it, with its state. Null
+   *  when no workspace lists it (it was closed); `unknown` when Orca cannot say. */
+  private async paneById(terminalId: string): Promise<(PaneInfo & { state: string }) | null | 'unknown'> {
+    let workspaces: { id: string; hostId?: string | null }[]
+    try {
+      workspaces = (await this.deps.host.call('workspace.list')).workspaces
+    } catch {
+      return 'unknown'
+    }
+    if (!Array.isArray(workspaces)) return 'unknown'
+    for (const ws of workspaces) {
+      let agents: any[]
+      try {
+        agents = (await this.deps.host.call('agents.list', { workspaceId: ws.id })).agents
+      } catch {
+        return 'unknown'
+      }
+      const row = Array.isArray(agents) ? agents.find((a: any) => a?.terminalId === terminalId) : undefined
+      if (!row) continue
+      const agent = providerOf(row.agent)
+      if (!agent) return null
+      const place = await this.placeOf(ws.id)
+      if (!place) return 'unknown'
+      const pane: PaneInfo & { state: string } = { terminalId, workspaceId: ws.id, agent, state: row.state }
+      if (row.agent !== agent) pane.agentId = row.agent
+      if (row.sessionId) pane.sessionId = row.sessionId
+      if (row.title) pane.title = row.title
+      const server = parseServer(ws.hostId) ?? place.server
+      if (server) pane.server = server
+      if (place.sshHost) pane.sshHost = place.sshHost
+      return pane
+    }
+    return null
+  }
+
+  /** Moves the session in `terminalId`, wherever it is shown, to the account `seatKey` of its
+   *  service, as a move by hand (`moveByHand`): between turns only, never onto a cooling account,
+   *  never over unsent text that cannot go along. Returns what happened, in a sentence. */
+  async moveSessionTo(terminalId: string, seatKey: string): Promise<{ message: string; moved: boolean }> {
+    const config = await this.config()
+    const pane = await this.paneById(terminalId)
+    if (pane === 'unknown') return { message: 'Orca could not be asked where this session runs, so it was not moved. Try again in a moment.', moved: false }
+    if (!pane) return { message: 'The session is no longer open, so it was not moved.', moved: false }
+    const service = PROVIDER_NAME[pane.agent]
+    if (pane.sshHost) return { message: `${service}: this session runs on SSH target ${pane.sshHost} with that machine's own login, so it was not moved.`, moved: false }
+    if (pane.state !== 'waiting' && pane.state !== 'done') return { message: `${service}: the session is in the middle of a turn. Move it once the turn has ended.`, moved: false }
+    const view = await this.accountsFor(pane.server, true)
+    const seat = view.seats.find((s) => s.key === seatKey)
+    if (!seat || seat.provider !== pane.agent) return { message: `${service}: that account is no longer listed, so the session was not moved.`, moved: false }
+    const label = displayLabels(view.seats, pane.agent).get(seat.key) ?? seat.label
+    const now = this.deps.now()
+    const cooling = this.healthOf(seat.key, pane.server)?.cooldownUntil
+    if (cooling && cooling > now) return { message: `${service}: ${label} is limited until ${clockWords(cooling, now)}, so the session was not moved.`, moved: false }
+    const { moved, notMoved } = await this.withLock(pane.agent, () => this.moveByHand(pane, seat.key, config, () => false))
+    if (moved === 'cooling') return { message: `${service}: ${label} was limited meanwhile, so the session was not moved.`, moved: false }
+    if (moved === 'busy') return { message: `${service}: the session is in the middle of a turn. Move it once the turn has ended.`, moved: false }
+    if (moved === 'draft') return { message: `${service}: the session has unsent text that cannot go along. Send or clear it first.`, moved: false }
+    if (moved === 'unchecked') return { message: `${service}: Orca could not be asked about this session, so it was not moved.`, moved: false }
+    if (moved && (moved.result === 'resumed' || moved.result === 'handoff')) return { message: `${service}: the session moved to ${label}.`, moved: true }
+    if (notMoved) return { message: `${service}: ${notMoved.replace(/[.\s]+$/, '')}.`, moved: false }
+    return { message: `${service}: the session already runs on ${label}.`, moved: false }
+  }
+
+  /** The panel's *Move back* on the newest hand-off in History (a session resumed on another
+   *  account, at most MOVE_BACK_MS ago): the session, in its new pane, goes back to the account it
+   *  left (`moveSessionTo`), unless that account is cooling. */
+  async moveBack(terminalId: string): Promise<{ message: string; moved: boolean }> {
+    const now = this.deps.now()
+    const last = [...this.state.history].reverse().find((h) => h.result === 'resumed')
+    if (!last || last.terminalId !== terminalId || !last.from) return { message: 'Only the newest hand-off can be moved back.', moved: false }
+    const service = PROVIDER_NAME[last.provider]
+    if (now - last.at >= MOVE_BACK_MS) return { message: `${service}: this hand-off is more than ${minutesWords(MOVE_BACK_MS)} old, so it is not moved back.`, moved: false }
+    return this.moveSessionTo(terminalId, last.from)
   }
 
   async setPaused(paused: boolean): Promise<void> {

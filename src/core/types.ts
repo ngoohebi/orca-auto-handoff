@@ -175,8 +175,10 @@ export type WaitingEntry = {
   /** Remote Orca server (`environmentId` from `runtime:<environmentId>`) when the workspace is not on `local`. */
   server?: string
   /** `short`: the session waits for its own account to reset (a few minutes) and is only woken
-   *  at `wakeAt`, not as soon as another account has room. */
-  hold?: 'short'
+   *  at `wakeAt`, not as soon as another account has room. `stay`: the user pressed *Wait here
+   *  for reset*: the same, for as long as the reset takes, and it never moves to another account;
+   *  once its own account is free it continues where it is (`goOnThere`). */
+  hold?: 'short' | 'stay'
   /** Waiting for this model's bucket: woken at `wakeAt`, or once an account is known to have room
    *  in that bucket. */
   model?: string
@@ -189,6 +191,17 @@ export type WaitingEntry = {
   /** With `draftAt`: what is there is Claude's hint for queued messages (sent, waiting in the
    *  session), not text being typed. */
   queued?: boolean
+  /** With `draftAt`: the text in the input box as last read, for the panel to show and to send
+   *  back with *Keep text in History and hand off* (the move goes on only while the box still
+   *  holds exactly that). */
+  draft?: string
+  /** The move found jobs running in the pane's tab (a dev server, a build: `Deps.paneJobs`),
+   *  which closing the pane would stop: the pane is not closed, the user was told (at this time),
+   *  and it waits until the jobs end or the user answers. `jobs`: the first few, by name. */
+  jobsAt?: number
+  jobs?: string[]
+  /** The user pressed *Hand off anyway* over those jobs: they are not looked for again. */
+  jobsOk?: boolean
   /** The limit whose move waits for that text (absent for a wait for a reset). */
   reason?: SwapReason
   /** Held because the pane is in the terminal tab the user is on (`Config.activeTerminal`): since
@@ -259,16 +272,15 @@ export type Config = {
   pollIntervalSeconds: number
   /** How long a remembered reading stays usable; 0 turns the cache off. */
   usageCacheMaxAgeHours: number
-  handoffMaxChars: number
   orcaCliPath: string
   /** Automatic hand-off per service; a service that is off is never touched automatically. */
   services: Record<Provider, boolean>
-  /** The session on screen (the pane in the terminal tab the user is on). `ask`: as `careful`,
-   *  and the panel asks first. `careful`: only a limit moves it, after a countdown with no sign
-   *  of the user. `wait`: it waits until the tab is left or the user says so. `now`: moved like
-   *  any other pane. */
-  activeTerminal: 'ask' | 'careful' | 'wait' | 'now'
-  /** `careful`: how long the countdown before an active pane moves anyway lasts. */
+  /** The session on screen (the pane in the terminal tab the user is on). `ask`: only a limit
+   *  moves it, the panel asks first, and with no answer it moves after a countdown with no sign
+   *  of the user (0.9's `careful` without the question; a stored `careful` reads as this).
+   *  `wait`: it waits until the tab is left or the user says so. `now`: moved like any other pane. */
+  activeTerminal: 'ask' | 'wait' | 'now'
+  /** `ask`: how long the countdown before an active pane moves anyway lasts. */
   countdownSeconds: number
   /** Typing, a tab switch or using the panel counts as the user being there for this long. */
   presenceSeconds: number
@@ -276,6 +288,9 @@ export type Config = {
   reminderMinutes: number
   /** Put plain unsent text from the input box back into the moved session's input box. */
   restoreUnsent: boolean
+  /** A pane whose tab runs a job (a dev server, a build) is not closed without the user's yes
+   *  (setting `protect_background_jobs`; `Deps.paneJobs`). */
+  protectBackgroundJobs: boolean
   /** Codex and Antigravity are resumed by id first (setting `exact_resume`). */
   exactResume: boolean
   /** "Early when away": early moves start only this long after the last sign of the user; 0 = always. */
@@ -326,14 +341,14 @@ export const DEFAULT_CONFIG: Config = {
   defaultCooldownMinutes: 60,
   pollIntervalSeconds: 60,
   usageCacheMaxAgeHours: 168,
-  handoffMaxChars: 6000,
   orcaCliPath: '',
   services: allServices(true),
   activeTerminal: 'ask',
   countdownSeconds: 60,
-  presenceSeconds: 300,
+  presenceSeconds: 900,
   reminderMinutes: 10,
   restoreUnsent: true,
+  protectBackgroundJobs: true,
   exactResume: true,
   awayMinutes: 10,
   modelWindowPolicy: 'fallback-model',

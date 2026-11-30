@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "oah",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "description": "OAH (Orca Auto Hand-off): CLI-first automatic account hand-off daemon (`oah` / `oahd`) with a thin Orca panel and event bridge.",
   "author": {
     "name": "ngoohebi",
@@ -20,7 +20,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.9.2",
+        "title": "OAH (Orca Auto Hand-off) v0.10.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -146,11 +146,10 @@
         "default": "ask",
         "enum": [
           "ask",
-          "careful",
           "wait",
           "now"
         ],
-        "description": "The session in the tab Orca is showing. You may be reading or typing in it, so it gets extra care. ask (Ask me first, default): Never handed off early. At a limit the Auto Hand-off panel asks whether to hand it off now. If you do not answer, it waits while you are using Orca, then counts down. Not now: it waits until you switch tabs. careful (Wait, then count down): Never handed off early. At a limit it waits while you are using Orca, then hands off after a short countdown that you can cancel. wait (Wait for me): Stays until you switch to another tab or press Hand off now. now (Move right away): No waiting: it hands off as soon as it is between turns, early hand-offs included, like sessions in other tabs."
+        "description": "The session in the tab Orca is showing. You may be reading or typing in it, so it gets extra care. ask (Ask me first, default): Never handed off early. At a limit the Auto Hand-off panel asks whether to hand it off now. If you do not answer, it waits while you are using Orca, then counts down. Not now: it waits until you switch tabs. wait (Wait for me): Stays until you switch to another tab or press Hand off now. now (Move right away): No waiting: it hands off as soon as it is between turns, early hand-offs included, like sessions in other tabs."
       },
       {
         "key": "direct_quota",
@@ -212,7 +211,7 @@
         "key": "active_presence_seconds",
         "title": "Advanced: Keep the session on screen waiting after your last activity",
         "type": "number",
-        "default": 300,
+        "default": 900,
         "description": "You count as using Orca for this long after your last activity (sending or answering a prompt, typing in a waiting session, switching tabs, using the Auto Hand-off panel or one of its commands). 10 to 3600 s."
       },
       {
@@ -235,6 +234,13 @@
         "type": "boolean",
         "default": true,
         "description": "Claude: text typed and not sent goes back, unsent, into the session after a hand-off. Off, and for other services: the session waits until the text is sent or cleared. Pasted images or blocks, queued messages, and text over 4,000 characters always wait."
+      },
+      {
+        "key": "protect_background_jobs",
+        "title": "Advanced: Keep sessions whose tab runs a job",
+        "type": "boolean",
+        "default": true,
+        "description": "A hand-off closes the session's tab, and with it whatever else runs there: a dev server, a build, a watcher. On: when something you started there still runs, the session waits at a limit until you press Hand off anyway or Don't hand off (or the job ends), and early hand-offs leave it alone. Only for tabs on this computer. Off: the tab is closed as before."
       },
       {
         "key": "auto_message",
@@ -282,13 +288,6 @@
         "type": "number",
         "default": 60,
         "description": "How often usage is read from Orca. 15 to 3600 s."
-      },
-      {
-        "key": "handoff_max_chars",
-        "title": "Advanced: Hand-off summary size",
-        "type": "number",
-        "default": 6000,
-        "description": "Services that cannot resume (Codex, Antigravity, OpenCode, Devin) start the new session with a summary this long at most. Orca takes at most 4,096 characters, so a larger value changes nothing. 500 to 50000 chars."
       },
       {
         "key": "skip_shell_wrappers",

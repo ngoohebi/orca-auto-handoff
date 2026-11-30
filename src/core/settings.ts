@@ -7,7 +7,7 @@ export type Choice = { value: string; label: string; help: string }
 type When = { key: string; is: string | boolean | readonly string[]; why: string }
 type Base = { key: string; title: string; help: string; when?: When }
 export type SettingSpec =
-  | (Base & { kind: 'choice'; default: string; options: Choice[] })
+  | (Base & { kind: 'choice'; default: string; options: Choice[]; renamed?: Record<string, string> })
   | (Base & { kind: 'number'; default: number; min: number; max: number; unit: string })
   | (Base & { kind: 'boolean'; default: boolean })
   | (Base & { kind: 'text'; default: string; placeholder?: string })
@@ -16,11 +16,11 @@ export type SettingValue = string | number | boolean
 export type SettingValues = Record<string, SettingValue>
 
 const EARLY: When = { key: 'timing', is: 'early', why: 'Only used when When to hand off is Early when away.' }
-const HELD: When = { key: 'active_terminal', is: ['ask', 'careful', 'wait'], why: 'Not used when Session on screen is Move right away.' }
+const HELD: When = { key: 'active_terminal', is: ['ask', 'wait'], why: 'Not used when Session on screen is Move right away.' }
 
 /** What counts as you being at Orca, said the same way wherever a setting depends on it. */
 const HERE = 'sending or answering a prompt, typing in a waiting session, switching tabs, using the Auto Hand-off panel or one of its commands'
-const CAREFUL: When = { key: 'active_terminal', is: ['ask', 'careful'], why: 'Only used when Session on screen is Ask me first or Wait, then count down.' }
+const CAREFUL: When = { key: 'active_terminal', is: ['ask'], why: 'Only used when Session on screen is Ask me first.' }
 
 /** The few choices most people want to make. */
 export const BASIC_SETTINGS: SettingSpec[] = [
@@ -65,10 +65,12 @@ export const BASIC_SETTINGS: SettingSpec[] = [
     help: 'The session in the tab Orca is showing. You may be reading or typing in it, so it gets extra care.',
     options: [
       { value: 'ask', label: 'Ask me first', help: 'Never handed off early. At a limit the Auto Hand-off panel asks whether to hand it off now. If you do not answer, it waits while you are using Orca, then counts down. Not now: it waits until you switch tabs.' },
-      { value: 'careful', label: 'Wait, then count down', help: 'Never handed off early. At a limit it waits while you are using Orca, then hands off after a short countdown that you can cancel.' },
       { value: 'wait', label: 'Wait for me', help: 'Stays until you switch to another tab or press Hand off now.' },
       { value: 'now', label: 'Move right away', help: 'No waiting: it hands off as soon as it is between turns, early hand-offs included, like sessions in other tabs.' }
-    ]
+    ],
+    // 0.9 had "Wait, then count down": "Ask me first" does the same and asks too, so a stored
+    // `careful` reads as it.
+    renamed: { careful: 'ask' }
   },
   { key: 'direct_quota', title: 'Live quota', kind: 'boolean', default: true, help: "Fills the gaps in Orca's usage readings. Orca reads only the account in use, and only while you are using Orca; when its reading of an account is missing or old, OAH asks the provider directly, with the sign-in Orca saved for it (Claude at most every 15 minutes, the others every 10), so accounts not in use and the time you are away stay current too. Off: usage comes only from Orca. Not every service can: Antigravity only for the account signed in to Antigravity on this Mac, OpenCode only with OpenCode Go, and never for an agent's own login." },
   { key: 'console_statusline', title: 'Claude status line', kind: 'boolean', default: true, help: "Shows each account's usage at the bottom of Claude Code, in every workspace on this computer, in Orca terminals only (Claude started from another terminal shows just your own status line). A status line you already had keeps showing, with these rows below it. It goes in each workspace's .claude/settings.local.json; turning it off puts back what was there." }
@@ -82,10 +84,11 @@ export const ADVANCED_SETTINGS: SettingSpec[] = [
   { key: 'idle_minutes', title: 'Hand off idle sessions after', kind: 'number', default: 15, min: 0, max: 1440, unit: 'min', help: 'A session idle this long is handed off from an account that is about to run out, or to an account whose weekly quota would expire unused. 0 = never: idle sessions stay, and expiring quota is spent only by new sessions.', when: EARLY },
   { key: 'switch_cooldown_minutes', title: 'Minimum time between early hand-offs', kind: 'number', default: 5, min: 0, max: 240, unit: 'min', help: 'Early hand-offs never change the account more often than this. A limit always hands off.' },
   { key: 'active_countdown_seconds', title: 'Countdown for the session on screen', kind: 'number', default: 60, min: 10, max: 3600, unit: 's', help: 'How long the countdown lasts before the session on screen hands off anyway.', when: CAREFUL },
-  { key: 'active_presence_seconds', title: 'Keep the session on screen waiting after your last activity', kind: 'number', default: 300, min: 10, max: 3600, unit: 's', help: `You count as using Orca for this long after your last activity (${HERE}).`, when: CAREFUL },
+  { key: 'active_presence_seconds', title: 'Keep the session on screen waiting after your last activity', kind: 'number', default: 900, min: 10, max: 3600, unit: 's', help: `You count as using Orca for this long after your last activity (${HERE}).`, when: CAREFUL },
   { key: 'active_reminder_minutes', title: 'Remind me when the session on screen has waited', kind: 'number', default: 10, min: 0, max: 1440, unit: 'min', help: 'One reminder when the session on screen has waited this long to hand off. 0 = none.', when: HELD },
   { key: 'exact_resume', title: 'Resume Codex and Antigravity sessions by ID', kind: 'boolean', default: true, help: 'Codex and Antigravity: at a limit, or when you hand off by hand, the same session is resumed on the next account by its ID (Orca\'s, or the one the agent prints when OAH ends it with /exit), and a summary hand-off is used only when that fails. Off: always a new session with a summary.' },
   { key: 'restore_unsent_text', title: 'Put unsent text back after a hand-off', kind: 'boolean', default: true, help: 'Claude: text typed and not sent goes back, unsent, into the session after a hand-off. Off, and for other services: the session waits until the text is sent or cleared. Pasted images or blocks, queued messages, and text over 4,000 characters always wait.' },
+  { key: 'protect_background_jobs', title: 'Keep sessions whose tab runs a job', kind: 'boolean', default: true, help: "A hand-off closes the session's tab, and with it whatever else runs there: a dev server, a build, a watcher. On: when something you started there still runs, the session waits at a limit until you press Hand off anyway or Don't hand off (or the job ends), and early hand-offs leave it alone. Only for tabs on this computer. Off: the tab is closed as before." },
   { key: 'auto_message', title: 'First message after a limit', kind: 'text', default: 'Continue.', help: 'Typed into a session whose work was interrupted (a limit or an API error) once it continues, and when a waiting session wakes. Empty = none after a hand-off; an API error retry then types “continue”.' },
   { key: 'max_api_retries', title: 'API error retries', kind: 'number', default: 6, min: 0, max: 50, unit: '', help: 'Retry a turn that failed with a passing API error (overloaded, 5xx) at most this many times in a row, with growing pauses. 0 = never retry.' },
   { key: 'model_fallback', title: 'Model fallback', kind: 'text', default: '', placeholder: 'claude=sonnet,haiku', help: 'At a model limit, when no other account is known to have room for that model, try these models on the same account before handing off. Per service, separated by semicolons.' },
@@ -103,7 +106,6 @@ export const ADVANCED_SETTINGS: SettingSpec[] = [
   },
   { key: 'default_cooldown_minutes', title: 'Cooldown when a limit gives no reset time', kind: 'number', default: 60, min: 1, max: 1440, unit: 'min', help: 'How long an account is set aside when its limit message gives no reset time.' },
   { key: 'poll_interval_seconds', title: 'Read usage every', kind: 'number', default: 60, min: 15, max: 3600, unit: 's', help: 'How often usage is read from Orca.' },
-  { key: 'handoff_max_chars', title: 'Hand-off summary size', kind: 'number', default: 6000, min: 500, max: 50000, unit: 'chars', help: 'Services that cannot resume (Codex, Antigravity, OpenCode, Devin) start the new session with a summary this long at most. Orca takes at most 4,096 characters, so a larger value changes nothing.' },
   { key: 'skip_shell_wrappers', title: 'Start agents without shell wrappers', kind: 'boolean', default: true, help: "Agents Orca starts run the real program (command claude, command codex, …), not a shell function or alias with the same name. Some account tools add one that picks its own account (ClaudeBar's In use), which would override the account Orca chose. Off: Orca's command runs as your shell resolves it. A Command set in Orca's settings is never changed, and sessions Orca resumes are not covered." },
   { key: 'orca_cli_path', title: 'Orca CLI path', kind: 'text', default: '', placeholder: 'found automatically', help: 'Only if the orca command is not found by itself.' }
 ]
@@ -149,8 +151,10 @@ export function applies(when: When | undefined, values: Record<string, unknown>)
 /** A value checked against its spec: the value, or `undefined` when it is not one the setting takes. */
 export function checked(spec: SettingSpec, value: unknown): SettingValue | undefined {
   switch (spec.kind) {
-    case 'choice':
-      return typeof value === 'string' && spec.options.some((o) => o.value === value) ? value : undefined
+    case 'choice': {
+      const v = typeof value === 'string' ? (spec.renamed?.[value] ?? value) : value
+      return typeof v === 'string' && spec.options.some((o) => o.value === v) ? v : undefined
+    }
     case 'number': {
       const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
       return typeof n === 'number' && Number.isFinite(n) ? Math.min(spec.max, Math.max(spec.min, Math.round(n))) : undefined

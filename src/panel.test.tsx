@@ -1,4 +1,4 @@
-import { assert, mockHost, mount, test } from 'orca/testing'
+import { assert, mockHost, mount, test, type TreeSnapshot } from 'orca/testing'
 import { formatStatus } from './cli/format.ts'
 import { renderStatusFile } from './core/statusline.ts'
 import { VERSION } from './core/version.ts'
@@ -139,7 +139,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.2' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.10.0' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -294,7 +294,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.2' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.10.0' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -304,9 +304,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.2' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.10.0' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.9.2' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.10.0' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -978,7 +978,7 @@ test('Advanced groups its settings; a group none of which applies says why once'
   assert.ok(view.find({ text: 'Early hand-offs' }) && view.find({ text: 'Limits and errors' }))
   // Session on screen is Move right away: its three settings are one line, not three greyed fields.
   assert.equal(view.find({ label: /Countdown for the session on screen/ }), null)
-  assert.ok(view.find({ text: /Only used when Session on screen is Ask me first or Wait, then count down\./ }))
+  assert.ok(view.find({ text: /Only used when Session on screen is Ask me first\./ }))
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -1179,6 +1179,143 @@ test('update: a worker that cannot answer (mid-update) leaves a way to try again
   assert.ok(view.find({ text: 'Try again' }))
   await view.post('rotator.update', updateState({ latest: '0.8.1', available: false }))
   assert.ok(view.find({ text: 'Up to date' }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+type Drawn = { type: string; props: Record<string, unknown>; text: string }
+/** Every element of the drawn tree with the words under it: finders skip pure layout boxes,
+ *  and the responsive layout lives in exactly those. */
+function drawn(node: TreeSnapshot | string | null, out: Drawn[] = []): Drawn[] {
+  if (!node || typeof node === 'string') return out
+  const words = (n: TreeSnapshot | string): string => (typeof n === 'string' ? n : [String(n.props?.label ?? ''), ...(n.children ?? []).map(words)].join(' '))
+  out.push({ type: node.type, props: node.props ?? {}, text: words(node) })
+  for (const child of node.children ?? []) drawn(child, out)
+  return out
+}
+
+test('responsive: rows wrap instead of squeezing, services and settings take columns when the panel is wide', async () => {
+  // Orca gives a panel no width, so the layout responds by flow alone; this pins its shape.
+  const host = mockHost({ requests: { 'rotator.snapshot': () => snapshot(), 'rotator.settings': () => ({}) } })
+  const view = await mount(panel, { host })
+  const all = () => drawn(view.tree())
+  const boxes = () => all().filter((n) => n.type === 'Box')
+  // The whole panel stops at a readable width; only the tab strip scrolls sideways.
+  assert.equal(all()[0]?.props.maxWidth, 960)
+  const nodes = all()
+  const strip = nodes.findIndex((n) => n.type === 'Box' && n.props.scroll === 'x')
+  assert.equal(nodes[strip + 1]?.type, 'Tabs')
+  // Services in columns: one under another in a sidebar, side by side when wide, in the same
+  // order. A column starts at 280 px and may shrink, so a narrow sidebar never scrolls sideways.
+  const column = (n: Drawn) => n.type === 'Box' && n.props.width === 280 && n.props.grow === true && n.props.maxWidth === 480
+  const services = boxes().find((b) => b.props.wrap === true && /CLAUDE[\s\S]*CODEX/.test(b.text) && !/OAH/.test(b.text) && nodes.some((n) => column(n) && /CLAUDE/.test(n.text)))
+  assert.ok(services)
+  assert.ok(!all().some((n) => n.type === 'Grid'))
+  // No usage bar keeps a fixed reading column, and every bar row may wrap its reading below.
+  assert.ok(!boxes().some((b) => b.props.width === 104))
+  const bars = boxes().filter((b) => b.props.direction === 'row' && /^\s*(5h|Week|Fable)\b/.test(b.text))
+  assert.ok(bars.length >= 5 && bars.every((b) => b.props.wrap === true), `${bars.length} bars`)
+  // An account's actions wrap to the next line rather than squeeze its name away.
+  assert.ok(boxes().some((b) => b.props.direction === 'row' && b.props.wrap === true && /one@example\.test/.test(b.text) && /End cooldown/.test(b.text) && !/5h/.test(b.text)))
+  // Settings flow into columns when wide.
+  await view.select({ role: 'tablist' }, 'settings')
+  assert.ok(all().filter(column).length >= 4)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('a session held for a job in its tab says so; Hand off anyway and Don’t hand off go to the worker', async () => {
+  const calls: string[] = []
+  const held = { terminalId: 't1', workspaceId: 'w1', agent: 'claude' as const, wakeAt: NOW, jobsAt: NOW, jobs: ['npm run dev'], reason: 'rate_limit' as const, fromSeat: 'claude:c1' }
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snapshot({ waiting: [held] }),
+      'rotator.consoleLine': () => ({ installed: false }),
+      'rotator.handoffNow': ({ terminalId }) => {
+        calls.push(`now ${terminalId}`)
+        return { ok: true as const }
+      },
+      'rotator.cancelWaiting': ({ terminalId }) => {
+        calls.push(`cancel ${terminalId}`)
+        return { ok: true as const }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: "A job runs in this session's tab (npm run dev). Handing off would stop it." }))
+  assert.ok(view.find({ text: /Waiting to hand off/ }))
+  assert.equal(view.find({ text: 'Hand off now' }), null)
+  await view.press({ text: 'Hand off anyway' })
+  await view.press({ text: "Don't hand off" })
+  assert.deepEqual(calls, ['now t1', 'cancel t1'])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('a session held for unsent text offers to keep the text in History and hand off; Wait here for reset waits for its own account', async () => {
+  const calls: unknown[] = []
+  const held = { terminalId: 't1', workspaceId: 'w1', agent: 'claude' as const, wakeAt: NOW, draftAt: NOW, draft: 'also update the docs', reason: 'rate_limit' as const, fromSeat: 'claude:c1' }
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snapshot({ waiting: [held] }),
+      'rotator.consoleLine': () => ({ installed: false }),
+      'rotator.keepTextHandoff': (input) => {
+        calls.push(input)
+        return { ok: true as const }
+      },
+      'rotator.waitHere': (input) => {
+        calls.push(input)
+        return { ok: true as const, message: 'Claude: the session waits for one to reset and continues there at 3:00 pm.' }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  // Plain text: no warning about images.
+  assert.equal(view.find({ text: 'Pasted images will not go along.' }), null)
+  await view.press({ text: 'Keep text in History and hand off' })
+  await view.press({ text: 'Wait here for reset' })
+  assert.deepEqual(calls, [{ terminalId: 't1', acceptDraft: 'also update the docs' }, { terminalId: 't1' }])
+  assert.ok(view.find({ text: /waits for one to reset/ }))
+  // A pasted image, or queued messages: the button says what will not go along.
+  await view.post('rotator.changed', snapshot({ waiting: [{ ...held, draft: 'look at this [Image #1]' }] }))
+  assert.ok(view.find({ text: 'Pasted images will not go along.' }))
+  await view.post('rotator.changed', snapshot({ waiting: [{ ...held, queued: true, draft: 'Press up to edit queued messages' }] }))
+  assert.ok(view.find({ text: 'Pasted images will not go along.' }))
+  // Held because Orca could not say: nothing to keep. Waiting here already: not offered again.
+  await view.post('rotator.changed', snapshot({ waiting: [{ ...held, unchecked: true, draft: undefined }] }))
+  assert.equal(view.find({ text: 'Keep text in History and hand off' }), null)
+  await view.post('rotator.changed', snapshot({ waiting: [{ terminalId: 't1', workspaceId: 'w1', agent: 'claude', wakeAt: NOW + 600_000, hold: 'stay', fromSeat: 'claude:c1' }] }))
+  assert.equal(view.find({ text: 'Wait here for reset' }), null)
+  assert.ok(view.find({ text: /Claude session waits for one@example\.test to reset and continues there/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('History: Move back on the newest hand-off, only while it is recent and the account it left is not cooling', async () => {
+  const calls: unknown[] = []
+  const free = snapshot()
+  free.seats[0] = { ...free.seats[0]!, cooldownUntil: undefined, cooldownReason: undefined }
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snapshot(),
+      'rotator.consoleLine': () => ({ installed: false }),
+      'rotator.moveBack': (input) => {
+        calls.push(input)
+        return { message: 'Claude: the session moved to one.', moved: true }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.select({ role: 'tablist' }, 'history')
+  // The account it left cools: not offered.
+  assert.equal(view.find({ text: 'Move back' }), null)
+  await view.post('rotator.changed', free)
+  await view.press({ text: 'Move back' })
+  assert.deepEqual(calls, [{ terminalId: 't2' }])
+  // Older than 10 minutes: not offered.
+  await view.post('rotator.changed', { ...free, history: [{ ...free.history[0]!, at: NOW - 11 * 60_000 }] })
+  assert.equal(view.find({ text: 'Move back' }), null)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

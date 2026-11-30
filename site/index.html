@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OAH (Orca Auto Hand-off) v0.9.2</title>
+<title>OAH (Orca Auto Hand-off) v0.10.0</title>
 <meta name="description" content="Automatic account switching for Orca agents. When a Claude, Codex, Antigravity, OpenCode or Devin account hits a limit or runs low while you are away, OAH hands the session off to your next account and keeps working.">
-<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.9.2">
+<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.10.0">
 <meta property="og:description" content="Hit a rate limit? Auto-switch to your next account and keep working. Exact resume for Claude, Codex and Antigravity, direct live quota, quiet 4-tab Orca panel with built-in updates, fail-closed session safety, and optional CLI.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://ngoohebi.github.io/orca-auto-handoff/">
@@ -171,7 +171,7 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <a class="brand" href="#top">
       <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="var(--accent)"/><path d="M9 19a7 7 0 1 1 14 0" stroke="var(--accent-fg)" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M16 19l5-6" stroke="var(--accent-fg)" stroke-width="3" stroke-linecap="round"/></svg>
-      OAH (Orca Auto Hand-off) <small>v0.9.2</small>
+      OAH (Orca Auto Hand-off) <small>v0.10.0</small>
     </a>
     <ul>
       <li><a href="#how">How it works</a></li>
@@ -200,7 +200,7 @@ footer a{color:var(--fg-2)}
       <h1>Hit a rate limit? <span>Auto-switch to your next account.</span></h1>
       <p class="lede"><b>OAH (Orca Auto Hand-off)</b> pools your Orca-managed accounts per service and hands off sessions automatically when an account hits a limit or runs low while you are away. Claude resumes as the exact same session with your unsent text intact; Codex and Antigravity resume the same session by its ID, with a structured summary as fallback; OpenCode and Devin continue from that summary.</p>
       <div class="badges">
-        <span class="badge">v<b>0.9.2</b></span>
+        <span class="badge">v<b>0.10.0</b></span>
         <span class="badge">Orca <b>≥ 1.4.261</b></span>
         <span class="badge"><b>Live quota</b> on by default</span>
         <span class="badge">Never crosses <b>services</b></span>
@@ -214,7 +214,7 @@ footer a{color:var(--fg-2)}
     </div>
 
     <div class="panel" aria-label="The quiet 4-tab OAH panel">
-      <div class="row" style="margin-bottom:6px"><strong>OAH (Orca Auto Hand-off) v0.9.2</strong><span class="toggle"></span></div>
+      <div class="row" style="margin-bottom:6px"><strong>OAH (Orca Auto Hand-off) v0.10.0</strong><span class="toggle"></span></div>
       <div class="row"><span class="state">Early hand-offs on</span><span style="color:var(--fg-3);font-size:.75rem">just now ↻</span></div>
       <div class="tabs"><b>Accounts</b><span>History</span><span>Settings</span><span>Update</span></div>
       <div class="svc">
@@ -351,7 +351,9 @@ footer a{color:var(--fg-2)}
         <h3>Session Protection</h3>
         <ul class="check">
           <li><b>Never interrupts a running turn:</b> hands off only between turns, when idle, or at a limit.</li>
-          <li><b>On-screen care:</b> <code>ask</code> (default), <code>careful</code> (presence-aware countdown), <code>wait</code>, or <code>now</code>.</li>
+          <li><b>On-screen care:</b> <code>ask</code> (default: asks, waits while you are here, then counts down), <code>wait</code>, or <code>now</code>.</li>
+          <li><b>Jobs in the tab are safe:</b> a dev server or build you started in the session's tab holds the hand-off until you press <b>Hand off anyway</b> or the job ends.</li>
+          <li><b>Your call on waiting sessions:</b> <b>Keep text in History and hand off</b>, <b>Wait here for reset</b>, and <b>Move back</b> for 10 minutes after a hand-off.</li>
           <li><b>Unsent draft preservation:</b> reads the input box twice before closing; restores plain text (≤4,000 chars) unsent via bracketed paste on Claude; parks panes with queued messages or pasted images.</li>
           <li><b>Same-service invariant:</b> Claude only hands off to Claude, Codex only to Codex.</li>
           <li><b>Always a way back:</b> a session OAH cannot move itself is left open, and an agent it ended to read its ID is named in the notification with the command that resumes it (<code>codex resume &lt;id&gt;</code>, <code>claude --resume &lt;id&gt;</code>).</li>
@@ -436,7 +438,7 @@ orca plugin install . --json             # install from a local git checkout (ap
 
 <footer>
   <div class="wrap">
-    <span>OAH v0.9.2 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
+    <span>OAH v0.10.0 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
     <a href="https://github.com/ngoohebi/orca-auto-handoff">Source on GitHub</a>
     <a href="https://github.com/ngoohebi/orca-auto-handoff/issues">Issues</a>
   </div>

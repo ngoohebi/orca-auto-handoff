@@ -54,6 +54,17 @@ declare module 'orca' {
     /** *Hand off now* for a waiting session (the one on screen, held for the user). `message`
      *  says why it was not handed off, when it was not. */
     'rotator.handoffNow': { input: { terminalId: string }; output: { ok: true; message?: string } }
+    /** *Keep text in History and hand off* for a session held for unsent text that cannot go
+     *  along: `acceptDraft` is the text as the panel showed it (`WaitingEntry.draft`). The session
+     *  is handed off only while its input box still holds exactly that text, which is then kept
+     *  with the History entry; `message` says why it was not handed off, when it was not. */
+    'rotator.keepTextHandoff': { input: { terminalId: string; acceptDraft: string }; output: { ok: true; message?: string } }
+    /** *Wait here for reset*: the waiting session stops looking for another account, waits for the
+     *  one it ran on to reset and continues there. `message` says until when. */
+    'rotator.waitHere': { input: { terminalId: string }; output: { ok: true; message: string } }
+    /** *Move back* on the newest hand-off in History: the session (in its new pane, `terminalId`)
+     *  goes back to the account it left, unless that account is cooling or the session works. */
+    'rotator.moveBack': { input: { terminalId: string }; output: { message: string; moved: boolean } }
     /** For looking into a problem (`orca plugin dev request`), not used by the panel: the last
      *  few status events, the focused workspace's agents and the workspaces Orca lists. */
     'rotator.debug': { input: Record<string, never>; output: Record<string, unknown> }
