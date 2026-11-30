@@ -114,8 +114,11 @@ export const STATUS_LINE_SETTINGS: SettingSpec[] = [
   { key: 'console_statusline_format', title: 'Status line header', kind: 'text', default: '', placeholder: '{model} │ ctx {ctxbar} │ 5h reset {reset}', help: 'An optional first line of the Claude status line. Empty = account rows only.', when: { key: 'console_statusline', is: true, why: 'Only used when Claude status line is on.' } }
 ]
 
-/** Settings with a control of their own elsewhere in the panel, not in the Settings tab (none now). */
+/** Settings with a control of their own elsewhere in the panel, not in the Settings tab: the
+ *  Update tab's switches. */
 export const HIDDEN_SETTINGS: SettingSpec[] = [
+  { key: 'update_check', title: 'Check for updates', kind: 'boolean', default: true, help: 'Looks for a new OAH version on GitHub every 12 hours and reminds you once per version. Nothing is installed unless you choose to.' },
+  { key: 'auto_update', title: 'Update automatically', kind: 'boolean', default: false, help: "Installs a new OAH version by itself, an hour after it is released, while no hand-off is running and you are away. A version that asks Orca for more access is never installed by itself; the Update tab shows the command to approve it." }
 ]
 
 export const ALL_SETTINGS: SettingSpec[] = [...BASIC_SETTINGS, ...ADVANCED_SETTINGS, ...STATUS_LINE_SETTINGS, ...HIDDEN_SETTINGS]

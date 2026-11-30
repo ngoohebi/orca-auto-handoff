@@ -214,6 +214,8 @@ function connectBridge(
           orca.panels.post('rotator.settings', msg.data as any)
         } else if (msg.event === 'consoleLine') {
           orca.panels.post('rotator.consoleLine', msg.data as any)
+        } else if (msg.event === 'update') {
+          orca.panels.post('rotator.update', msg.data as any)
         }
         return
       }
@@ -365,6 +367,8 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.panels.handle('rotator.pins', () => rpc('pins', {}))
   orca.panels.handle('rotator.pin', (input) => rpc('pin', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.unpin', (input) => rpc('unpin', (input ?? {}) as Record<string, unknown>))
+  // A check can take a while (GitHub, then Orca's plugin list).
+  orca.panels.handle('rotator.update', (input) => rpc('update', (input ?? {}) as Record<string, unknown>, 60_000))
 
   return bridge
 }

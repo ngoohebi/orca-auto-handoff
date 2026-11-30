@@ -1,0 +1,31 @@
+# A pushed vX.Y.Z tag becomes a GitHub release. `orca plugin install` and `orca plugin update`
+# move Git installs to the newest vX.Y.Z tag, and the panel's Update tab reads the same tags, so
+# every release must be tagged: bump the version everywhere, commit, `git tag vX.Y.Z`, push the tag.
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the version everywhere
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          fail=0
+          check() { [ "$2" = "$tag" ] || { echo "::error::$1 says $2, the tag says $tag"; fail=1; }; }
+          check package.json "$(jq -r .version package.json)"
+          check orca-plugin.json "$(jq -r .version orca-plugin.json)"
+          check src/core/version.ts "$(sed -n "s/.*VERSION = '\([0-9.]*\)'.*/\1/p" src/core/version.ts)"
+          check README.md "$(sed -n '1s/.* v\([0-9.]*\)$/\1/p' README.md)"
+          exit $fail
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

@@ -204,6 +204,16 @@ export async function resolveWorkspaceHostFromCatalog(cliPath: string, workspace
   return undefined
 }
 
+/** Runs a command and gives its exit code and output, failing or not (`run` keeps only success). */
+export function runRaw(file: string, args: string[], timeout = 30_000): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(file, args, { cwd: homedir(), timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+      const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : 1) : 0
+      resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (error && code === 1 ? String(error.message) : '') })
+    })
+  })
+}
+
 function run(file: string, args: string[], cwd?: string, timeout = 30_000): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(file, args, { cwd: cwd ?? homedir(), timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {

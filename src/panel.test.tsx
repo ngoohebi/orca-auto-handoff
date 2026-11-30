@@ -1,6 +1,7 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import { formatStatus } from './cli/format.ts'
 import { renderStatusFile } from './core/statusline.ts'
+import { VERSION } from './core/version.ts'
 import * as panel from './panel'
 import type { Snapshot } from './protocol'
 
@@ -52,6 +53,9 @@ test('shows every seat with usage, cooldown and history; the panel never switche
   await view.select({ role: 'tablist' }, 'settings')
   assert.equal(view.valueOf({ label: 'Claude status line' }), false)
   assert.ok(view.find({ text: /in every workspace on this computer/ }))
+  // The bottom of Settings links the product page, the source and issues.
+  assert.ok(view.find({ text: 'OAH v' + VERSION }))
+  for (const name of ['Website', 'Source', 'Issues']) assert.ok(view.find({ text: name }), name)
   // No header line field in Settings.
   assert.equal(view.find({ label: 'Status line header' }), null)
   await view.toggle({ label: 'Claude status line' })
@@ -135,7 +139,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.8.1' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.0' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -290,7 +294,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.8.1' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.0' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -300,9 +304,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.8.1' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.0' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.8.1' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.9.0' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -1032,6 +1036,149 @@ test('History: entries under their day; the tab name has no count', async () => 
   await view.select({ role: 'tablist' }, 'history')
   assert.ok(view.find({ text: 'Today' }))
   assert.equal(view.findAll({ text: /^(Today|Yesterday)$/ }).length, 1)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+// ---- the Update tab ---------------------------------------------------------------------------
+
+import type { UpdateState } from './protocol'
+
+/** A callout's title is in the summary, not in the text `find` reads. */
+const callout = (view: { summary(): string[] }, title: string) => view.summary().some((line) => line.includes(title))
+
+function updateState(over: Partial<UpdateState> = {}): UpdateState {
+  return {
+    current: '0.8.1',
+    latest: '0.9.0',
+    available: true,
+    checkedAt: NOW - 60_000,
+    notes: '## Fixes\n- the status line',
+    notesUrl: 'https://github.com/ngoohebi/orca-auto-handoff/releases/tag/v0.9.0',
+    install: { kind: 'git', pluginKey: 'ngoohebi.oah', reference: 'v0.9.0' },
+    command: 'orca plugin update ngoohebi.oah',
+    autoUpdate: false,
+    checkEnabled: true,
+    log: [],
+    ...over
+  }
+}
+
+function updateHost(state: () => UpdateState, actions: string[] = [], stored: Record<string, string | number | boolean> = {}) {
+  return mockHost({
+    requests: {
+      'rotator.snapshot': () => snapshot(),
+      'rotator.settings': ({ key, value }: { key?: string; value?: string | number | boolean }) => {
+        if (key !== undefined && value !== undefined) stored[key] = value
+        return { auto_update: false, update_check: true, ...stored }
+      },
+      'rotator.update': ({ action }: { action?: string }) => {
+        if (action) actions.push(action)
+        return state()
+      }
+    }
+  })
+}
+
+test('update: a new version is announced above the tabs and on the tab; Update now asks the worker and shows progress', async () => {
+  const actions: string[] = []
+  let state = updateState()
+  const view = await mount(panel, { host: updateHost(() => state, actions) })
+  assert.ok(callout(view, 'OAH 0.9.0 is available'))
+  assert.ok(view.find({ label: 'Update · new' }), 'the tab says there is something new')
+  await view.select({ role: 'tablist' }, 'update')
+  assert.equal(callout(view, 'OAH 0.9.0 is available'), false, 'no reminder on the Update tab itself')
+  assert.ok(view.find({ text: 'Installed 0.8.1 · Latest 0.9.0' }))
+  assert.ok(view.find({ text: 'Update available' }))
+  assert.ok(view.find({ label: "What's new in 0.9.0" }), 'the release notes, folded')
+  assert.equal(view.valueOf({ label: 'Update automatically' }), false)
+  assert.equal(view.valueOf({ label: 'Check for updates' }), true)
+  // The footer is here too.
+  for (const name of ['Website', 'Source', 'Issues']) assert.ok(view.find({ text: name }), name)
+
+  state = updateState({ run: { phase: 'running', from: '0.8.1', to: '0.9.0', at: NOW } })
+  await view.press({ text: 'Update now (0.9.0)' })
+  assert.deepEqual(actions, ['install'])
+  assert.ok(view.find({ text: /Updating 0.8.1 → 0.9.0… the panel reloads by itself/ }))
+  assert.equal(view.find({ text: 'Update now (0.9.0)' }), null, 'not twice')
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('update: Later hides the reminder; skip and unskip; Check now', async () => {
+  const actions: string[] = []
+  let state = updateState()
+  const view = await mount(panel, { host: updateHost(() => state, actions) })
+  state = updateState({ remindAt: NOW + 86_400_000 })
+  await view.press({ text: 'Later' })
+  assert.equal(callout(view, 'OAH 0.9.0 is available'), false)
+  await view.select({ role: 'tablist' }, 'update')
+  state = updateState({ skipped: '0.9.0' })
+  await view.press({ text: 'Skip this version' })
+  assert.ok(view.find({ text: 'Skipped' }))
+  assert.ok(view.find({ text: "Don't skip" }))
+  assert.equal(view.find({ label: 'Update · new' }), null, 'no "new" on the tab for a skipped version')
+  assert.ok(view.find({ label: 'Update' }))
+  await view.press({ text: 'Check now' })
+  assert.deepEqual(actions, ['later', 'skip', 'check'])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('update: approval shows the command to run; up to date, folder, dev and unlisted installs say what to do', async () => {
+  let state = updateState({ run: { phase: 'approval', from: '0.8.1', to: '0.9.0', at: NOW, approveCommand: 'orca plugin update ngoohebi.oah --approve ap1-x' } })
+  const view = await mount(panel, { host: updateHost(() => state) })
+  await view.select({ role: 'tablist' }, 'update')
+  assert.ok(callout(view, 'Orca needs your approval'))
+  assert.ok(view.find({ text: 'orca plugin update ngoohebi.oah --approve ap1-x' }))
+  await view.unmount()
+
+  state = updateState({ latest: '0.8.1', available: false })
+  const current = await mount(panel, { host: updateHost(() => state) })
+  await current.select({ role: 'tablist' }, 'update')
+  assert.ok(current.find({ text: 'Up to date' }))
+  assert.equal(current.find({ text: /Update now/ }), null)
+  await current.unmount()
+
+  state = updateState({ latest: '0.8.1', folderVersion: '0.9.0', install: { kind: 'folder', pluginKey: 'local.oah', reference: '/repo' }, command: 'orca plugin update local.oah' })
+  const folder = await mount(panel, { host: updateHost(() => state) })
+  await folder.select({ role: 'tablist' }, 'update')
+  assert.ok(folder.find({ text: 'Re-copy from folder (0.9.0)' }))
+  assert.ok(folder.find({ text: /Installed from the folder \/repo \(it holds 0.9.0\)/ }))
+  await folder.unmount()
+
+  state = updateState({ install: { kind: 'dev', pluginKey: 'local.oah' }, command: 'orca plugin dev reload' })
+  const dev = await mount(panel, { host: updateHost(() => state) })
+  await dev.select({ role: 'tablist' }, 'update')
+  assert.equal(dev.find({ text: /Update now/ }), null)
+  assert.ok(dev.findAll({ text: 'orca plugin dev reload' }).length >= 1)
+  await dev.unmount()
+
+  state = updateState({ install: { kind: 'none' } })
+  delete (state as { command?: string }).command
+  const none = await mount(panel, { host: updateHost(() => state) })
+  await none.select({ role: 'tablist' }, 'update')
+  assert.ok(none.find({ text: 'orca plugin install ngoohebi/orca-auto-handoff' }))
+  assert.deepEqual(none.errors, [])
+  await none.unmount()
+})
+
+test('update: a worker that cannot answer (mid-update) leaves a way to try again, not a blank tab', async () => {
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snapshot(),
+      'rotator.settings': () => ({}),
+      'rotator.update': () => {
+        throw new Error('Unknown RPC method "update"')
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.select({ role: 'tablist' }, 'update')
+  assert.ok(callout(view, 'Update state unavailable'))
+  assert.ok(view.find({ text: 'Try again' }))
+  await view.post('rotator.update', updateState({ latest: '0.8.1', available: false }))
+  assert.ok(view.find({ text: 'Up to date' }))
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

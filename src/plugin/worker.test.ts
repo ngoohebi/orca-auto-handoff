@@ -77,7 +77,9 @@ test('thin Orca plugin worker bridges host calls, relays panel RPCs, and receive
     home: dir,
     cli: fakeCli(),
     files: memoryFiles('/home/test'),
-    background: false
+    background: false,
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ ok: true, result: { plugins: [] } }), stderr: '' }),
+    fetch: async () => ({ status: 200, ok: true, headers: { get: () => null }, json: async () => [{ name: 'v9.9.9' }] })
   })
 
   const hostCalls: string[] = []
@@ -114,6 +116,14 @@ test('thin Orca plugin worker bridges host calls, relays panel RPCs, and receive
     assert.equal(settings.timing, 'at-limit')
     await new Promise((r) => setTimeout(r, 50))
     assert.ok(mock.posted.some((p) => p.event === 'rotator.settings' && (p.payload as any)?.timing === 'at-limit'))
+
+    // The Update tab: relayed to oahd, and every change pushed to the panel.
+    const update = await mock.request('rotator.update', { action: 'check' })
+    assert.equal(update.latest, '9.9.9')
+    assert.equal(update.available, true)
+    await new Promise((r) => setTimeout(r, 50))
+    assert.ok(mock.posted.some((p) => p.event === 'rotator.update' && (p.payload as any)?.latest === '9.9.9'))
+    assert.equal((await mock.request('rotator.update', { action: 'skip' })).skipped, '9.9.9')
 
     // oahd can invoke Orca host methods (like agent.resume) through the thin bridge
     const resumed = await daemon.transport.call('agent.resume', { sessionId: 's1' })

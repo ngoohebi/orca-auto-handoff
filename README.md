@@ -1,4 +1,4 @@
-# OAH (Orca Auto Hand-off) v0.8.1
+# OAH (Orca Auto Hand-off) v0.9.0
 
 **Hit a rate limit? Auto-switch to your next account and keep working.**
 
@@ -18,7 +18,7 @@ Product page: <https://ngoohebi.github.io/orca-auto-handoff/>
    ```
 
    Orca lists the requested capabilities and prints the exact approval command (`orca plugin install ngoohebi/orca-auto-handoff --approve ap1-…`). Run that command to enable the plugin.
-   *(To update later, run `orca plugin update ngoohebi.oah`; to install from a local checkout, run `orca plugin install . --json` and approve with the printed fingerprint.)*
+   *(From 0.9.0 the panel's **Update** tab tells you when a new version is out and updates OAH for you; on 0.8.1 or earlier, run `orca plugin update ngoohebi.oah` once. To install from a local checkout, run `orca plugin install . --json` and approve with the printed fingerprint.)*
 3. **Open the OAH panel:** Click the **OAH** gauge icon in Orca's right sidebar. Everything works out of the box with **Auto · Early when away**, **Live quota** on, and **Claude status line** on — no configuration needed.
 
 ---
@@ -51,11 +51,18 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Formal 3-State Circuit Breaker (`closed` / `open` / `half_open`):** Cooldowns open the circuit; after expiry, seats enter `half_open` and stay behind healthy `closed` seats until a clean turn completes (or **End cooldown** resets it).
 - **Per-Model Weekly Cap Policy (`model_window_policy`):** Choose `fallback-model` (try `/model <next>` first), `rotate` (proactively rotate away on model weekly caps like Claude Fable and avoid accounts with 0% left in that bucket), or `ignore`.
 
-### Quiet 3-Tab Orca Panel
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.8.1`), with current state, reading age, and refresh icon directly below.
+### Quiet 4-Tab Orca Panel
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.9.0`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows with one-line service headers, status beside each account name, and right-aligned actions (**Early hand off**, **End cooldown**). **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone).
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, and explicit **Save / Undo** buttons for typed values.
+- **Update:** Installed and latest version, **Check now**, the release notes, **Update now**, **Remind me later** and **Skip this version**, the update switches, and a log of recent updates. The bottom of Settings and Update links the website, source and issues.
+
+### Updates
+- **Checks (`update_check`, on by default):** OAH looks for a newer `vX.Y.Z` release tag on GitHub every 12 hours (with an ETag, so an unchanged answer costs nothing; `git ls-remote` when GitHub's API refuses). A new version shows once as an Orca notification, as a reminder above the panel's tabs, and as **Update · new** on the tab.
+- **Update now:** runs `orca plugin update <plugin key>`. Orca restarts the plugin and the daemon with the new code; the Update tab then says **Updated 0.8.1 → 0.9.0**. A folder install gets **Re-copy from folder** (pull the newest code into the folder first); a development plugin is reloaded with `orca plugin dev reload`.
+- **Automatic update (`auto_update`, off by default):** installs a new version by itself an hour after it is released, while no hand-off is running, held or waiting and you have been away from Orca for 10 minutes. Failed tries come back after 1 h, 6 h and 24 h, then are left to you. Installs from GitHub or a catalog only.
+- **Approval:** a version that asks Orca for more access (new capabilities, commands or panels) is never installed by itself. Orca answers `approval_required`; the Update tab shows the exact `orca plugin update … --approve …` command to run, so you see what it asks for first.
 
 ### Session Safety & Global Claude Status Line
 - **Session-on-screen care (`active_terminal`):** `ask` (default), `careful` (presence-aware countdown), `wait` (wait for tab switch), or `now`.
@@ -81,6 +88,8 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 | **Session on screen** | `active_terminal` | `ask` | `ask`, `careful`, `wait`, `now` | Extra care for the session currently shown in Orca |
 | **Live quota** | `direct_quota` | `true` | boolean | Fill missing/stale Orca readings directly from providers |
 | **Claude status line** | `console_statusline` | `true` | boolean | Show multi-account usage rows in Claude Code across workspaces |
+| **Check for updates** | `update_check` | `true` | boolean | Look for a new OAH version every 12 h and remind once per version (Update tab) |
+| **Update automatically** | `auto_update` | `false` | boolean | Install new versions by itself while quiet and away (Update tab) |
 
 ### Advanced Settings
 | Key | Default | Range / Choices | Purpose |

@@ -21,6 +21,8 @@ import {
   IconButton,
   Image,
   Input,
+  Link,
+  Markdown,
   plugin,
   read,
   RelativeTime,
@@ -29,6 +31,7 @@ import {
   Separator,
   set,
   Skeleton,
+  Spinner,
   Stack,
   Switch,
   Tab,
@@ -39,8 +42,9 @@ import {
   type Tone
 } from 'orca'
 import { accountGroups, HELD_WORDS, minLeft, percentLeft, PROVIDER_NAME, REASON_WORDS, resultWords, runwayWords } from './core/labels.ts'
-import type { SettingValues, Snapshot, UnsentDraft } from './protocol'
-import { ADVANCED_SETTINGS, applies, BASIC_SETTINGS, checked, type SettingSpec } from './core/settings.ts'
+import type { SettingValues, Snapshot, UnsentDraft, UpdateState } from './protocol'
+import { ADVANCED_SETTINGS, applies, BASIC_SETTINGS, checked, HIDDEN_SETTINGS, type SettingSpec } from './core/settings.ts'
+import { compareVersions, INSTALL_COMMAND, REPOSITORY_URL, updatable, WEBSITE_URL } from './core/update.ts'
 import type { Provider } from './core/types.ts'
 import { VERSION } from './core/version.ts'
 
@@ -63,10 +67,14 @@ const moving = (): boolean => read(busy).some((k) => MOVING.test(k))
 type Note = { text: string; tone: Tone; at?: string }
 const message = atom<Note | null>(null)
 /** The tabs there are. Any other stored tab (Live Quota, from an earlier version) opens Accounts. */
-const TABS = ['accounts', 'history', 'settings'] as const
+const TABS = ['accounts', 'history', 'settings', 'update'] as const
 const tab = atom('tab', 'accounts', { persist: 'plugin' })
 /** The Settings tab's values, as the worker last gave them. */
 const settings = atom<SettingValues | null>(null)
+/** The Update tab's state, as the worker last gave it. */
+const update = atom<UpdateState | null>(null)
+/** The update state could not be read (a worker of an older version during an update, or none). */
+const updateMissing = atom(false)
 /** The standby account whose *Hand off to this account* is waiting for confirmation. */
 const confirming = atom<string | null>(null)
 /** *Yes, hand off* found unsent text in the session that cannot go along with it (a pasted image or
@@ -81,6 +89,42 @@ function show(next: Snapshot): void {
   // The Settings tab has nothing to show yet (Orca could not be asked when the panel opened):
   // the worker's pushes are the sign to ask again.
   if (read(settings) === null) askSettings()
+  if (read(update) === null) askUpdate()
+}
+
+/** Reads the update state, one request at a time. */
+let askingUpdate = false
+function askUpdate(): void {
+  if (askingUpdate) return
+  askingUpdate = true
+  void plugin
+    .request('rotator.update', {})
+    .then(
+      (state) => {
+        set(update, state)
+        set(updateMissing, false)
+      },
+      () => {
+        if (read(update) === null) set(updateMissing, true)
+      }
+    )
+    .finally(() => {
+      askingUpdate = false
+    })
+}
+
+/** One of the Update tab's actions; the new state comes back with the answer. */
+function updateAction(action: 'check' | 'install' | 'later' | 'skip' | 'unskip' | 'dismiss', said?: string): void {
+  void act(
+    `update:${action}`,
+    async () => {
+      set(update, await plugin.request('rotator.update', { action }))
+      set(updateMissing, false)
+      return said
+    },
+    undefined,
+    'update'
+  )
 }
 
 /** Reads the Settings tab's values, one request at a time. A failure leaves what is shown. */
@@ -219,6 +263,14 @@ export function setup(ctx: PanelContext): void {
   // Settings changed here or on Orca's Settings page.
   ctx.subscriptions.push(plugin.on('rotator.settings', (payload) => set(settings, payload)))
   askSettings()
+  // A check, or an update starting or ending.
+  ctx.subscriptions.push(
+    plugin.on('rotator.update', (payload) => {
+      set(update, payload)
+      set(updateMissing, false)
+    })
+  )
+  askUpdate()
   let timer: ReturnType<typeof setTimeout> | undefined
   let closed = false
   const poll = (wait: number): void => {
@@ -731,6 +783,22 @@ function SettingGroup({ title, specs, values }: { title: string; specs: SettingS
   )
 }
 
+/** Where to read more, at the bottom of the Settings and Update tabs: the product page first,
+ *  then the source and issues. */
+function AboutLine() {
+  return (
+    <Stack gap="sm">
+      <Separator />
+      <Row gap="sm" align="center" wrap>
+        <Text size="xs" muted>{`OAH v${VERSION}`}</Text>
+        <Link href={WEBSITE_URL}>Website</Link>
+        <Link href={REPOSITORY_URL}>Source</Link>
+        <Link href={`${REPOSITORY_URL}/issues`}>Issues</Link>
+      </Row>
+    </Stack>
+  )
+}
+
 function SettingsView() {
   const values = read(settings)
   if (!values) return <Skeleton shape="text" lines={4} label="Loading settings" />
@@ -757,6 +825,7 @@ function SettingsView() {
       <Text size="xs" muted>
         The same settings are on Orca's Settings page under Plugins → Auto Hand-off.
       </Text>
+      <AboutLine />
     </Stack>
   )
 }
@@ -1098,6 +1167,278 @@ function Waiting({ snap }: { snap: Snapshot }) {
   )
 }
 
+// ---- update -------------------------------------------------------------------------------
+
+/** A newer version is out and the user has not skipped it. */
+function updateWaiting(u: UpdateState | null): boolean {
+  return !!u && u.available && !(u.latest && u.skipped === u.latest && !newerFolder(u))
+}
+
+/** A folder install whose folder holds a newer version than the one running. */
+const newerFolder = (u: UpdateState) => !!u.folderVersion && compareVersions(u.folderVersion, u.current) > 0
+
+/** The version an update would bring. */
+const target = (u: UpdateState) => (u.install.kind === 'folder' ? (newerFolder(u) ? u.folderVersion : undefined) : u.latest)
+
+/** Whether "Update now" can do anything for this install right now. */
+function canUpdate(u: UpdateState): boolean {
+  if (!updatable(u.install.kind) || u.run?.phase === 'running') return false
+  return u.install.kind === 'folder' ? newerFolder(u) : u.available
+}
+
+const updateLabel = (u: UpdateState) => (u.install.kind === 'folder' ? 'Re-copy from folder' : 'Update now')
+
+/** Above the tabs, while a new version is out and not snoozed or skipped. */
+function UpdateReminder() {
+  const u = read(update)
+  if (!u || !updateWaiting(u) || u.run?.phase === 'running') return null
+  if (u.remindAt !== undefined && Date.now() < u.remindAt) return null
+  const to = target(u) ?? u.latest
+  return (
+    <Callout tone="accent" title={`OAH ${to} is available`} icon="download">
+      <Stack gap="xs">
+        <Text size="xs">{`You're on ${u.current}.`}</Text>
+        <Row gap="xs" wrap>
+          {canUpdate(u) ? (
+            <Button size="sm" variant="solid" tone="accent" disabled={isBusy('update:install')} onPress={() => updateAction('install')}>
+              {updateLabel(u)}
+            </Button>
+          ) : null}
+          <Button size="sm" variant="outline" onPress={() => set(tab, 'update')}>
+            What's new
+          </Button>
+          <Button size="sm" variant="ghost" disabled={isBusy('update:later')} onPress={() => updateAction('later', 'Reminder hidden for a day.')}>
+            Later
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
+/** How this copy was installed, and what an update does for it. */
+function InstallLine({ u }: { u: UpdateState }) {
+  const { kind, reference } = u.install
+  switch (kind) {
+    case 'git':
+      return <Text size="xs" muted>{`Installed from ${reference ?? 'GitHub'}. An update moves it to the newest release.`}</Text>
+    case 'catalog':
+      return <Text size="xs" muted>Installed from a plugin catalog. An update moves it to the release the catalog offers.</Text>
+    case 'folder':
+      return (
+        <Text size="xs" muted>
+          {`Installed from the folder ${reference ?? ''}${u.folderVersion ? ` (it holds ${u.folderVersion})` : ''}. ${updateLabel(u)} copies it again; pull the newest code into it first. Automatic updates are for installs from GitHub.`}
+        </Text>
+      )
+    case 'dev':
+      return (
+        <Stack gap="xs">
+          <Text size="xs" muted>A development plugin: reload it after pulling the newest code.</Text>
+          <Code block>orca plugin dev reload</Code>
+        </Stack>
+      )
+    default:
+      return (
+        <Stack gap="xs">
+          <Text size="xs" muted>Orca does not list this copy of OAH. Install it from GitHub to get updates:</Text>
+          <Code block>{INSTALL_COMMAND}</Code>
+        </Stack>
+      )
+  }
+}
+
+/** The last update's outcome. */
+function RunLine({ u }: { u: UpdateState }) {
+  const run = u.run
+  if (!run) return null
+  const dismiss = <Button size="sm" variant="ghost" onPress={() => updateAction('dismiss')}>Dismiss</Button>
+  switch (run.phase) {
+    case 'running':
+      return (
+        <Row gap="xs" align="center">
+          <Spinner label="Updating" labelHidden />
+          <Text size="xs">{`Updating ${run.from}${run.to ? ` → ${run.to}` : ''}… the panel reloads by itself.`}</Text>
+        </Row>
+      )
+    case 'done':
+      return (
+        <Callout tone="success" title={`Updated to ${run.to ?? u.current}`}>
+          <Row justify="between" align="center" gap="sm">
+            <Text size="xs">{run.message ?? ''}</Text>
+            {dismiss}
+          </Row>
+        </Callout>
+      )
+    case 'approval':
+      return (
+        <Callout tone="warning" title="Orca needs your approval">
+          <Stack gap="xs">
+            <Text size="xs">{run.message ?? 'This version asks Orca for more access.'}</Text>
+            {run.approveCommand ? <Code block>{run.approveCommand}</Code> : null}
+            <Text size="xs" muted>Run it in a terminal: Orca lists what the new version asks for before anything changes.</Text>
+            <Row gap="xs">
+              {u.notesUrl ? <Link href={u.notesUrl}>What changed</Link> : null}
+              {dismiss}
+            </Row>
+          </Stack>
+        </Callout>
+      )
+    case 'unchanged':
+      return (
+        <Callout tone="neutral" title="Already up to date">
+          <Row justify="between" align="center" gap="sm">
+            <Text size="xs">{run.message ?? ''}</Text>
+            {dismiss}
+          </Row>
+        </Callout>
+      )
+    default:
+      return (
+        <Callout tone="danger" title="Update failed">
+          <Stack gap="xs">
+            <Text size="xs">{run.message ?? 'The update did not finish.'}</Text>
+            {u.command ? <Code block>{u.command}</Code> : null}
+            <Row gap="xs">{dismiss}</Row>
+          </Stack>
+        </Callout>
+      )
+  }
+}
+
+const LOG_WORDS: Record<UpdateState['log'][number]['result'], { word: string; tone: Tone }> = {
+  updated: { word: 'updated', tone: 'success' },
+  failed: { word: 'failed', tone: 'danger' },
+  approval: { word: 'needs approval', tone: 'warning' },
+  unchanged: { word: 'nothing newer', tone: 'neutral' }
+}
+
+function UpdateView() {
+  const u = read(update)
+  if (!u) {
+    return read(updateMissing) ? (
+      <Callout tone="warning" title="Update state unavailable">
+        <Stack gap="xs">
+          <Text size="xs">OAH may be restarting after an update.</Text>
+          <Row>
+            <Button size="sm" variant="outline" onPress={() => askUpdate()}>
+              Try again
+            </Button>
+          </Row>
+        </Stack>
+      </Callout>
+    ) : (
+      <Skeleton shape="text" lines={4} label="Loading update state" />
+    )
+  }
+  const values = read(settings)
+  const to = target(u)
+  const skipped = !!u.latest && u.skipped === u.latest && u.available
+  const status: { word: string; tone: Tone } =
+    u.run?.phase === 'running'
+      ? { word: 'Updating', tone: 'accent' }
+      : skipped
+        ? { word: 'Skipped', tone: 'neutral' }
+        : u.available
+          ? { word: 'Update available', tone: 'accent' }
+          : u.latest
+            ? { word: 'Up to date', tone: 'success' }
+            : { word: 'Not checked yet', tone: 'neutral' }
+  return (
+    <Stack gap="md">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="sm" wrap>
+          <Text weight="semibold">{`Installed ${u.current}${u.latest ? ` · Latest ${u.latest}` : ''}`}</Text>
+          <Badge tone={status.tone}>{status.word}</Badge>
+        </Row>
+        <Row gap="xs" align="center" wrap>
+          {u.checking ? (
+            <Text size="xs" muted>Checking…</Text>
+          ) : u.checkedAt ? (
+            <Row gap="xs" align="center">
+              <Text size="xs" muted>Last checked</Text>
+              <RelativeTime at={u.checkedAt} format="short" muted />
+            </Row>
+          ) : (
+            <Text size="xs" muted>Not checked yet.</Text>
+          )}
+          <Button size="sm" variant="ghost" icon="refresh" disabled={u.checking || isBusy('update:check')} onPress={() => updateAction('check')}>
+            Check now
+          </Button>
+        </Row>
+        {u.error ? <Text size="xs" tone="warning">{u.error}</Text> : null}
+      </Stack>
+
+      <RunLine u={u} />
+
+      {u.available && to ? (
+        <Stack gap="xs">
+          <Row gap="xs" wrap>
+            {canUpdate(u) ? (
+              <Button variant="solid" tone="accent" disabled={isBusy('update:install')} onPress={() => updateAction('install')}>
+                {`${updateLabel(u)} (${to})`}
+              </Button>
+            ) : null}
+            {u.run?.phase !== 'running' && !skipped ? (
+              <Button variant="ghost" disabled={isBusy('update:later')} onPress={() => updateAction('later', 'Reminder hidden for a day.')}>
+                Remind me later
+              </Button>
+            ) : null}
+            {u.run?.phase !== 'running' && u.latest ? (
+              skipped ? (
+                <Button variant="ghost" onPress={() => updateAction('unskip', `Reminders for ${u.latest} are back.`)}>
+                  Don't skip
+                </Button>
+              ) : (
+                <Button variant="ghost" onPress={() => updateAction('skip', `Skipped ${u.latest}: no reminders for it.`)}>
+                  Skip this version
+                </Button>
+              )
+            ) : null}
+          </Row>
+          {!canUpdate(u) && u.command && updatable(u.install.kind) && u.run?.phase !== 'running' ? (
+            <Code block>{u.command}</Code>
+          ) : null}
+        </Stack>
+      ) : null}
+      <NoteLine at="update" />
+
+      {u.available && (u.notes || u.notesUrl) ? (
+        <Collapsible title={`What's new in ${u.latest}`}>
+          <Stack gap="xs">
+            {u.notes ? <Markdown content={u.notes} /> : null}
+            {u.notesUrl ? <Link href={u.notesUrl}>Read it on GitHub</Link> : null}
+          </Stack>
+        </Collapsible>
+      ) : null}
+
+      <InstallLine u={u} />
+
+      {values ? (
+        <Stack gap="sm">
+          {HIDDEN_SETTINGS.map((spec) => (
+            <SettingRow key={spec.key} spec={spec} values={values} />
+          ))}
+        </Stack>
+      ) : null}
+
+      {u.log.length ? (
+        <Stack gap="xs">
+          <Heading level={3}>Recent updates</Heading>
+          {u.log.slice(0, 5).map((e) => (
+            <Row key={`${e.at}-${e.result}`} gap="xs" align="center" wrap>
+              <Badge tone={LOG_WORDS[e.result].tone}>{LOG_WORDS[e.result].word}</Badge>
+              <Text size="xs">{`${e.from}${e.to ? ` → ${e.to}` : ''} · ${e.by === 'auto' ? 'automatically' : 'by you'}`}</Text>
+              <RelativeTime at={e.at} format="short" muted />
+            </Row>
+          ))}
+        </Stack>
+      ) : null}
+
+      <AboutLine />
+    </Stack>
+  )
+}
+
 export default function Panel() {
   const snap = read(snapshot)
   if (!snap) return <Skeleton shape="text" lines={6} label="Loading accounts" />
@@ -1158,6 +1499,7 @@ export default function Panel() {
         </Callout>
       ) : null}
       <Waiting snap={snap} />
+      {current !== 'update' ? <UpdateReminder /> : null}
       <NoteLine />
 
       <Tabs label="View" value={current} onChange={(v: string) => set(tab, v)}>
@@ -1169,6 +1511,9 @@ export default function Panel() {
         </Tab>
         <Tab value="settings" label="Settings">
           <SettingsView />
+        </Tab>
+        <Tab value="update" label={updateWaiting(read(update)) ? 'Update · new' : 'Update'}>
+          <UpdateView />
         </Tab>
       </Tabs>
     </Stack>

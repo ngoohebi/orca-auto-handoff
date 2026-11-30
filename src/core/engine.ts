@@ -2254,6 +2254,13 @@ export class Rotator {
     this.publishNow()
   }
 
+  /** For an automatic update of the plugin: whether nothing is being handed off, moved or held
+   *  right now, and how long since the user last showed signs of being at Orca. */
+  quiet(): { quiet: boolean; idleMs: number } {
+    const quiet = this.locked === 0 && this.moving.size === 0 && this.state.waiting.length === 0
+    return { quiet, idleMs: Math.max(0, this.deps.now() - this.presenceAt) }
+  }
+
   /** A sign that the user is at Orca (see `presenceAt`). */
   notePresence(): void {
     this.presenceAt = this.deps.now()

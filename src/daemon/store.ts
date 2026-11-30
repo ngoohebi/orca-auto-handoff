@@ -8,6 +8,7 @@ import { DATA_DIR, LIVE_DIR } from '../core/statusline.ts'
 import { DEFAULT_CONFIG, PROVIDERS, type Config, type RotatorState } from '../core/types.ts'
 import type { UsageCache } from '../core/usage-cache.ts'
 import type { UsageSamples } from '../core/usage-history.ts'
+import type { UpdateStore } from '../core/update.ts'
 
 const DIR_MODE = 0o700
 const FILE_MODE = 0o600
@@ -103,6 +104,7 @@ export class FileStore {
   readonly statePath: string
   readonly usagePath: string
   readonly samplesPath: string
+  readonly updatePath: string
   readonly liveDir: string
   /** Legacy/shared statusline live directory (`~/.orca/account-rotator/live`) written by `claude-statusline.sh`. */
   readonly fallbackLiveDir: string | null
@@ -114,6 +116,7 @@ export class FileStore {
     this.statePath = join(home, 'state.json')
     this.usagePath = join(home, 'usage.json')
     this.samplesPath = join(home, 'samples.json')
+    this.updatePath = join(home, 'update.json')
     this.liveDir = join(home, 'live')
     const defaultHome = join(homedir(), '.orca', 'oah')
     this.fallbackLiveDir = fallbackLiveDir !== undefined ? fallbackLiveDir : home === defaultHome ? join(homedir(), DATA_DIR, LIVE_DIR) : null
@@ -189,6 +192,16 @@ export class FileStore {
     this.rawConfig = raw
     this.writeJson(this.configPath, raw)
     return settingValues(raw)
+  }
+
+  /** The plugin's own update checks (daemon/updater.ts). */
+  loadUpdate(): UpdateStore {
+    const parsed = this.readJson<UpdateStore>(this.updatePath)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  }
+
+  saveUpdate(state: UpdateStore): void {
+    this.writeJson(this.updatePath, state)
   }
 
   loadState(): RotatorState | null {

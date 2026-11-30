@@ -4,7 +4,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, watch, writeF
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { nodeCli } from '../core/cli.ts'
+import { nodeCli, resolveOrcaCli, runRaw } from '../core/cli.ts'
+import { Updater, type ExecLike, type FetchLike } from './updater.ts'
 import { directQuotaUnavailable, managedProfileQuota } from './probes.ts'
 import { Rotator, type Cli, type Deps, type HostLike, type StatusEvent } from '../core/engine.ts'
 import { PROVIDER_NAME } from '../core/labels.ts'
@@ -64,7 +65,25 @@ export type DaemonOptions = {
   log?: (msg: string) => void
   /** Set false in tests to disable background timers and fs.watch. */
   background?: boolean
+  /** For the plugin's update checks (tests inject these). */
+  fetch?: FetchLike
+  exec?: ExecLike
+  version?: string
+  entryPath?: string
 }
+
+/** The version in a folder install's folder, from its orca-plugin.json. */
+function folderVersion(path: string): string | undefined {
+  try {
+    const v = JSON.parse(readFileSync(join(path, 'orca-plugin.json'), 'utf8'))?.version
+    return typeof v === 'string' ? v : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The plugin's update check waits this long after the daemon starts. */
+const UPDATE_START_DELAY = 60_000
 
 export class OahDaemon {
   readonly store: FileStore
@@ -72,6 +91,8 @@ export class OahDaemon {
   readonly transport: OrcaTransport
   readonly rotator: Rotator
   readonly consoleLine: ConsoleStatusLine
+  readonly updater: Updater
+  private updating: Promise<void> | undefined
   private readonly log: (msg: string) => void
   private readonly now: () => number
   private readonly startedAt: number
@@ -170,6 +191,43 @@ export class OahDaemon {
     }
 
     this.rotator = new Rotator(deps)
+
+    const fetchImpl: FetchLike =
+      opts.fetch ?? ((url, init) => (globalThis as any).fetch(url, { ...init, signal: (AbortSignal as any).timeout?.(15_000) }))
+    this.updater = new Updater({
+      version: opts.version ?? VERSION,
+      load: () => this.store.loadUpdate(),
+      save: (s) => this.store.saveUpdate(s),
+      fetch: fetchImpl,
+      exec: opts.exec ?? runRaw,
+      orcaCli: () => resolveOrcaCli(this.store.loadConfig().orcaCliPath),
+      entryPath: opts.entryPath ?? DAEMON_ENTRY,
+      now: this.now,
+      notify: async (title, body) => {
+        if (!opts.host && !this.transport.bridgeConnected) return false
+        const res = (await host.call('notifications.show', { title, body })) as { delivered?: boolean } | undefined
+        return res?.delivered !== false
+      },
+      log: this.log,
+      settings: () => {
+        const v = this.store.settingValues()
+        return { autoUpdate: v.auto_update === true, checkEnabled: v.update_check !== false }
+      },
+      quiet: () => this.rotator.quiet(),
+      folderVersion,
+      onChange: (state) => this.broadcast('update', state)
+    })
+  }
+
+  /** The update checks' share of the tick: never holds the tick up, one at a time. */
+  private tickUpdater(): void {
+    if (this.updating || this.now() - this.startedAt < UPDATE_START_DELAY) return
+    this.updating = this.updater
+      .tick()
+      .catch((err) => this.log(`update tick failed: ${String((err as Error)?.message ?? err)}`))
+      .finally(() => {
+        this.updating = undefined
+      })
   }
 
   /** The `console_statusline` setting, applied: the wrapper in, or out of, every workspace on
@@ -195,6 +253,12 @@ export class OahDaemon {
     }
     this.store.removeStaleSocket(this.sockPath)
     await this.rotator.init()
+    // An update that restarted this daemon is done (or, much later, has failed).
+    try {
+      this.updater.resumeAfterRestart()
+    } catch (err) {
+      this.log(`update resume failed: ${String((err as Error)?.message ?? err)}`)
+    }
     // On: workspaces added while the daemon was down get the status line too.
     if (this.store.settingValues().console_statusline === true) void this.applyStatusLine(true)
 
@@ -298,6 +362,7 @@ export class OahDaemon {
     try {
       await this.rotator.tick()
       if (!this.rotator.snapshot().error) this.lastAccountListError = null
+      this.tickUpdater()
     } catch (err) {
       this.log(`tick failed: ${String((err as Error)?.message ?? err)}`)
     } finally {
@@ -472,6 +537,7 @@ export class OahDaemon {
           this.consoleLine.invalidate()
           this.rotator.publishNow()
           this.broadcast('settings', values)
+          if (p.key === 'auto_update' || p.key === 'update_check') this.broadcast('update', this.updater.state())
           this.scheduleTick()
           return values
         }
@@ -638,6 +704,25 @@ export class OahDaemon {
         this.rotator.publishNow()
         this.broadcast('settings', values)
         return { ok: true, settings: values }
+      }
+      case 'update': {
+        switch (p.action) {
+          case 'check':
+            return this.updater.check(true)
+          case 'install':
+            return this.updater.start('user')
+          case 'later':
+            return this.updater.later()
+          case 'skip':
+            return this.updater.skip()
+          case 'unskip':
+            return this.updater.unskip()
+          case 'dismiss':
+            return this.updater.dismiss()
+          default:
+            if (!this.updater.state().install.pluginKey) await this.updater.refreshInstall().catch(() => undefined)
+            return this.updater.state()
+        }
       }
       case 'debug': {
         return {

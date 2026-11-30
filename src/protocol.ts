@@ -1,6 +1,9 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 import type { SettingValues } from './core/settings.ts'
 import type { Provider, Snapshot } from './core/types.ts'
+import type { UpdateState } from './core/update.ts'
+
+export type { UpdateState }
 
 /** What the panel's console status line switch shows: the focused workspace and whether the
  *  line is installed there (or why it cannot be). */
@@ -57,6 +60,9 @@ declare module 'orca' {
     'rotator.pins': { input: Record<string, never>; output: { pins: Record<string, string> } }
     'rotator.pin': { input: { target: string; seatKey: string }; output: { pins: Record<string, string> } }
     'rotator.unpin': { input: { target: string }; output: { pins: Record<string, string> } }
+    /** The Update tab: read the update state, or act first (check now, update now, remind me
+     *  later, skip this version, don't skip, dismiss the last outcome). */
+    'rotator.update': { input: { action?: 'check' | 'install' | 'later' | 'skip' | 'unskip' | 'dismiss' }; output: UpdateState }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel when anything the panel shows changes. */
@@ -66,5 +72,7 @@ declare module 'orca' {
     'rotator.consoleLine': ConsoleLineState
     /** Posted when the plugin's settings change, also from Orca's Settings page. */
     'rotator.settings': SettingValues
+    /** Posted when the update state changes (a check, an update starting or ending). */
+    'rotator.update': UpdateState
   }
 }

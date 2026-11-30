@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "oah",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "OAH (Orca Auto Hand-off): CLI-first automatic account hand-off daemon (`oah` / `oahd`) with a thin Orca panel and event bridge.",
   "author": {
     "name": "ngoohebi",
@@ -20,7 +20,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.8.1",
+        "title": "OAH (Orca Auto Hand-off) v0.9.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -317,6 +317,20 @@
         "type": "string",
         "default": "",
         "description": "Set with the arrows in the panel when Pick the next account is Custom order (Auto ignores it): accounts, as the panel writes them (claude:<account id>) or by email (work@example.com, claude:work@example.com), or every account of a service (claude:*), separated by commas."
+      },
+      {
+        "key": "update_check",
+        "title": "Check for updates",
+        "type": "boolean",
+        "default": true,
+        "description": "Looks for a new OAH version on GitHub every 12 hours and reminds you once per version. Nothing is installed unless you choose to. In the panel: the Update tab."
+      },
+      {
+        "key": "auto_update",
+        "title": "Update automatically",
+        "type": "boolean",
+        "default": false,
+        "description": "Installs a new OAH version by itself, an hour after it is released, while no hand-off is running and you are away. A version that asks Orca for more access is never installed by itself; the Update tab shows the command to approve it. In the panel: the Update tab."
       }
     ]
   },

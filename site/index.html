@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OAH (Orca Auto Hand-off) v0.8.1</title>
+<title>OAH (Orca Auto Hand-off) v0.9.0</title>
 <meta name="description" content="Automatic account switching for Orca agents. When a Claude, Codex, Antigravity, OpenCode or Devin account hits a limit or runs low while you are away, OAH hands the session off to your next account and keeps working.">
-<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.8.1">
-<meta property="og:description" content="Hit a rate limit? Auto-switch to your next account and keep working. Exact resume for Claude, Codex and Antigravity, direct live quota, quiet 3-tab Orca panel, fail-closed session safety, and optional CLI.">
+<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.9.0">
+<meta property="og:description" content="Hit a rate limit? Auto-switch to your next account and keep working. Exact resume for Claude, Codex and Antigravity, direct live quota, quiet 4-tab Orca panel with built-in updates, fail-closed session safety, and optional CLI.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://ngoohebi.github.io/orca-auto-handoff/">
 <meta name="theme-color" content="#0f1115">
@@ -171,7 +171,7 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <a class="brand" href="#top">
       <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="var(--accent)"/><path d="M9 19a7 7 0 1 1 14 0" stroke="var(--accent-fg)" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M16 19l5-6" stroke="var(--accent-fg)" stroke-width="3" stroke-linecap="round"/></svg>
-      OAH (Orca Auto Hand-off) <small>v0.8.1</small>
+      OAH (Orca Auto Hand-off) <small>v0.9.0</small>
     </a>
     <ul>
       <li><a href="#how">How it works</a></li>
@@ -200,7 +200,7 @@ footer a{color:var(--fg-2)}
       <h1>Hit a rate limit? <span>Auto-switch to your next account.</span></h1>
       <p class="lede"><b>OAH (Orca Auto Hand-off)</b> pools your Orca-managed accounts per service and hands off sessions automatically when an account hits a limit or runs low while you are away. Claude resumes as the exact same session with your unsent text intact; Codex and Antigravity resume the same session by its ID, with a structured summary as fallback; OpenCode and Devin continue from that summary.</p>
       <div class="badges">
-        <span class="badge">v<b>0.8.1</b></span>
+        <span class="badge">v<b>0.9.0</b></span>
         <span class="badge">Orca <b>≥ 1.4.261</b></span>
         <span class="badge"><b>Live quota</b> on by default</span>
         <span class="badge">Never crosses <b>services</b></span>
@@ -213,10 +213,10 @@ footer a{color:var(--fg-2)}
       <div class="cmd"><span class="dollar">$</span><span class="c">orca plugin install ngoohebi/orca-auto-handoff</span><button class="copy" data-copy="orca plugin install ngoohebi/orca-auto-handoff">Copy</button></div>
     </div>
 
-    <div class="panel" aria-label="The quiet 3-tab OAH panel">
-      <div class="row" style="margin-bottom:6px"><strong>OAH (Orca Auto Hand-off) v0.8.1</strong><span class="toggle"></span></div>
+    <div class="panel" aria-label="The quiet 4-tab OAH panel">
+      <div class="row" style="margin-bottom:6px"><strong>OAH (Orca Auto Hand-off) v0.9.0</strong><span class="toggle"></span></div>
       <div class="row"><span class="state">Early hand-offs on</span><span style="color:var(--fg-3);font-size:.75rem">just now ↻</span></div>
-      <div class="tabs"><b>Accounts</b><span>History</span><span>Settings</span></div>
+      <div class="tabs"><b>Accounts</b><span>History</span><span>Settings</span><span>Update</span></div>
       <div class="svc">
         <div class="svc-head"><h4>Claude · on screen</h4><small>2 of 3 ready</small></div>
         <div class="acct">
@@ -316,10 +316,10 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <div class="sec-head">
       <div class="eyebrow">In Orca</div>
-      <h2>A quiet 3-tab sidebar panel</h2>
+      <h2>A quiet 4-tab sidebar panel</h2>
       <p class="lede">Monochrome, hairline-divided, and fast — built to match Orca's own interface without visual noise.</p>
     </div>
-    <div class="grid g3">
+    <div class="grid g2">
       <div class="tile">
         <h3>Accounts</h3>
         <p>One-line service headers, compact account rows with status beside the name and right-aligned actions (<b>Early hand off</b>, <b>End cooldown</b>). Pressing <b>Early hand off</b> keeps automatic hand-off ON. Follows tab switches within ~1 s.</p>
@@ -331,6 +331,10 @@ footer a{color:var(--fg-2)}
       <div class="tile">
         <h3>Settings</h3>
         <p>Six core choices up front (<b>Pick</b>, <b>Timing</b>, <b>When all used</b>, <b>Session on screen</b>, <b>Live quota</b>, <b>Claude status line</b>), grouped Advanced fine-tuning below (such as <b>Resume Codex and Antigravity sessions by ID</b>), and Save/Undo for typed values.</p>
+      </div>
+      <div class="tile">
+        <h3>Update</h3>
+        <p>Checks GitHub for a new release every 12 hours and reminds you once per version. <b>Update now</b> runs <code>orca plugin update</code> for you; <b>Update automatically</b> (off by default) installs it while you're away and no hand-off is running. A version that asks for more access always waits for your approval.</p>
       </div>
     </div>
   </div>
@@ -394,6 +398,7 @@ orca plugin install ngoohebi/orca-auto-handoff --approve ap1-…</code></pre>
     </ol>
     <details>
       <summary>Updating or installing from a local checkout</summary>
+      <p style="margin-top:12px">From 0.9.0 the panel's <b>Update</b> tab does this for you. On 0.8.1 or earlier, update once by hand:</p>
       <pre style="margin-top:12px"><code>orca plugin update ngoohebi.oah          # update an existing install
 orca plugin install . --json             # install from a local git checkout (approve with printed fingerprint)</code></pre>
     </details>
@@ -431,7 +436,7 @@ orca plugin install . --json             # install from a local git checkout (ap
 
 <footer>
   <div class="wrap">
-    <span>OAH v0.8.1 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
+    <span>OAH v0.9.0 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
     <a href="https://github.com/ngoohebi/orca-auto-handoff">Source on GitHub</a>
     <a href="https://github.com/ngoohebi/orca-auto-handoff/issues">Issues</a>
   </div>
