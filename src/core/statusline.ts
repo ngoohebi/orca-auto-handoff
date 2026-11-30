@@ -89,6 +89,10 @@ export function renderStatusFile(snapshot: Snapshot, format: string, now: number
       )
     }
   }
+  // The heads-up for the session on screen (`lowOnScreen`), by its terminal handle: the wrapper in
+  // that pane (ORCA_TERMINAL_HANDLE) marks its row. Claude panes only.
+  const low = snapshot.lowOnScreen
+  if (low && low.provider === 'claude' && clean(low.terminalId)) lines.push(['low', clean(low.terminalId)].join('\t'))
   // Claude config folders that are not an Orca profile, and the account each one signs in as.
   for (const [path, id] of dirs) lines.push(['dir', clean(path), clean(id)].join('\t'))
   return lines.join('\n') + '\n'
@@ -456,11 +460,15 @@ best=?
 namew=5
 # The model-window column only when some account has one; otherwise it would be "n/a" on every row.
 hasmodel=
+lowhere=
+lowmarked=
 rows=
 if [ -r "$status" ]; then
   # Column widths: the widest account name (20..40) and the widest model-window name (fable,
   # opus, ...), so every row lines up.
   while IFS="$tab" read -r kind provider id short active s w cool m mname; do
+    # The plugin's heads-up for this pane: its account is nearly used up.
+    [ "$kind" = low ] && [ -n "$handle" ] && [ "$provider" = "$handle" ] && lowhere=1
     [ "$kind" = seat ] && [ "$provider" = claude ] || continue
     { [ "$mname" != - ] || [ "$m" != - ]; } && hasmodel=1
     [ "$mname" != - ] && [ "@{#mname}" -gt "$namew" ] && namew=@{#mname}
@@ -502,11 +510,18 @@ if [ -r "$status" ]; then
     modelcol=
     [ -n "$hasmodel" ] && modelcol="  $(printf '%-*s' "$namew" "$col") $(bar "$m")"
     row="$mark $name  5h $(bar "$s")  7d $(bar "$w")$modelcol$cool_text"
+    if [ -n "$lowhere" ] && [ "$id" = "$me" ]; then
+      row="$row  @{alert}▲ low: hand off in OAH@{off}"
+      lowmarked=1
+    fi
     rows="@{rows:+$rows
 }$row"
   done <"$status"
 fi
 case "$best" in -|'') best=? ;; esac
+# The heads-up with no row of this pane's account to go on (its account is not known here).
+[ -n "$lowhere" ] && [ -z "$lowmarked" ] && [ -n "$rows" ] && rows="$rows
+@{alert}▲ low: hand off in OAH@{off}"
 if [ -z "$rows" ]; then
   labelw=12
   rows="▶ $(label 'this session')  5h $(bar "$five")  7d $(bar "$seven")"

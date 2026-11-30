@@ -8833,3 +8833,137 @@ test('settings: a stored "Wait, then count down" reads as Ask me first; the summ
   assert.equal(settingValues({}).protect_background_jobs, true)
   assert.equal(configFrom({ protect_background_jobs: false }).protectBackgroundJobs, false)
 })
+
+// ---- 0.11: a heads-up for the session on screen; several sessions at a limit at once ---------
+
+const working = (terminalId: string, stamp: number) => ({ ...statusEvent(terminalId, 'done', stamp), state: 'working' as const, mainAgent: { state: 'working' as const, stateStartedAt: stamp } })
+
+test('heads-up: a Low account under the session on screen is shown, not moved; Dismiss and the next turn end it; one in another tab moves as before', async () => {
+  const shown = calm({ session: 97, weekly: 40 }, { activeTerminals: ['t1'], focusedTerminals: ['t1'] })
+  let worker = await shown.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(shown.host.callsOf('agent.resume').length, 0)
+  const low = shown.rotator.snapshot().lowOnScreen
+  assert.equal(low?.terminalId, 't1')
+  assert.equal(low?.provider, 'claude')
+  assert.equal(low?.from, 'claude:c1')
+  assert.equal(low?.to, 'claude:c2')
+  assert.match(low?.why ?? '', /5h 97 %/)
+  // No notification for it: the panel and the status line show it.
+  assert.equal(bodies(shown).length, 0, bodies(shown).join(' | '))
+  // Dismiss: gone, and the same turn end does not bring it back.
+  await worker.request('rotator.dismissLow', { terminalId: 't1' })
+  assert.equal(shown.rotator.snapshot().lowOnScreen, undefined)
+  await worker.emit('agent.status.changed', statusEvent('t1', 'done', 2))
+  assert.equal(shown.rotator.snapshot().lowOnScreen, undefined)
+  // The next turn starts, and ends: shown again. A turn that starts ends it.
+  await worker.emit('agent.status.changed', working('t1', 3))
+  await worker.emit('agent.status.changed', statusEvent('t1', 'done', 4))
+  assert.equal(shown.rotator.snapshot().lowOnScreen?.terminalId, 't1')
+  await worker.emit('agent.status.changed', working('t1', 5))
+  assert.equal(shown.rotator.snapshot().lowOnScreen, undefined)
+  // Hand off (the panel's early hand-off to that account): it moves, and the heads-up ends.
+  await worker.emit('agent.status.changed', statusEvent('t1', 'done', 6))
+  assert.ok(shown.rotator.snapshot().lowOnScreen)
+  const answer = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  assert.match(answer.message, /this session was handed off/)
+  assert.equal(shown.host.callsOf('agent.resume').length, 1)
+  assert.equal(shown.rotator.snapshot().lowOnScreen, undefined)
+  await worker.deactivate()
+
+  // In another tab: moved early as before, no heads-up.
+  const elsewhere = calm({ session: 97, weekly: 40 }, { activeTerminals: ['t1'], focusedTerminals: [] })
+  worker = await elsewhere.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(elsewhere.host.callsOf('agent.resume').length, 1)
+  assert.equal(elsewhere.rotator.snapshot().lowOnScreen, undefined)
+  await worker.deactivate()
+})
+
+test('heads-up: also while you are at Orca (early hand-offs wait); it ends once the account is no longer low', async () => {
+  const usage = { session: 97, weekly: 40 }
+  const w = calm(usage, { activeTerminals: ['t1'], focusedTerminals: ['t1'], settings: { away_minutes: 10 } })
+  const worker = await w.mount()
+  w.rotator.notePresence()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(w.rotator.snapshot().lowOnScreen?.to, 'claude:c2')
+  // The window resets: the next tick ends the heads-up.
+  usage.session = 3
+  w.advance(2 * MIN)
+  await w.rotator.accounts(true)
+  await w.rotator.tick()
+  assert.equal(w.rotator.snapshot().lowOnScreen, undefined)
+  await worker.deactivate()
+})
+
+test('several sessions at a limit at once: first messages are spaced 0, 15 and 30 s, and one that is busy by then is not typed into', async () => {
+  const sleeps: number[] = []
+  const w = world({
+    panes: [
+      { terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' },
+      { terminalId: 'u1', agent: 'claude', state: 'done', sessionId: 's2' },
+      { terminalId: 'v1', agent: 'claude', state: 'done', sessionId: 's3' }
+    ],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT, u1: fx.CLAUDE_SESSION_LIMIT, v1: fx.CLAUDE_SESSION_LIMIT },
+    state: { paneSeat: { t1: 'claude:c1', u1: 'claude:c1', v1: 'claude:c1' } },
+    onSleep: (ms) => sleeps.push(ms)
+  })
+  const worker = await w.mount()
+  for (const id of ['t1', 'u1', 'v1']) await worker.emit('agent.status.changed', statusEvent(id))
+  assert.equal(w.host.callsOf('agent.resume').length, 3)
+  // (Other waits are the hand-off's own: settling, a ready check.)
+  const spaced = sleeps.filter((ms) => ms > 0 && ms <= 60_000 && ms % 15_000 === 0)
+  assert.deepEqual(spaced, [15_000, 30_000], JSON.stringify(sleeps))
+  const resumed = stored(w).history.filter((h) => h.result === 'resumed').map((h) => h.terminalId!)
+  assert.equal(new Set(stored(w).history.filter((h) => h.result === 'resumed').map((h) => h.to)).size, 1, 'all onto the one account with room')
+  assert.deepEqual(w.typed.filter((t) => t.text === 'Continue.').map((t) => t.terminalId), resumed)
+  // Auto counts the sessions just moved onto that account as sessions there.
+  const view = w.rotator.cachedView()!
+  const context = await (w.rotator as any).smartContext('claude', view, undefined, 1_000_000)
+  assert.ok(context.panes[stored(w).history.at(-1)!.to!] >= 3 + 3, `three panes there and three moves onto it: ${JSON.stringify(context.panes)}`)
+  // A minute on, the moves no longer count.
+  w.advance(61_000)
+  const later = await (w.rotator as any).smartContext('claude', view, undefined, 1_061_000)
+  assert.equal(later.panes[stored(w).history.at(-1)!.to!], 3)
+  await worker.deactivate()
+
+  // The second session's pane gets busy while its first message waits: it is not typed into.
+  const v = world({
+    panes: [
+      { terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' },
+      { terminalId: 'u1', agent: 'claude', state: 'done', sessionId: 's2' }
+    ],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT, u1: fx.CLAUDE_SESSION_LIMIT },
+    state: { paneSeat: { t1: 'claude:c1', u1: 'claude:c1' } },
+    onSleep: (ms) => {
+      if (ms === 15_000) for (const p of v.panes) if (p.sessionId === 's2' && p.terminalId !== 'u1') p.state = 'working'
+    }
+  })
+  const w2 = await v.mount()
+  await w2.emit('agent.status.changed', statusEvent('t1'))
+  await w2.emit('agent.status.changed', statusEvent('u1'))
+  const second = v.panes.find((p) => p.sessionId === 's2')!.terminalId
+  assert.equal(v.host.callsOf('agent.resume').length, 2)
+  assert.equal(v.typed.filter((t) => t.text === 'Continue.').length, 1)
+  assert.ok(!v.typed.some((t) => t.terminalId === second), JSON.stringify(v.typed))
+  await w2.deactivate()
+})
+
+test('Auto: sessions just moved onto an account count as sessions there, so the next one in a burst goes where there is most room', async () => {
+  const { pickNext } = await import('./core/selector.ts')
+  const { SMART_CONFIG } = await import('./core/types.ts')
+  const T0 = 1_800_000_000_000
+  const reading = (s: number, w: number) => ({ known: true, source: 'live' as const, session: { usedPercent: s, resetsAt: T0 + 4 * 3_600_000 }, weekly: { usedPercent: w, resetsAt: T0 + 5 * 86_400_000 } })
+  const seat = (id: string, s: number, w: number) => ({ key: `claude:${id}`, provider: 'claude' as const, accountId: id, label: id, active: false, usage: reading(s, w) })
+  const busy = seat('busy', 40, 10)
+  const quiet = seat('quiet', 55, 30)
+  const chain = [seat('from', 100, 10), busy, quiet]
+  // 0.5 points a minute on `busy`: two hours alone.
+  const recent = [34, 36, 38, 40].map((s, i) => ({ t: T0 - (3 - i) * 4 * 60_000, s, w: 10, sReset: T0 + 4 * 3_600_000, wReset: T0 + 5 * 86_400_000, src: 'orca' as const }))
+  const samples = { [busy.key]: { recent, daily: [] } }
+  // What `smartContext` adds for moves onto `busy` within the last minute, on top of its panes.
+  const pick = (moves: number) => pickNext(chain, 'claude:from', {}, SMART_CONFIG, T0, { smart: { samples, panes: { [busy.key]: 1 + moves }, avoid: new Set() } })?.accountId
+  assert.equal(pick(0), 'busy')
+  assert.equal(pick(4), 'quiet')
+})

@@ -139,7 +139,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.10.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.11.0' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -294,7 +294,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.10.0' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.11.0' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -304,9 +304,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.10.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.11.0' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.10.0' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.11.0' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -1316,6 +1316,38 @@ test('History: Move back on the newest hand-off, only while it is recent and the
   // Older than 10 minutes: not offered.
   await view.post('rotator.changed', { ...free, history: [{ ...free.history[0]!, at: NOW - 11 * 60_000 }] })
   assert.equal(view.find({ text: 'Move back' }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('the heads-up for the session on screen: Hand off is the early hand-off to that account; Dismiss tells the worker', async () => {
+  const calls: unknown[] = []
+  const low = { terminalId: 't1', provider: 'claude' as const, from: 'claude:c2', to: 'claude:c1', why: '5h 97 %' }
+  const free = snapshot({ lowOnScreen: low })
+  free.seats[0] = { ...free.seats[0]!, cooldownUntil: undefined, cooldownReason: undefined, usage: { known: true, session: { usedPercent: 5, resetsAt: NOW + 3_600_000 }, weekly: { usedPercent: 5, resetsAt: NOW + 86_400_000 } } }
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => free,
+      'rotator.consoleLine': () => ({ installed: false }),
+      'rotator.switchTo': (input) => {
+        calls.push(['switchTo', input])
+        return { message: 'Claude: new sessions start on one@example.test; this session was handed off' }
+      },
+      'rotator.dismissLow': (input) => {
+        calls.push(['dismissLow', input])
+        return { ok: true as const }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.post('rotator.changed', free)
+  assert.ok(view.find({ text: 'two@example.test is nearly used up (5h 97 %). Hand this session off to one@example.test before your next prompt?' }))
+  await view.press({ text: 'Hand off' })
+  await view.press({ text: 'Dismiss' })
+  assert.deepEqual(calls, [['switchTo', { seatKey: 'claude:c1' }], ['dismissLow', { terminalId: 't1' }]])
+  // Gone once the worker says so.
+  await view.post('rotator.changed', snapshot())
+  assert.equal(view.find({ text: /nearly used up/ }), null)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

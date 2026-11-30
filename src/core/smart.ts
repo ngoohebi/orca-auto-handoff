@@ -364,6 +364,13 @@ export function levels(seat: Pick<Seat, 'usage'>, now: number): string {
 
 export type Explained = { label: string; usage: Seat['usage']; assessment?: Assessment }
 
+/** How low an account is, in a few words for a heads-up: its time left at this pace when that is
+ *  why it is Low, else its levels (`5h 97 %, week 40 %`). */
+export function lowWords(seat: Pick<Seat, 'usage'>, assessment: Assessment, now: number): string {
+  if (assessment.low?.by === 'pace' && assessment.runwayMs !== null) return `about ${duration(assessment.runwayMs)} left at this pace`
+  return levels(seat, now)
+}
+
 /**
  * Why the plugin moved a session, or changed the account for new launches, in one line:
  * "work had about 8 min left at this pace (5h 94 %); moved to personal (5h 12 %, weekly resets in 9 h)".

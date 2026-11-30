@@ -1007,6 +1007,32 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
   )
 }
 
+/** The heads-up for the session on screen: its account is nearly used up, and it is not handed
+ *  off early by itself. *Hand off* is the Accounts tab's own early hand-off to that account (the
+ *  session on screen moves, unsent text asked about as there); *Dismiss* hides it until the
+ *  session's next turn. */
+function LowOnScreen({ snap }: { snap: Snapshot }) {
+  const low = snap.lowOnScreen
+  if (!low || !snap.seats.some((s) => s.key === low.to)) return null
+  const name = (key: string) => snap.seats.find((s) => s.key === key)?.label ?? key
+  return (
+    <Callout tone="warning" title="Account nearly used up">
+      <SplitRow
+        actions={
+          <>
+            <SmallAction label="Dismiss" disabled={moving()} onPress={() => act(`dismiss:${low.terminalId}`, async () => {
+              await plugin.request('rotator.dismissLow', { terminalId: low.terminalId })
+            })} />
+            <SmallAction main label="Hand off" disabled={moving()} onPress={() => switchTo(low.to)} />
+          </>
+        }
+      >
+        <Text size="sm">{`${name(low.from)} is nearly used up (${low.why}). Hand this session off to ${name(low.to)} before your next prompt?`}</Text>
+      </SplitRow>
+    </Callout>
+  )
+}
+
 function Accounts({ snap }: { snap: Snapshot }) {
   const now = Date.now()
   const groups = accountGroups(snap, now)
@@ -1024,6 +1050,7 @@ function Accounts({ snap }: { snap: Snapshot }) {
           Orca manages no accounts there: its agents use that machine's own login, so the accounts below do not apply to it and its sessions are left alone.
         </Callout>
       ) : null}
+      <LowOnScreen snap={snap} />
     </>
   )
   if (groups.length === 0) {

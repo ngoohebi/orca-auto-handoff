@@ -13,6 +13,7 @@ import {
   candidateOf,
   expiring,
   explain,
+  lowWords,
   projectedRunwayMs,
   shortWait,
   shouldLeave,
@@ -187,6 +188,11 @@ const FAILED_SWITCH_SKIP_MS = 10 * 60_000
 const STAY_RETRY_MS = 5 * 60_000
 /** *Move back* is offered for a hand-off at most this old. */
 const MOVE_BACK_MS = 10 * 60_000
+/** Moves onto one account this close together are one burst (several sessions at a limit at once). */
+const BURST_MS = 60_000
+/** In a burst, each first message after the first waits this much longer, up to the maximum. */
+const FIRST_MESSAGE_SPACING_MS = 15_000
+const FIRST_MESSAGE_MAX_DELAY_MS = 60_000
 /** How many hand-offs of one session at a limit may fail before its wait ends (see `moveTo`). */
 const MAX_HANDOFF_FAILURES = 3
 /** A resume that failed after its pane was closed is tried again on the same account after this… */
@@ -466,6 +472,18 @@ export class Rotator {
   /** *Keep text in History and hand off* under way, by terminal: the text the user agreed to leave
    *  behind (`handoffNow`), read by the `wake` it starts. */
   private keepText = new Map<string, string>()
+  /** Automatic moves onto each account in the last BURST_MS, by scoped seat key (`noteMoveOnto`):
+   *  several sessions at a limit at once spread over the accounts (Auto counts them as sessions
+   *  already there) and type their first messages one after another. In memory only. */
+  private recentMoves = new Map<string, number[]>()
+  /** Work a move left for after the service's lock is let go (a first message that waits its
+   *  turn): run by `withLock` once the lock is free, so other moves go on meanwhile. */
+  private afterLock: (() => Promise<void>)[] = []
+  /** The heads-up for the session on screen whose account is nearly used up (`noteLowOnScreen`):
+   *  shown in the panel and the Claude status line, never moved by itself. In memory only. */
+  private lowOnScreen: NonNullable<Snapshot['lowOnScreen']> | undefined
+  /** Panes whose heads-up the user dismissed: not shown again before their next turn starts. */
+  private lowDismissed = new Set<string>()
   /** Each agent pane's last state, and when the plugin last typed into a pane: a turn that starts
    *  after the pane was between turns, and not after the plugin typed, is the user sending a prompt. */
   private paneStates = new Map<string, string>()
@@ -758,7 +776,15 @@ export class Rotator {
       const left = this.state.leftLow?.[scopedKey(server, seat.key)]
       if (left && left.until > now) avoid.add(seat.key)
     }
-    return { samples: this.samplesOn(server), panes: await this.paneCounts(provider, view, server), avoid }
+    // Sessions moved onto an account within the last minute count as sessions there: in a burst,
+    // the next one is projected onto the account with the most room left after them.
+    const panes = await this.paneCounts(provider, view, server)
+    for (const seat of view.seats) {
+      if (seat.provider !== provider) continue
+      const recent = this.recentMovesOnto(scopedKey(server, seat.key), now).length
+      if (recent > 0) panes[seat.key] = (panes[seat.key] ?? 0) + recent
+    }
+    return { samples: this.samplesOn(server), panes, avoid }
   }
 
   /** A seat left because it was running Low is not a target again within its 5-hour window. */
@@ -1457,6 +1483,15 @@ export class Rotator {
       // tool, not a sign of the user. No CLI call per event.
       const onScreen = this.shownNow === undefined || this.shownNow.has(event.terminalId)
       if (event.state === 'working' && (before === 'waiting' || before === 'done' || before === 'blocked') && !byPlugin && onScreen) this.notePresence()
+      // A turn starts: the heads-up for this pane is over (the prompt went where it went), and a
+      // dismissal of it too: at the next turn end it is looked at afresh.
+      if (event.state === 'working') {
+        this.lowDismissed.delete(event.terminalId)
+        if (this.lowOnScreen?.terminalId === event.terminalId) {
+          this.lowOnScreen = undefined
+          this.publishNow()
+        }
+      }
     }
     if (await this.refreshFocus()) this.publishNow()
     if (!this.server && (event.state === 'done' || event.state === 'waiting')) await this.syncLivePanes(true)
@@ -1661,9 +1696,15 @@ export class Rotator {
       }
       // The turn is over: leave an account that is at a limit, or (Smart) about to run out.
       if (seat && this.leaving(seat, pane.server, config, this.deps.now()).leave) {
+        const before = this.state.history.length
         await this.swap(pane, 'threshold', lines)
+        const moved = this.state.history.slice(before).some((h) => h.result === 'resumed' || h.result === 'handoff')
+        if (!moved) await this.noteLowOnScreen(pane, seat)
         return
       }
+      // While the user is here, early hand-offs wait (`config`): the session on screen still gets
+      // the heads-up, by the early settings as chosen.
+      await this.noteLowOnScreen(pane, seat)
       // A turn just ended on a lower seat while a higher-priority one is healthy again.
       await this.switchBack(pane, lines)
       return
@@ -1957,7 +1998,39 @@ export class Rotator {
       this.locked--
     })
     this.locks.set(provider, run.catch(() => undefined))
-    return run
+    try {
+      return await run
+    } finally {
+      // The lock is free now (the next move waits on `run` alone): what a move left for later
+      // runs here, and the caller still waits for it.
+      await this.runAfterLock()
+    }
+  }
+
+  private async runAfterLock(): Promise<void> {
+    while (this.afterLock.length > 0) {
+      const next = this.afterLock.shift()!
+      await next().catch((error) => this.deps.log(`after a hand-off: ${String((error as Error)?.message ?? error)}`))
+    }
+  }
+
+  /** Notes an automatic move onto `target` and returns how long its first message waits: 15 s for
+   *  each other move onto that account within BURST_MS before it, at most a minute. Several
+   *  sessions resumed on one account at once would otherwise all start a turn in the same second. */
+  private noteMoveOnto(target: Seat, server: string | undefined): number {
+    const now = this.deps.now()
+    const key = scopedKey(server, target.key)
+    const before = this.recentMovesOnto(key, now)
+    this.recentMoves.set(key, [...before, now])
+    return Math.min(FIRST_MESSAGE_MAX_DELAY_MS, FIRST_MESSAGE_SPACING_MS * before.length)
+  }
+
+  /** The automatic moves onto an account (scoped key) within BURST_MS of `now`. */
+  private recentMovesOnto(key: string, now: number): number[] {
+    const kept = (this.recentMoves.get(key) ?? []).filter((t) => now - t < BURST_MS)
+    if (kept.length) this.recentMoves.set(key, kept)
+    else this.recentMoves.delete(key)
+    return kept
   }
 
   async swap(pane: PaneInfo, reason: SwapReason, lines: string[], signal?: Signal): Promise<'busy' | void> {
@@ -2977,6 +3050,7 @@ export class Rotator {
       this.absentSince.delete(newTerminal)
       if (pane.server) this.remotePanes.add(newTerminal)
       this.state.waiting = this.state.waiting.filter((w) => w.terminalId !== pane.terminalId)
+      if (this.lowOnScreen?.terminalId === pane.terminalId) this.lowOnScreen = undefined
       const entry = this.record({
         provider: pane.agent,
         terminalId: newTerminal,
@@ -2990,91 +3064,112 @@ export class Rotator {
       if (reason !== 'manual') this.startProbation(target, config, this.deps.now(), pane.server)
       await this.save()
       this.publishNow()
-      // Why the first message was not typed into the resumed pane, if it was not.
-      let left: 'busy' | 'blocked' | 'draft' | 'unchecked' | 'untyped' | null = null
+      // An automatic move onto an account that others moved onto within the last minute (several
+      // sessions at a limit at once): its first message waits its turn (`firstMessageDelay`).
+      const spacing = reason !== 'manual' ? this.noteMoveOnto(target, pane.server) : 0
+      // The resumed pane is waited for, and its redrawn banner noted, right away, under the lock:
+      // a look at the new pane meanwhile must not take the old banner for a new limit.
+      let readyState: 'ready' | 'blocked' | 'timeout' | undefined
       if (resumedAs) {
-        const readyState = await this.waitReady(newTerminal, pane.workspaceId, sessionNow)
+        readyState = await this.waitReady(newTerminal, pane.workspaceId, sessionNow)
         await this.seedSeen(newTerminal, pane.agent, sessionNow)
-        // The first message makes the agent work: it is typed only where work was interrupted (a
-        // limit, or the wake of a session parked at one). A session that had finished its turn
-        // and was moved as advice (early, idle, expiring quota, switch-back) or by hand is
-        // resumed and left ready; typing there would start work nobody asked for.
-        if (readyState === 'blocked') {
-          left = 'blocked'
-          this.deps.log(`${pane.agent} ${newTerminal}: waiting on an input choice, not typing the first message`)
-        } else if (config.autoMessage && closesUnasked) {
-          // The resumed pane takes a while to be ready, and the user can be in it already: typing
-          // would send their unsent text with the message, or land in a turn they started.
-          const resumed: PaneInfo = { ...pane, terminalId: newTerminal, ...(sessionNow ? { sessionId: sessionNow } : {}) }
-          const turn = await this.turnState(resumed)
-          // (A resumed pane Orca does not list yet is typed into as before, once its box is known to be empty.)
-          left = turn === 'busy' ? 'busy' : turn === 'unknown' ? 'unchecked' : await this.draftIn(resumed, [])
-          if (left) this.deps.log(`${pane.agent} ${newTerminal}: ${left === 'busy' ? 'in the middle of a turn' : left === 'draft' ? 'unsent text in the input box' : 'could not check the pane'}, not typing the first message`)
-          else {
-            // The session is resumed on the new account whether or not the message gets through:
-            // a send that fails must not turn the move into a failed one (below), which would set
-            // the account the session now runs on aside.
+      }
+      const finish = async (): Promise<void> => {
+        // Why the first message was not typed into the resumed pane, if it was not.
+        let left: 'busy' | 'blocked' | 'draft' | 'unchecked' | 'untyped' | null = null
+        if (resumedAs && readyState) {
+          // The first message makes the agent work: it is typed only where work was interrupted (a
+          // limit, or the wake of a session parked at one). A session that had finished its turn
+          // and was moved as advice (early, idle, expiring quota, switch-back) or by hand is
+          // resumed and left ready; typing there would start work nobody asked for.
+          if (readyState === 'blocked') {
+            left = 'blocked'
+            this.deps.log(`${pane.agent} ${newTerminal}: waiting on an input choice, not typing the first message`)
+          } else if (config.autoMessage && closesUnasked) {
+            // The resumed pane takes a while to be ready, and the user can be in it already: typing
+            // would send their unsent text with the message, or land in a turn they started.
+            const resumed: PaneInfo = { ...pane, terminalId: newTerminal, ...(sessionNow ? { sessionId: sessionNow } : {}) }
+            const turn = await this.turnState(resumed)
+            // (A resumed pane Orca does not list yet is typed into as before, once its box is known to be empty.)
+            left = turn === 'busy' ? 'busy' : turn === 'unknown' ? 'unchecked' : await this.draftIn(resumed, [])
+            if (left) this.deps.log(`${pane.agent} ${newTerminal}: ${left === 'busy' ? 'in the middle of a turn' : left === 'draft' ? 'unsent text in the input box' : 'could not check the pane'}, not typing the first message`)
+            else {
+              // The session is resumed on the new account whether or not the message gets through:
+              // a send that fails must not turn the move into a failed one (below), which would set
+              // the account the session now runs on aside.
+              try {
+                await this.type(newTerminal, config.autoMessage, pane.server)
+              } catch (error) {
+                left = 'untyped'
+                this.deps.log(`${pane.agent} ${newTerminal}: could not type the first message: ${String((error as Error)?.message ?? error)}`)
+              }
+            }
+          }
+        }
+        // The user's unsent text goes back into the new pane's input box, unsent, once the pane is
+        // ready and its box is empty; after a first message, a moment later so it is not part of it.
+        let restored: boolean | null = null
+        if (carry) {
+          restored = false
+          if (left !== 'blocked') {
             try {
-              await this.type(newTerminal, config.autoMessage, pane.server)
+              const readyForPaste = canResume ? 'ready' : await this.waitReady(newTerminal, pane.workspaceId)
+              if (readyForPaste !== 'blocked') {
+                if (canResume && config.autoMessage && closesUnasked && !left) await this.deps.sleep(PASTE_AFTER_MESSAGE_MS)
+                const box = await this.boxNow({ terminalId: newTerminal, ...(pane.server ? { server: pane.server } : {}) }, [])
+                if (box === null) {
+                  await this.paste(newTerminal, carry, pane.server)
+                  restored = true
+                } else this.deps.log(`${pane.agent} ${newTerminal}: the new input box is not empty, not putting the unsent text back`)
+              }
             } catch (error) {
-              left = 'untyped'
-              this.deps.log(`${pane.agent} ${newTerminal}: could not type the first message: ${String((error as Error)?.message ?? error)}`)
+              this.deps.log(`${pane.agent} ${newTerminal}: could not put the unsent text back: ${String((error as Error)?.message ?? error)}`)
             }
           }
-        }
-      }
-      // The user's unsent text goes back into the new pane's input box, unsent, once the pane is
-      // ready and its box is empty; after a first message, a moment later so it is not part of it.
-      let restored: boolean | null = null
-      if (carry) {
-        restored = false
-        if (left !== 'blocked') {
-          try {
-            const readyForPaste = canResume ? 'ready' : await this.waitReady(newTerminal, pane.workspaceId)
-            if (readyForPaste !== 'blocked') {
-              if (canResume && config.autoMessage && closesUnasked && !left) await this.deps.sleep(PASTE_AFTER_MESSAGE_MS)
-              const box = await this.boxNow({ terminalId: newTerminal, ...(pane.server ? { server: pane.server } : {}) }, [])
-              if (box === null) {
-                await this.paste(newTerminal, carry, pane.server)
-                restored = true
-              } else this.deps.log(`${pane.agent} ${newTerminal}: the new input box is not empty, not putting the unsent text back`)
-            }
-          } catch (error) {
-            this.deps.log(`${pane.agent} ${newTerminal}: could not put the unsent text back: ${String((error as Error)?.message ?? error)}`)
+          // Not put back: the text is kept in full with the History entry, to copy from the panel.
+          if (!restored) {
+            entry.unsent = carry
+            await this.save()
+            this.publishNow()
           }
         }
-        // Not put back: the text is kept in full with the History entry, to copy from the panel.
-        if (!restored) {
-          entry.unsent = carry
-          await this.save()
-          this.publishNow()
-        }
-      }
-      // The notification quotes the start of the text when it could not be put back (the whole
-      // of it is in History; Orca shows no notification over 1000 characters); shortened when it was.
-      const restoredNote =
-        restored === true
-          ? ` Your unsent text was put back in its input box: “${shortQuote(carry!)}”.`
-          : restored === false
-            ? ` Your unsent text could not be put back; it is kept in History: “${fullQuote(carry!)}”.`
-            : kept !== null
-              ? ` Your unsent text stayed behind, as you chose; it is kept in History: “${fullQuote(kept)}”.`
+        // The notification quotes the start of the text when it could not be put back (the whole
+        // of it is in History; Orca shows no notification over 1000 characters); shortened when it was.
+        const restoredNote =
+          restored === true
+            ? ` Your unsent text was put back in its input box: “${shortQuote(carry!)}”.`
+            : restored === false
+              ? ` Your unsent text could not be put back; it is kept in History: “${fullQuote(carry!)}”.`
+              : kept !== null
+                ? ` Your unsent text stayed behind, as you chose; it is kept in History: “${fullQuote(kept)}”.`
+                : ''
+        // The notification gives the reason in words, and says that Orca's own restart prompt
+        // (shown whenever the selected account changes) needs no action.
+        const plain = reason !== 'manual'
+        const body = plain ? `${service}: ${whyLine}.` : `${service}: handed off to ${toLabel}, as you chose.`
+        const untyped =
+          left === 'blocked'
+            ? ' The new session is waiting on an input choice, so it is left for you to continue.'
+            : left === 'draft'
+            ? ' The session has unsent text in its input box, so it is left for you to continue.'
+            : left === 'unchecked'
+              ? ' Orca could not be asked whether it is safe to type there, so the session is left for you to continue.'
+              : left === 'untyped'
+              ? ' The first message could not be typed, so the session is left for you to continue.'
               : ''
-      // The notification gives the reason in words, and says that Orca's own restart prompt
-      // (shown whenever the selected account changes) needs no action.
-      const plain = reason !== 'manual'
-      const body = plain ? `${service}: ${whyLine}.` : `${service}: handed off to ${toLabel}, as you chose.`
-      const untyped =
-        left === 'blocked'
-          ? ' The new session is waiting on an input choice, so it is left for you to continue.'
-          : left === 'draft'
-          ? ' The session has unsent text in its input box, so it is left for you to continue.'
-          : left === 'unchecked'
-            ? ' Orca could not be asked whether it is safe to type there, so the session is left for you to continue.'
-            : left === 'untyped'
-            ? ' The first message could not be typed, so the session is left for you to continue.'
-            : ''
-      await this.deps.notify('Auto Hand-off', `${body}${untyped}${restoredNote}${plain && reselected ? ` ${restartNote(config, pane.agent)}` : ''}`)
+        await this.deps.notify('Auto Hand-off', `${body}${untyped}${restoredNote}${plain && reselected ? ` ${restartNote(config, pane.agent)}` : ''}`)
+      }
+      if (spacing > 0 && resumedAs && readyState !== 'blocked' && config.autoMessage && closesUnasked) {
+        // Waited for after the service's lock is let go (`withLock`), so the other sessions of the
+        // burst are moved meanwhile; the looks before typing run after the wait.
+        this.deps.log(`${pane.agent} ${newTerminal}: the first message waits ${Math.round(spacing / 1000)} s, after the sessions moved onto ${target.key} just before`)
+        this.afterLock.push(async () => {
+          await this.deps.sleep(spacing)
+          await finish()
+        })
+        return undefined
+      }
+      await finish()
       return undefined
     } catch (error) {
       const message = String((error as Error)?.message ?? error)
@@ -3802,6 +3897,7 @@ export class Rotator {
       }
     }
     this.lastTickAt = now
+    if (this.recheckLow(view, now)) this.publishNow()
     for (const [key, h] of Object.entries(this.state.health)) {
       if (h.cooldownUntil && h.cooldownUntil <= now) {
         // Only the cooldown ends here. Strikes count for 24 h, and a seat freed at a real reset
@@ -4630,6 +4726,70 @@ export class Rotator {
     return `${name}: ${last.result}${last.detail ? ` — ${last.detail}` : ''}`
   }
 
+  /**
+   * The heads-up for the session on screen (`Snapshot.lowOnScreen`), looked at when its turn ends
+   * with no limit: its account is nearly used up by the early hand-off settings as chosen (also
+   * while the user is here, when early hand-offs wait), it is the session on screen, and it is not
+   * handed off early by itself (Session on screen is not Move right away, or the user is here).
+   * `to` is the account an early hand-off would pick. Otherwise a heads-up for this pane ends.
+   * Nothing is said by notification and nothing moves: the panel and the status line show it.
+   */
+  private async noteLowOnScreen(pane: PaneInfo, seat: Seat | undefined): Promise<void> {
+    const had = this.lowOnScreen?.terminalId === pane.terminalId ? this.lowOnScreen : undefined
+    const next = await this.lowHeadsUp(pane, seat).catch(() => undefined)
+    if (next) this.lowOnScreen = next
+    else if (had) this.lowOnScreen = undefined
+    if (JSON.stringify(had) !== JSON.stringify(next)) this.publishNow()
+  }
+
+  private async lowHeadsUp(pane: PaneInfo, seat: Seat | undefined): Promise<Snapshot['lowOnScreen']> {
+    const chosen = this.chosenConfig
+    if (!seat || !chosen || pane.sshHost || this.lowDismissed.has(pane.terminalId)) return undefined
+    if (!chosen.services[pane.agent] || this.state.paused) return undefined
+    // Moved early like any other pane (Move right away, and nobody here): no heads-up needed.
+    if (chosen.activeTerminal === 'now' && !this.userHere(chosen)) return undefined
+    const now = this.deps.now()
+    const { leave, assessment } = this.leaving(seat, pane.server, chosen, now)
+    if (!leave) return undefined
+    // On screen, as the focus read of this event found it (no CLI call); asked only when that
+    // read could not say.
+    const shown = this.shownNow ? this.shownNow.has(pane.terminalId) : (await this.shownPane(pane)) !== false
+    if (!shown) return undefined
+    const view = await this.accountsFor(pane.server)
+    const chain = buildChain(view.seats, pane.agent, chosen)
+    const context = chosen.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now) : undefined
+    const to = pickNext(chain, seat.key, this.healthOn(pane.server), chosen, now, {
+      mode: 'advisory',
+      sourceExhausted: exhausted(seat, now, chosen),
+      ...(context ? { smart: context } : {}),
+      avoid: this.avoided(pane.agent, view, pane.server, chosen, now)
+    })
+    if (!to || to.provider !== pane.agent || to.key === seat.key) return undefined
+    return { terminalId: pane.terminalId, provider: pane.agent, from: seat.key, to: to.key, why: lowWords(seat, assessment, now) }
+  }
+
+  /** The panel's *Dismiss* on the heads-up: not shown for that pane again until its next turn. */
+  dismissLow(terminalId: string): void {
+    this.lowDismissed.add(terminalId)
+    if (this.lowOnScreen?.terminalId === terminalId) {
+      this.lowOnScreen = undefined
+      this.publishNow()
+    }
+  }
+
+  /** The tick's look at the heads-up: it ends once the account is no longer low (a reset, a new
+   *  reading), or the pane runs on another account now. No CLI call. */
+  private recheckLow(view: AccountView, now: number): boolean {
+    const low = this.lowOnScreen
+    const chosen = this.chosenConfig
+    if (!low || !chosen) return false
+    const seat = view.seats.find((s) => s.key === low.from)
+    const at = this.state.paneSeat[low.terminalId]
+    if (seat && (!at || at === low.from) && this.leaving(seat, this.server, chosen, now).leave) return false
+    this.lowOnScreen = undefined
+    return true
+  }
+
   /** When an account is free again, as far as its readings and its cooldown say: the latest reset
    *  of a window it has used up (and of the model's bucket for a wait for one), or the end of its
    *  cooldown when that is later; null when nothing says. */
@@ -4838,6 +4998,7 @@ export class Rotator {
     if (this.held) snap.held = this.held
     if (this.mode) snap.mode = this.mode
     if (this.chosenConfig) snap.activeTerminal = this.chosenConfig.activeTerminal
+    if (this.lowOnScreen) snap.lowOnScreen = { ...this.lowOnScreen }
     if (this.atLimitOnly) snap.atLimitOnly = true
     else if (this.chosenConfig && this.userHere(this.chosenConfig)) snap.userHere = true
     // Custom order: the panel lists each service's accounts in that order, with arrows.

@@ -1060,3 +1060,28 @@ test('status file: a launcher\'s config dir is matched to the Orca account with 
   const status = files.read('/home/u/.orca/account-rotator/status.tsv') ?? ''
   assert.deepEqual(status.split('\n').filter((l) => l.startsWith('dir\t')), [`dir\t/cfg/launcher\t${a}`])
 })
+
+test('wrapper script: the heads-up for the session on screen marks its own row, in that pane only', async () => {
+  const fx = fakeHome()
+  try {
+    const handle = 'term_2e86229e-7b77-482f-b94d-5fcc3a7cfcfd'
+    const snap = snapshot(Date.now())
+    snap.lowOnScreen = { terminalId: handle, provider: 'claude', from: 'claude:bbb', to: 'claude:aaa', why: '5h 97 %' }
+    const status = renderStatusFile(snap, DEFAULT_FORMAT, Date.now())
+    assert.ok(status.split('\n').includes(`low\t${handle}`), status)
+    writeFileSync(join(fx.home, '.orca/account-rotator/status.tsv'), status)
+    const script = join(fx.home, '.orca/account-rotator/claude-statusline.sh')
+    const env = { HOME: fx.home, PATH: process.env.PATH ?? '/usr/bin:/bin', CLAUDE_CONFIG_DIR: `${fx.home}/claude-profiles/bbb/home` }
+    const mine = plain((await sh(script, PAYLOAD, { ...env, ORCA_TERMINAL_HANDLE: handle })).stdout).split('\n')
+    assert.ok(mine.find((l) => l.startsWith('▶'))?.endsWith('▲ low: hand off in OAH'), mine.join('\n'))
+    assert.equal(mine.filter((l) => l.includes('▲ low')).length, 1)
+    // Another pane, or none: no mark.
+    const other = plain((await sh(script, PAYLOAD, { ...env, ORCA_TERMINAL_HANDLE: 'term_other' })).stdout)
+    assert.ok(!other.includes('▲ low'), other)
+    // A Codex heads-up is not written for the Claude line.
+    snap.lowOnScreen = { ...snap.lowOnScreen, provider: 'codex' }
+    assert.ok(!renderStatusFile(snap, DEFAULT_FORMAT, Date.now()).includes('\nlow\t'))
+  } finally {
+    fx.cleanup()
+  }
+})

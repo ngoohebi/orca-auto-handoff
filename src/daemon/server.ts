@@ -602,6 +602,12 @@ export class OahDaemon {
         const message = await this.rotator.handoffNow(p.terminalId, p.acceptDraft)
         return message ? { ok: true, message } : { ok: true }
       }
+      case 'dismissLow': {
+        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        this.rotator.notePresence()
+        this.rotator.dismissLow(p.terminalId)
+        return { ok: true }
+      }
       case 'waitHere': {
         if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
         this.rotator.notePresence()

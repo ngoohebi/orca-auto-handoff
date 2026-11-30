@@ -445,6 +445,11 @@ export type Snapshot = {
   userHere?: boolean
   /** Session on screen, as set (the panel words its waiting lines by it). */
   activeTerminal?: Config['activeTerminal']
+  /** A heads-up for the session on screen: the account it runs on is nearly used up and, being on
+   *  screen, it is not handed off early by itself. The panel offers to hand it off to `to` before
+   *  the next prompt; the Claude status line marks it. `from` and `to` are seat keys; `why` is how
+   *  low `from` is, in words. */
+  lowOnScreen?: { terminalId: string; provider: Provider; from: string; to: string; why: string }
   /** Custom order: each service's accounts in that order, by seat key. */
   order?: Partial<Record<Provider, string[]>>
   /** The service of the agent the user is working with: the most recently active agent in the

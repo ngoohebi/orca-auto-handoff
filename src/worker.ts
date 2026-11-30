@@ -590,6 +590,12 @@ export async function activateWith(
     const message = await rotator.handoffNow(terminalId, acceptDraft)
     return message ? { ok: true as const, message } : { ok: true as const }
   })
+  orca.panels.handle('rotator.dismissLow', async ({ terminalId }) => {
+    if (typeof terminalId !== 'string') throw invalid('terminalId is required')
+    rotator.notePresence()
+    rotator.dismissLow(terminalId)
+    return { ok: true as const }
+  })
   orca.panels.handle('rotator.waitHere', async ({ terminalId }) => {
     if (typeof terminalId !== 'string') throw invalid('terminalId is required')
     rotator.notePresence()

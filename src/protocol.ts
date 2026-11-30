@@ -64,6 +64,9 @@ declare module 'orca' {
     'rotator.waitHere': { input: { terminalId: string }; output: { ok: true; message: string } }
     /** *Move back* on the newest hand-off in History: the session (in its new pane, `terminalId`)
      *  goes back to the account it left, unless that account is cooling or the session works. */
+    /** *Dismiss* on the heads-up for the session on screen (`Snapshot.lowOnScreen`): not shown for
+     *  that pane again until its next turn starts. */
+    'rotator.dismissLow': { input: { terminalId: string }; output: { ok: true } }
     'rotator.moveBack': { input: { terminalId: string }; output: { message: string; moved: boolean } }
     /** For looking into a problem (`orca plugin dev request`), not used by the panel: the last
      *  few status events, the focused workspace's agents and the workspaces Orca lists. */
