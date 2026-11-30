@@ -391,6 +391,14 @@ if [ -n "$live_key" ] && [ -n "@{HOME:-}" ] && [ -z "@{CLAUDE_JOB_DIR:-}" ] && [
   ) 2>/dev/null || :
 fi
 
+# The rows show only in an Orca terminal (Orca sets these in each of its panes). Claude started
+# from another terminal in this workspace reads the same settings, so it gets the earlier status
+# line alone. The numbers above are still left for the plugin.
+if [ -z "@{ORCA_TERMINAL_HANDLE:-}@{ORCA_PANE_KEY:-}" ]; then
+  [ -n "$prev_out" ] && printf '%s\n' "$prev_out"
+  exit 0
+fi
+
 # Percent left from percent used, clamped to 0..100.
 left_of() {
   case "$1" in ''|-|null) printf '%s' '-'; return ;; esac

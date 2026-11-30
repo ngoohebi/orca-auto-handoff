@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "oah",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "OAH (Orca Auto Hand-off): CLI-first automatic account hand-off daemon (`oah` / `oahd`) with a thin Orca panel and event bridge.",
   "author": {
     "name": "ngoohebi",
@@ -20,7 +20,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.8.0",
+        "title": "OAH (Orca Auto Hand-off) v0.8.1",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -164,7 +164,7 @@
         "title": "Claude status line",
         "type": "boolean",
         "default": true,
-        "description": "Shows each account's usage at the bottom of Claude Code, in every workspace on this computer. A status line you already had keeps showing, with these rows below it. It goes in each workspace's .claude/settings.local.json; turning it off puts back what was there."
+        "description": "Shows each account's usage at the bottom of Claude Code, in every workspace on this computer, in Orca terminals only (Claude started from another terminal shows just your own status line). A status line you already had keeps showing, with these rows below it. It goes in each workspace's .claude/settings.local.json; turning it off puts back what was there."
       },
       {
         "key": "away_minutes",

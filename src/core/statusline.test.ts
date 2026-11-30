@@ -164,9 +164,10 @@ test('settings.local.json: a wrapper installed without a refresh interval is upg
 })
 
 type Run = { stdout: string; stderr: string; code: number }
+/** Runs the script as Claude in an Orca pane would, unless `env` sets ORCA_PANE_KEY itself. */
 function sh(script: string, stdin: string, env: Record<string, string>, cwd?: string, shell = '/bin/sh'): Promise<Run> {
   return new Promise((resolve) => {
-    const child = execFile(shell, [script], { env, timeout: 5000, maxBuffer: 1 << 20, ...(cwd ? { cwd } : {}) }, (error, stdout, stderr) =>
+    const child = execFile(shell, [script], { env: { ORCA_PANE_KEY: 'tab:pane', ...env }, timeout: 5000, maxBuffer: 1 << 20, ...(cwd ? { cwd } : {}) }, (error, stdout, stderr) =>
       resolve({ stdout, stderr, code: error ? Number((error as { code?: number }).code ?? 1) : 0 })
     ) as { stdin: { end(text: string): void } }
     child.stdin.end(stdin)
@@ -933,6 +934,40 @@ test('global status line: on puts the wrapper in every workspace on this compute
   assert.equal(await line.uninstallEverywhere(), 'Claude status line is off.')
 })
 
+test('wrapper script: outside an Orca terminal only the earlier status line prints, and the pane\'s numbers are still left', async () => {
+  const fx = fakeHome()
+  try {
+    const script = join(fx.home, '.orca/account-rotator/claude-statusline.sh')
+    writeFileSync(join(fx.home, '.orca/account-rotator/status.tsv'), 'format\t\nwidth\t8\npaused\t0\nseat\tclaude\taaa\tme\t1\t12\t40\t0\t-\t-\n')
+    const env = { HOME: fx.home, PATH: process.env.PATH ?? '/usr/bin:/bin', CLAUDE_CONFIG_DIR: `${fx.home}/claude-profiles/aaa/home`, ORCA_PANE_KEY: '' }
+    // No earlier status line: nothing at all.
+    const bare = await sh(script, PAYLOAD, env)
+    assert.equal(bare.code, 0, bare.stderr)
+    assert.equal(bare.stdout, '')
+    // An earlier one: that, and none of our rows.
+    const theirs = join(fx.home, 'theirs.sh')
+    writeFileSync(join(fx.home, 'theirs.sh'), 'echo THEIRS\n')
+    const run = await new Promise<{ stdout: string; code: number }>((resolve) => {
+      const child = execFile('/bin/sh', [script, `/bin/sh '${theirs}'`], { env, timeout: 5000 }, (error, stdout) =>
+        resolve({ stdout, code: error ? 1 : 0 })
+      ) as { stdin: { end(text: string): void } }
+      child.stdin.end(PAYLOAD)
+    })
+    assert.equal(run.code, 0)
+    assert.equal(run.stdout, 'THEIRS\n')
+    // The account's numbers still reach the plugin.
+    const { existsSync } = await import('node:fs')
+    assert.ok(existsSync(join(fx.home, '.orca/account-rotator/live/claude-aaa.tsv')))
+    // In an Orca terminal (either variable), the rows are back.
+    for (const orca of [{ ORCA_PANE_KEY: 'tab:pane' }, { ORCA_TERMINAL_HANDLE: 'term_abc' }] as Record<string, string>[]) {
+      const inOrca = await sh(script, PAYLOAD, { ...env, ...orca })
+      assert.match(plain(inOrca.stdout), /^▶ me /m)
+    }
+  } finally {
+    fx.cleanup()
+  }
+})
+
 test('wrapper script: a status line set before ours keeps printing, above our rows; Orca\'s hook and our own are never run as one', async () => {
   const fx = fakeHome()
   try {
@@ -940,7 +975,7 @@ test('wrapper script: a status line set before ours keeps printing, above our ro
     writeFileSync(join(fx.home, '.orca/account-rotator/status.tsv'), 'format\t\nwidth\t8\npaused\t0\nseat\tclaude\taaa\tme\t1\t12\t40\t0\t-\t-\n')
     const cfg = join(fx.home, 'launcher-config')
     mkdirSync(cfg, { recursive: true })
-    const base = { HOME: fx.home, PATH: process.env.PATH ?? '/usr/bin:/bin', CLAUDE_CONFIG_DIR: cfg }
+    const base = { HOME: fx.home, PATH: process.env.PATH ?? '/usr/bin:/bin', CLAUDE_CONFIG_DIR: cfg, ORCA_PANE_KEY: 'tab:pane' }
     const lines = async (args: string[] = []) => {
       const run = await new Promise<{ stdout: string; code: number }>((resolve) => {
         const child = execFile('/bin/sh', [script, ...args], { env: base, timeout: 5000 }, (error, stdout) =>

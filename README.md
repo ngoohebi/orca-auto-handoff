@@ -1,4 +1,4 @@
-# OAH (Orca Auto Hand-off) v0.8.0
+# OAH (Orca Auto Hand-off) v0.8.1
 
 **Hit a rate limit? Auto-switch to your next account and keep working.**
 
@@ -52,7 +52,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Per-Model Weekly Cap Policy (`model_window_policy`):** Choose `fallback-model` (try `/model <next>` first), `rotate` (proactively rotate away on model weekly caps like Claude Fable and avoid accounts with 0% left in that bucket), or `ignore`.
 
 ### Quiet 3-Tab Orca Panel
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.8.0`), with current state, reading age, and refresh icon directly below.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.8.1`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows with one-line service headers, status beside each account name, and right-aligned actions (**Early hand off**, **End cooldown**). **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone).
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, and explicit **Save / Undo** buttons for typed values.
@@ -60,7 +60,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 ### Session Safety & Global Claude Status Line
 - **Session-on-screen care (`active_terminal`):** `ask` (default), `careful` (presence-aware countdown), `wait` (wait for tab switch), or `now`.
 - **Unsent draft guard:** Reads the input box twice before closing; aborts if typing is in progress, restores plain text (≤4,000 chars) unsent on Claude, and parks panes with queued messages or pasted images.
-- **Global Claude status line (`console_statusline`, on by default):** One switch in Settings shows live multi-account usage bars at the bottom of Claude Code across every workspace on this computer (~40 ms), keeping any existing status line above OAH's rows and matching launcher config dirs (such as ClaudeBar) automatically.
+- **Global Claude status line (`console_statusline`, on by default):** One switch in Settings shows live multi-account usage bars at the bottom of Claude Code across every workspace on this computer (~40 ms), in Orca terminals only (Claude started from another terminal shows just your own status line), keeping any existing status line above OAH's rows and matching launcher config dirs (such as ClaudeBar) automatically.
 - **Instant `StopFailure` hook:** Optional zero-regex Claude limit trigger for Terminal and Chat sessions. When the hook sends only a folder, OAH acts only if exactly one Claude pane runs in that worktree.
 - **Sessions parked at a limit** keep waiting through `/clear` or `/compact`, which give the session a new ID.
 - **Always a way back:** when OAH ended a Codex or Antigravity agent to read its session ID and the hand-off then fails, the notification and History give the command that resumes it by hand (`codex resume <id>`, `agy --conversation=<id>`).
