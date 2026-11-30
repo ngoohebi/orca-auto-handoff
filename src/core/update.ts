@@ -226,8 +226,9 @@ export function approveCommandFrom(output: string, install: InstallInfo): string
     const data = err?.data ?? {}
     const command = data.command ?? data.approveCommand ?? data.retryCommand
     if (typeof command === 'string' && command.trim()) return command.trim()
-    const fp = data.fingerprint ?? data.consentFingerprint
-    if (typeof fp === 'string' && install.pluginKey) return `orca plugin update ${install.pluginKey} --approve ${fp}`
+    const fp = data.approvalFingerprint ?? data.fingerprint ?? data.consentFingerprint
+    const key = typeof data.pluginKey === 'string' ? data.pluginKey : install.pluginKey
+    if (typeof fp === 'string' && key) return `orca plugin update ${key} --approve ${fp}`
     const match = /orca plugin \S+ [^\n`]*--approve \S+/.exec(String(err?.message ?? ''))
     if (match) return match[0]
   } catch {

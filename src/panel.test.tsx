@@ -139,7 +139,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.1' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -294,7 +294,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.0' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.1' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -304,9 +304,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.9.1' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.9.0' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.9.1' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -1054,8 +1054,8 @@ function updateState(over: Partial<UpdateState> = {}): UpdateState {
     available: true,
     checkedAt: NOW - 60_000,
     notes: '## Fixes\n- the status line',
-    notesUrl: 'https://github.com/ngoohebi/orca-auto-handoff/releases/tag/v0.9.0',
-    install: { kind: 'git', pluginKey: 'ngoohebi.oah', reference: 'v0.9.0' },
+    notesUrl: 'https://github.com/ngoohebi/orca-auto-handoff/releases/tag/v0.9.1',
+    install: { kind: 'git', pluginKey: 'ngoohebi.oah', reference: 'v0.9.1' },
     command: 'orca plugin update ngoohebi.oah',
     autoUpdate: false,
     checkEnabled: true,

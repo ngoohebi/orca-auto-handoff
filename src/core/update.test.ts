@@ -101,6 +101,11 @@ test('approval: the approve command from the CLI answer, else one built from its
   )
   assert.equal(approveCommandFrom(JSON.stringify({ ok: false, error: { code: 'approval_required', data: { fingerprint: 'ap1-abc' } } }), install), 'orca plugin update ngoohebi.oah --approve ap1-abc')
   assert.equal(approveCommandFrom('Run: orca plugin update ngoohebi.oah --approve ap1-q to approve', install), 'orca plugin update ngoohebi.oah --approve ap1-q')
+  // What Orca 1.4 answers (new settings count as more access).
+  assert.equal(
+    approveCommandFrom(JSON.stringify({ id: 'local', ok: false, error: { code: 'approval_required', message: 'local.oah 0.9.0 needs approval…', data: { pluginKey: 'local.oah', version: '0.9.0', action: 'update', approvalFingerprint: 'ap1-93d1' } } }), { kind: 'folder', pluginKey: 'local.oah' }),
+    'orca plugin update local.oah --approve ap1-93d1'
+  )
   assert.equal(approveCommandFrom('{}', install), 'orca plugin update ngoohebi.oah')
 })
 
