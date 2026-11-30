@@ -1032,6 +1032,15 @@ function History({ snap }: { snap: Snapshot }) {
                     {h.detail}
                   </Text>
                 ) : null}
+                {/* A session a failed hand-off left without a pane: the command that resumes it, to copy. */}
+                {h.resume ? (
+                  <Stack gap="xs">
+                    <Text size="xs" tone="warning">
+                      To continue the session, open a new tab and run:
+                    </Text>
+                    <Code block>{h.resume}</Code>
+                  </Stack>
+                ) : null}
                 {/* Unsent text that went with the session and could not be put back: kept whole, to copy. */}
                 {h.unsent ? (
                   <Stack gap="xs">

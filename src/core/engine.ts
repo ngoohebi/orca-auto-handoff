@@ -1,6 +1,6 @@
 // The rotator: reacts to agent status, classifies the terminal tail, and swaps seats.
 // Every side effect goes through Deps so tests run it with a fake host, CLI and clock.
-import { ADAPTERS, CHROME, classify, classifyClaudeScreenLimit, countCopies, draftOf, exitedSessionId, isClaudeHint, parseModelFallback } from './adapters.ts'
+import { ADAPTERS, CHROME, CLAUDE_LIMIT_WARNING, classify, classifyClaudeScreenLimit, countCopies, draftOf, exitedSessionId, isClaudeHint, parseModelFallback } from './adapters.ts'
 import { parseAccounts, type AccountView } from './accounts.ts'
 import { HELD_WORDS, PROVIDER_NAME, clockWords, displayLabels, whyMove } from './labels.ts'
 import { parseLive } from './live-usage.ts'
@@ -180,6 +180,19 @@ export function rowOf(agents: readonly any[], pane: { terminalId: string; sessio
 const FAILED_SWITCH_SKIP_MS = 10 * 60_000
 /** How many hand-offs of one session at a limit may fail before its wait ends (see `moveTo`). */
 const MAX_HANDOFF_FAILURES = 3
+/** A resume that failed after its pane was closed is tried again on the same account after this… */
+const RESUME_RETRY_MS = 2_000
+/** …and then on at most this many other accounts (see `resumeClosed`). */
+const RESUME_OTHER_ACCOUNTS = 2
+/** A limit banner nothing else confirmed is acted on when it is still there at a later look
+ *  within this time (`limitConfirmed`); after it, the look starts over. */
+const UNCONFIRMED_KEEP_MS = 10 * 60_000
+/** A StopFailure hook counts as confirming the limit its pane shows this long. */
+const HOOK_CONFIRMS_MS = 60_000
+/** A tick this many periods after the last one, and at least `SLEEP_GAP_MIN_MS` after it, comes
+ *  after the computer slept (a tick that only waited for a slow hand-off is not that late). */
+const SLEEP_GAP_TICKS = 3
+const SLEEP_GAP_MIN_MS = 3 * 60_000
 /** The shortest probation after an automatic move onto a seat without usage numbers. */
 const MIN_PROBATION_MS = 10 * 60_000
 /** A turn that ends this soon after a strike was probably answered before the limit hit. */
@@ -452,6 +465,13 @@ export class Rotator {
    *  session that sits at a limit, so the tick looks at it again (`look`). A newer event of the
    *  pane takes its place. */
   private unplaced = new Map<string, StatusEvent>()
+  /** Limit banners seen once on an account whose live reading says it has room, and nothing else
+   *  confirmed (`limitConfirmed`): by seen key, the banner and when. */
+  private unconfirmed = new Map<string, { fingerprint: string; at: number }>()
+  /** Panes a StopFailure hook named for a limit, and when (`onStopFailure`). */
+  private hookSaid = new Map<string, number>()
+  /** When the last tick ran (`tick`): a much later one means the computer slept. */
+  private lastTickAt: number | undefined
 
   private deps: Deps
 
@@ -1643,6 +1663,10 @@ export class Rotator {
       if (held) await this.wake(held)
       return
     }
+    // A banner on an account the live reading says has plenty of room, with nothing else behind
+    // it, may be text that only looks like one (tool output that quotes a limit): it is looked at
+    // again at the next tick before an account is cooled and the pane closed.
+    if ((signal.kind === 'rate_limit' || signal.kind === 'model_cap') && !(await this.limitConfirmed(pane, key, signal))) return
     const prevSeen: SeenSignal | undefined = this.state.seen[key]
       ? {
           ...this.state.seen[key]!,
@@ -1688,6 +1712,31 @@ export class Rotator {
         }
         return
     }
+  }
+
+  /** Is this limit banner to be acted on now? Yes when something besides its text says so: a
+   *  reset time in it, Claude's own `⚠ Usage limit reached` warning, a StopFailure hook for the
+   *  pane, a pane whose account is not known, an account that is near its limit or whose reading
+   *  is not live (`plausiblyLimited`), or the same banner seen at an earlier look. Otherwise the
+   *  banner is noted, not remembered as handled, and the pane looked at again at the next tick. */
+  private async limitConfirmed(pane: PaneInfo, key: string, signal: Signal): Promise<boolean> {
+    const now = this.deps.now()
+    const hook = this.hookSaid.get(pane.terminalId)
+    this.hookSaid.delete(pane.terminalId)
+    for (const [k, v] of this.unconfirmed) if (now - v.at >= UNCONFIRMED_KEEP_MS) this.unconfirmed.delete(k)
+    const earlier = this.unconfirmed.get(key)
+    this.unconfirmed.delete(key)
+    if (hook !== undefined && now - hook < HOOK_CONFIRMS_MS) return true
+    if (signal.resetsAt !== undefined) return true
+    if (pane.agent === 'claude' && CLAUDE_LIMIT_WARNING.test(signal.line)) return true
+    if (earlier && earlier.fingerprint === signal.fingerprint) return true
+    const view = await this.accountsFor(pane.server)
+    const at = this.locate(pane.terminalId, pane.agent, view)
+    if (!at.seat || !at.known || this.plausiblyLimited(at.seat)) return true
+    this.unconfirmed.set(key, { fingerprint: signal.fingerprint, at: now })
+    this.deps.log(`${pane.agent} ${pane.terminalId}: ${signal.kind} on ${at.seat.key}, whose live reading has room; looking again before acting — ${signal.line}`)
+    await this.deferBusyLimit(pane, key, this.state.seen[key])
+    return false
   }
 
   /** When a limit or model-cap action aborts because Orca still reports the pane mid-turn (for
@@ -2167,6 +2216,77 @@ export class Rotator {
     return agents.some((a) => a && a.sessionId === pane.sessionId && a.terminalId && a.terminalId !== pane.terminalId)
   }
 
+  /** Resumes a session whose pane was just closed (`moveTo`, Claude) and returns the new
+   *  terminal. A resume that fails there would leave the session with no pane at all, so it is
+   *  tried again on the same account a moment later, then on up to `RESUME_OTHER_ACCOUNTS` other
+   *  healthy accounts of the service; each account that fails is set aside for a while, as any
+   *  failed switch is. `switched` is told of each other account selected. Throws the last error
+   *  when none worked, or at once when the session turns out to run in some pane after all (a
+   *  resume that did start although it said it failed): it is never started a second time. */
+  private async resumeClosed(
+    pane: PaneInfo,
+    agentId: string,
+    first: Seat,
+    from: Seat | undefined,
+    view: AccountView,
+    config: Config,
+    switched: (seat: Seat) => void
+  ): Promise<string> {
+    const attempt = async (): Promise<string> => {
+      const resumed = await this.deps.host.call('agent.resume', { workspaceId: pane.workspaceId, agent: agentId, sessionId: pane.sessionId })
+      if (!resumed.started) throw new Error('agent.resume did not start: the session already runs in another pane')
+      return resumed.terminalId
+    }
+    const failed = async (seat: Seat, error: unknown): Promise<void> => {
+      const message = String((error as Error)?.message ?? error)
+      this.deps.log(`${pane.agent} ${pane.terminalId}: resume on ${seat.key} failed: ${message}`)
+      if (await this.runsElsewhere(pane)) throw error
+    }
+    let last: unknown
+    for (let round = 0; round < 2; round++) {
+      try {
+        return await attempt()
+      } catch (error) {
+        last = error
+        await failed(first, error)
+        if (round === 0) await this.deps.sleep(RESUME_RETRY_MS)
+      }
+    }
+    this.setAside(first, pane.server, String((last as Error)?.message ?? last))
+    const chain = buildChain(view.seats, pane.agent, config)
+    const tried = new Set([first.key])
+    for (let n = 0; n < RESUME_OTHER_ACCOUNTS; n++) {
+      const next = pickNext(chain, from?.key, this.healthOn(pane.server), config, this.deps.now(), { mode: 'hard' })
+      if (!next || next.provider !== pane.agent || tried.has(next.key)) break
+      tried.add(next.key)
+      try {
+        await this.selectOn(next.provider, next.accountId, pane.server)
+        view.active[next.provider] = next.key
+        for (const s of view.seats) if (s.provider === next.provider) s.active = s.key === next.key
+        this.noteSelectionChange(next.provider, this.deps.now(), pane.server)
+        switched(next)
+        const terminal = await attempt()
+        this.deps.log(`${pane.agent} ${pane.terminalId}: resumed on ${next.key} after ${first.key} failed`)
+        return terminal
+      } catch (error) {
+        last = error
+        await failed(next, error)
+        this.setAside(next, pane.server, String((error as Error)?.message ?? error))
+      }
+    }
+    throw last
+  }
+
+  /** A seat that could not be switched to (or resumed on) is skipped for a while, so the rotation
+   *  moves on to a usable one instead of retrying a broken one (Orca PR #43578). */
+  private setAside(seat: Seat, server: string | undefined, message: string): void {
+    const skipUntil = this.deps.now() + FAILED_SWITCH_SKIP_MS
+    const h = this.healthOf(seat.key, server)
+    if (!h?.cooldownUntil || h.cooldownUntil < skipUntil) {
+      this.state.health[scopedKey(server, seat.key)] = cooled(h, this.deps.now(), skipUntil, `hand-off failed: ${message}`, true)
+    }
+  }
+
   /** In the middle of a turn, or possibly so (Orca cannot say): nothing closes the pane or types
    *  into it. */
   private async midTurn(pane: Pick<PaneInfo, 'terminalId' | 'workspaceId' | 'sessionId'>): Promise<boolean> {
@@ -2582,7 +2702,9 @@ export class Rotator {
     let exact: { terminalId?: string; sessionId?: string; ended: boolean } = { ended: false }
     const agentId = pane.agentId ?? pane.agent
     const service = PROVIDER_NAME[pane.agent]
-    const toLabel = displayLabels(view.seats, pane.agent).get(target.key) ?? target.label
+    let toLabel = displayLabels(view.seats, pane.agent).get(target.key) ?? target.label
+    // Every account a failed resume was tried on, in order (`resumeClosed`), for the notice.
+    const triedLabels = [toLabel]
     // A limit, or the wake of a parked session, closes the pane too: never while its input box
     // holds unsent text. (Moves that are advice check this in `advisoryOk`.) These are also the
     // moves that interrupted work, after which the first message is typed.
@@ -2693,16 +2815,18 @@ export class Rotator {
       let newTerminal = ''
       let placed = false
       if (canResume) {
-        // agent.resume refuses while the session still runs, so the old pane goes first.
+        // agent.resume refuses while the session still runs, so the old pane goes first. From
+        // here a failure would leave the session with no pane: it is tried again, then on other
+        // accounts (`resumeClosed`), before the user is given the command to resume it by hand.
         closing = true
         await this.closePane(pane)
-        const resumed = await this.deps.host.call('agent.resume', {
-          workspaceId: pane.workspaceId,
-          agent: agentId,
-          sessionId: pane.sessionId
+        const resumed = await this.resumeClosed(pane, agentId, target, from, view, config, (seat) => {
+          target = seat
+          toLabel = displayLabels(view.seats, pane.agent).get(seat.key) ?? seat.label
+          triedLabels.push(toLabel)
+          reselected = true
         })
-        newTerminal = resumed.terminalId
-        if (!resumed.started) throw new Error('agent.resume did not start: the session already runs in another pane')
+        newTerminal = resumed
       } else {
         // Unsent text never goes with these (`goes` above), so the session is tried by id only
         // with an empty input box.
@@ -2924,26 +3048,34 @@ export class Rotator {
           delete kept.forceAt
         }
       } else this.state.waiting = this.state.waiting.filter((w) => w.terminalId !== pane.terminalId)
-      // A seat that could not be switched to is skipped for a while, so the rotation moves on to
-      // a usable one instead of retrying a broken one (Orca PR #43578).
-      const skipUntil = this.deps.now() + FAILED_SWITCH_SKIP_MS
-      const h = this.healthOf(target.key, pane.server)
-      if (!h?.cooldownUntil || h.cooldownUntil < skipUntil) {
-        this.state.health[scopedKey(pane.server, target.key)] = cooled(h, this.deps.now(), skipUntil, `hand-off failed: ${message}`, true)
-      }
+      this.setAside(target, pane.server, message)
       // The unsent text that was to go along is kept in full, whatever became of the old pane
       // (unless the pane was not closed and another account is tried: it is still in its box).
-      // The old session was ended to read its id (or closed to resume it): how to go on with it.
-      const exitCmd = exact.ended && exact.sessionId ? ADAPTERS[pane.agent].exit?.command(exact.sessionId) : undefined
-      const resumeNote = exitCmd ? ` The old session was ended; to continue it, open a new tab and run: ${exitCmd}` : ''
-      this.record({ provider: pane.agent, terminalId: pane.terminalId, reason, result: 'failed', ...(from ? { from: from.key } : {}), to: target.key, detail: `${message.slice(0, 200)}${exitCmd ? ` · to continue the old session: ${exitCmd}` : ''}`, ...(carry && !again ? { unsent: carry } : {}) })
+      // The old session was ended to read its id, or its pane closed to resume it (Claude): how
+      // to go on with it. Its conversation is intact either way.
+      const endedId = exact.ended && exact.sessionId ? exact.sessionId : canResume && closing ? pane.sessionId : undefined
+      const exitCmd = endedId ? ADAPTERS[pane.agent].exit?.command(endedId) : undefined
+      const resumeNote = exitCmd ? ` The old session ${canResume ? 'was closed but is intact' : 'was ended'}; to continue it, open a new tab and run: ${exitCmd}` : ''
+      this.record({
+        provider: pane.agent,
+        terminalId: pane.terminalId,
+        reason,
+        result: 'failed',
+        ...(from ? { from: from.key } : {}),
+        to: target.key,
+        detail: message.slice(0, 200),
+        ...(endedId ? { sessionId: endedId } : {}),
+        ...(exitCmd ? { resume: exitCmd } : {}),
+        ...(carry && !again ? { unsent: carry } : {})
+      })
       await this.save()
       // Nothing was closed when another account is tried, so the text is still in the input box.
       const kept = carry && !again ? ` Your unsent text is kept in History: “${fullQuote(carry)}”.` : ''
       const next = again ? ' The session was not closed; another account is tried next.' : ''
-      await this.deps.notify('Auto Hand-off', `${service}: hand-off to ${toLabel} failed: ${message.replace(/[.\s]+$/, '')}.${next}${kept}${resumeNote}`)
+      const triedWords = triedLabels.join(', then ')
+      await this.deps.notify('Auto Hand-off', `${service}: hand-off to ${triedWords} failed: ${message.replace(/[.\s]+$/, '')}.${next}${kept}${resumeNote}`)
       this.publishNow()
-      return `Hand-off to ${toLabel} failed: ${message}`
+      return `Hand-off to ${triedWords} failed: ${message}`
     } finally {
       this.moving.delete(pane.terminalId)
       this.boxes.delete(pane.terminalId)
@@ -3527,6 +3659,20 @@ export class Rotator {
     const view = (!this.server ? this.views.get('local')?.view : undefined) ?? listed
     const now = this.deps.now()
     let changed = this.pruneHistory()
+    // A tick far later than its period: the computer slept (the timers stood still while the
+    // clock ran on). A countdown for a session on screen that ran out meanwhile would hand it off
+    // the moment the lid opens, before the user could see it: it starts over instead.
+    const period = Math.min(30_000, Math.max(15_000, config.pollIntervalSeconds * 1000))
+    if (this.lastTickAt !== undefined && now - this.lastTickAt > Math.max(SLEEP_GAP_TICKS * period, SLEEP_GAP_MIN_MS)) {
+      this.deps.log(`tick ${Math.round((now - this.lastTickAt) / 1000)} s after the last one: the computer slept; countdowns start over`)
+      for (const w of this.state.waiting) {
+        if (w.countdownUntil === undefined) continue
+        w.countdownFrom = now
+        w.countdownUntil = now + config.countdownSeconds * 1000
+        changed = true
+      }
+    }
+    this.lastTickAt = now
     for (const [key, h] of Object.entries(this.state.health)) {
       if (h.cooldownUntil && h.cooldownUntil <= now) {
         // Only the cooldown ends here. Strikes count for 24 h, and a seat freed at a real reset
@@ -4416,8 +4562,15 @@ export class Rotator {
     if (!actionable) {
       return { handled: false, detail: `Ignored non-limit StopFailure (${err})` }
     }
+    // The hook says the turn stopped on a limit: that confirms the banner its pane shows
+    // (`limitConfirmed`). Noted per terminal right before that pane is looked at.
+    const limitWords = err.includes('limit') || err.includes('quota')
+    const onAgentStatus = (event: StatusEvent): Promise<void> => {
+      if (limitWords && event.terminalId) this.hookSaid.set(event.terminalId, this.deps.now())
+      return this.onAgentStatus(event)
+    }
     if (payload.terminalId && payload.workspaceId) {
-      await this.onAgentStatus({
+      await onAgentStatus({
         terminalId: payload.terminalId,
         workspaceId: payload.workspaceId,
         sessionId: payload.sessionId,
@@ -4437,7 +4590,7 @@ export class Rotator {
           ? agents.find((a) => a?.sessionId === payload.sessionId && a?.terminalId)
           : undefined
         if (match?.terminalId) {
-          await this.onAgentStatus({
+          await onAgentStatus({
             terminalId: match.terminalId,
             workspaceId: ws.id,
             sessionId: payload.sessionId,
@@ -4459,7 +4612,7 @@ export class Rotator {
           const match = claudes.length === 1 ? claudes[0] : undefined
           if (match && payload.sessionId && match.sessionId && match.sessionId !== payload.sessionId) continue
           if (match?.terminalId) {
-            await this.onAgentStatus({
+            await onAgentStatus({
               terminalId: match.terminalId,
               workspaceId: ws.id,
               ...(match.sessionId ? { sessionId: match.sessionId } : {}),

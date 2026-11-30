@@ -155,6 +155,11 @@ export type HistoryEntry = {
    *  back (the hand-off failed, or the new session's input box was not free): kept here in full
    *  so it is never lost. The panel shows it with the entry, to copy. */
   unsent?: string
+  /** The session a failed hand-off left without a pane (closed to resume it, or ended to read
+   *  its id), and the command that resumes it by hand (`claude --resume <id>`). The panel shows
+   *  the command with the entry, to copy. */
+  sessionId?: string
+  resume?: string
 }
 
 /** A session parked until a seat frees up (every seat exhausted, wait_for_reset on). */

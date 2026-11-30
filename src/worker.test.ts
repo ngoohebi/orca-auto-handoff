@@ -849,7 +849,8 @@ test('Codex: when the resume and the summary both fail, the notice says how to c
   await worker.emit('agent.status.changed', statusEvent('t1'))
   const notes = w.host.callsOf('notifications.show').map((n: any) => String(n.body))
   assert.ok(notes.some((n) => n.includes(`codex resume ${CODEX_ID}`)), notes.join('\n'))
-  assert.match(stored(w).history.at(-1)?.detail ?? '', new RegExp(`to continue the old session: codex resume ${CODEX_ID}`))
+  assert.equal(stored(w).history.at(-1)?.resume, `codex resume ${CODEX_ID}`)
+  assert.equal(stored(w).history.at(-1)?.sessionId, CODEX_ID)
   await worker.deactivate()
 })
 
@@ -4906,6 +4907,31 @@ test('the terminal you are on: a limit there waits out a countdown with no sign 
   await worker.deactivate()
 })
 
+test('the terminal you are on: a countdown that ran out while the computer slept starts over when it wakes', async () => {
+  const { w } = onTab()
+  const worker = await w.mount()
+  w.advance(301_000)
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  w.advance(10_000)
+  await w.rotator.tick()
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  // Two hours asleep: no tick ran, the clock moved on. The countdown starts over instead of
+  // handing off the moment the lid opens.
+  w.advance(2 * 3_600_000)
+  await w.rotator.tick()
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  const held = w.rotator.snapshot().waiting.find((x) => x.terminalId === 't1')
+  assert.ok(held?.countdownUntil !== undefined && held.countdownUntil > 1_000_000 + 301_000 + 10_000 + 2 * 3_600_000, JSON.stringify(held))
+  // With no sign of the user it runs out again, and then hands off.
+  w.advance(30_000)
+  await w.rotator.tick()
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  w.advance(31_000)
+  await w.rotator.tick()
+  assert.equal(w.host.callsOf('agent.resume').length, 1)
+  await worker.deactivate()
+})
+
 test('the terminal you are on: a sign of you stops the countdown; Hand off now moves it at once', async () => {
   const { w } = onTab()
   const worker = await w.mount()
@@ -5196,12 +5222,125 @@ test('unsent text is never lost: a hand-off that fails keeps it in full in Histo
   assert.equal(failed?.result, 'failed')
   assert.equal(failed?.unsent, text)
   const said = bodies(w).find((b) => /hand-off to .* failed/.test(b)) ?? ''
-  assert.match(said, /^Claude: hand-off to two failed: /)
+  // It was tried again, then on the other account, before giving up.
+  assert.match(said, /^Claude: hand-off to two, then me failed: /)
+  assert.ok(said.includes('The old session was closed but is intact; to continue it, open a new tab and run: claude --resume s1'), said)
+  assert.equal(failed?.resume, 'claude --resume s1')
+  assert.equal(failed?.sessionId, 's1')
   // (Orca shows no notification over 1000 characters: one that quoted it all would not be shown.)
   assert.ok(said.includes(`Your unsent text is kept in History: “${text.slice(0, 299)}…”`), said.slice(0, 200))
   assert.ok(said.length <= 1000, `${said.length} characters`)
   // The panel's snapshot carries it.
   assert.equal(w.rotator.snapshot().history.at(-1)?.unsent, text)
+  await worker.deactivate()
+})
+
+test('a limit banner on an account whose live reading has room is looked at again at the next tick before acting', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_LIMIT_NO_RESET },
+    claudeUsage: { session: 10, weekly: 10 },
+    // The pane is known to run on c1, whose live reading has plenty of room.
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  // Nothing confirms it (no reset time, no hook, plenty of room): nothing cooled, nothing moved.
+  assert.equal(selects(w).length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined)
+  // Still there at the next look: it is a limit after all.
+  w.advance(30_000)
+  await w.rotator.tick()
+  assert.equal(selects(w).length, 1)
+  assert.equal(stored(w).history.at(-1)?.result, 'resumed')
+  await worker.deactivate()
+})
+
+test('a limit banner that is gone by the next look moves nothing', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_LIMIT_NO_RESET },
+    claudeUsage: { session: 10, weekly: 10 },
+    // The pane is known to run on c1, whose live reading has plenty of room.
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  // The session went on: the text that looked like a banner scrolled up behind new output.
+  w.tails.t1!.push('⏺ Read 3 files', '  ⎿  src/a.ts', '  ⎿  src/b.ts', '  ⎿  src/c.ts', '⏺ Done; all tests pass.', '', '❯ ')
+  w.advance(30_000)
+  await w.rotator.tick()
+  assert.equal(selects(w).length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  await worker.deactivate()
+})
+
+test('a StopFailure hook confirms a limit banner on an account whose live reading has room', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_LIMIT_NO_RESET },
+    claudeUsage: { session: 10, weekly: 10 },
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  await w.rotator.onStopFailure({ terminalId: 't1', workspaceId: 'w1', sessionId: 's1', error: 'rate_limit' })
+  assert.equal(selects(w).length, 1)
+  await worker.deactivate()
+})
+
+test('a limit banner with a reset time is acted on at once, whatever the reading says', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    claudeUsage: { session: 10, weekly: 10 },
+    // The pane is known to run on c1, whose live reading has plenty of room.
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(selects(w).length, 1)
+  await worker.deactivate()
+})
+
+test('Claude resume that fails once after the pane closed is tried again on the same account', async () => {
+  let resumes = 0
+  const waits: number[] = []
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    resumeFails: () => ++resumes === 1,
+    onSleep: (ms) => waits.push(ms)
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  const last = stored(w).history.at(-1)
+  assert.equal(last?.result, 'resumed')
+  assert.equal(resumes, 2)
+  assert.equal(selects(w).length, 1)
+  assert.ok(waits.includes(2_000), waits.join(','))
+  assert.ok(!bodies(w).some((b) => /failed/.test(b)), bodies(w).join('\n'))
+  await worker.deactivate()
+})
+
+test('Claude resume that keeps failing on one account goes on to another before giving up', async () => {
+  let resumes = 0
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    // The first account (tried twice) cannot open the session; the next one can.
+    resumeFails: () => ++resumes <= 2
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  const last = stored(w).history.at(-1)
+  assert.equal(last?.result, 'resumed')
+  assert.equal(resumes, 3)
+  assert.equal(selects(w).length, 2)
+  assert.equal(last?.to, `claude:${selects(w)[1]!.split(' ').at(-1)}`)
+  // The account that failed is set aside for a while.
+  const first = selects(w)[0]!.split(' ').at(-1)
+  assert.ok((stored(w).health[`claude:${first}`]?.cooldownUntil ?? 0) > 1_000_000, JSON.stringify(stored(w).health))
   await worker.deactivate()
 })
 

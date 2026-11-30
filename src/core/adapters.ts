@@ -27,7 +27,7 @@ export type Adapter = {
 /** Error/status markers the agent CLIs put in front of their own messages (Codex `■`,
  *  Antigravity `⚠`, …). Agent prose that merely mentions a limit has none of them. */
 const ERROR_MARK = /^\s*(?:│\s*)?(■|⚠|✗|✘|×|❌|⎿|\[?error\]?\b|error:)/i
-const CLAUDE_LIMIT_WARNING = /^\s*⚠\s+Usage limit reached\b/i
+export const CLAUDE_LIMIT_WARNING = /^\s*⚠\s+Usage limit reached\b/i
 const CLAUDE_LIMIT_RESET = /^\s*⏺\s+Usage limit reset\s*·\s*Continuing automatically\s*$/i
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'

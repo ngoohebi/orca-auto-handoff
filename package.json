@@ -1,6 +1,6 @@
 {
   "name": "orca-auto-handoff",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "OAH (Orca Auto Hand-off): CLI-first automatic account hand-off daemon and thin Orca panel plugin",
   "type": "module",
   "license": "MIT",
