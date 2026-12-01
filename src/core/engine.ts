@@ -3098,8 +3098,11 @@ export class Rotator {
     // Orca restarts every running session of the service, not this one alone: while another is
     // in the middle of a turn the selection stays, so that its work is not cut off. A session at
     // a limit waits and is looked at again at the next tick; advice is given again later.
-    if ((await this.otherTerminalWorking(pane.agent, pane.server, { terminalId: pane.terminalId, ...(pane.sessionId ? { sessionId: pane.sessionId } : {}) })) !== false) {
-      this.deps.log(`${pane.agent} ${pane.terminalId}: another ${service} terminal session works, the selection is not changed yet`)
+    const others = await this.otherTerminalWorking(pane.agent, pane.server, { terminalId: pane.terminalId, ...(pane.sessionId ? { sessionId: pane.sessionId } : {}) })
+    if (others !== false) {
+      // (null: Orca could not list the sessions. One may be working, and that is what is said.)
+      const what = others ? `another ${service} terminal session is in the middle of a turn (or waits on a question)` : `Orca could not say whether another ${service} terminal session is working`
+      this.deps.log(`${pane.agent} ${pane.terminalId}: ${what}, the selection is not changed yet`)
       if (reason !== 'threshold' && reason !== 'idle' && reason !== 'expiring' && reason !== 'switch_back') {
         // Said once, when the wait starts: the session then shows as waiting in the panel.
         const waited = this.state.waiting.some((w) => w.terminalId === pane.terminalId)
@@ -3107,11 +3110,13 @@ export class Rotator {
         if (!waited) {
           await this.deps.notify(
             'Auto Hand-off',
-            `${service}: a session is at its limit, but the account is not changed while another ${service} terminal session is in the middle of a turn (or waits on a question): Orca would restart that one too. It is changed once that turn ends.`
+            others
+              ? `${service}: a session is at its limit, but the account is not changed while ${what}: Orca would restart that one too. It is changed once that turn ends.`
+              : `${service}: a session is at its limit, but ${what}, so the account is not changed yet: Orca would restart a working session too. It is looked at again shortly.`
           )
         }
       }
-      return `Another ${service} terminal session is working: the account is changed once its turn ends.`
+      return others ? `Another ${service} terminal session is working: the account is changed once its turn ends.` : `Orca could not list the ${service} sessions: the account is changed once it can.`
     }
     try {
       await this.selectOn(target.provider, target.accountId, pane.server)
@@ -4552,6 +4557,7 @@ export class Rotator {
       this.heldTold.delete(key)
       return plan
     }
+    if (working === null) this.deps.log(`${provider}: Orca could not list the terminal sessions, the selection is not changed yet`)
     const selected = view.seats.find((s) => s.key === view.active[provider])
     // Whatever the plan's reason (in Custom order it may be the way back to an earlier account):
     // said when the selected account cannot be used and a chat is in use.
