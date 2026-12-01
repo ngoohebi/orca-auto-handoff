@@ -197,7 +197,7 @@ test('services keep Orca’s order, except the one the user is working with come
   assert.equal(view.findAll({ text: /on screen/ }).length, 1)
 })
 
-test('accounts in a service block: most available account at front, then by headroom, drained and limited last', async () => {
+test('accounts in a service block: in use first, then by headroom, drained and limited last', async () => {
   const host = mockHost({
     requests: {
       'rotator.snapshot': () =>
@@ -217,7 +217,7 @@ test('accounts in a service block: most available account at front, then by head
   const view = await mount(panel, { host })
   assert.deepEqual(
     view.findAll({ text: /@example\.test$/ }).map((n) => n.text),
-    ['fresh@example.test', 'half@example.test', 'active@example.test', 'idle@example.test', 'limited@example.test', 'drained@example.test']
+    ['active@example.test', 'fresh@example.test', 'half@example.test', 'idle@example.test', 'limited@example.test', 'drained@example.test']
   )
 })
 
