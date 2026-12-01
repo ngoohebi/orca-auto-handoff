@@ -653,9 +653,13 @@ test('Who restarts terminal sessions: Orca. A session at its limit waits while a
   await worker.emit('agent.status.changed', statusEvent('t1'))
   w.advance(31_000)
   await w.rotator.tick()
-  // Orca would restart t2 too and cut its work off: nothing is selected, and t1 waits.
+  // Orca would restart t2 too and cut its work off: nothing is selected, and t1 waits. Said
+  // once, however many ticks the wait lasts.
   assert.deepEqual(selects(w), [])
   assert.deepEqual(stored(w).waiting.map((x) => x.terminalId), ['t1'])
+  w.advance(31_000)
+  await w.rotator.tick()
+  assert.equal(bodies(w).filter((b) => /^Claude: a session is at its limit, but the account is not changed while another Claude terminal session is in the middle of a turn/.test(b)).length, 1, bodies(w).join(' | '))
   // t2's turn ends: the next tick changes the account, and the wait is over.
   w.panes.find((p) => p.terminalId === 't2')!.state = 'done'
   w.advance(31_000)
@@ -691,6 +695,46 @@ test('Who restarts terminal sessions: Orca. A used-up account with a chat in use
   await w.rotator.tick()
   assert.deepEqual(selects(w), ['select claude c2'])
   await worker.deactivate()
+  // No other account has room: nothing would be changed anyway, so nothing is said of a hold.
+  const full = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: 't2', agent: 'claude', state: 'blocked', sessionId: 's2' }],
+    tails: { t2: ['⏺ Allow this command?'] },
+    claudeUsage: { session: 100, weekly: 40 },
+    inactiveClaude: { c2: { session: 100, weekly: 40 }, c3: { session: 100, weekly: 40 } },
+    state: { paneSeat: { t2: 'claude:c2' } },
+    chats
+  })
+  const fw = await full.mount()
+  await full.rotator.tick()
+  full.advance(31_000)
+  await full.rotator.tick()
+  assert.deepEqual(selects(full), [])
+  assert.equal(held(full).length, 0, bodies(full).join(' | '))
+  await fw.deactivate()
+  // The account has room again while the session still works, then runs out again: said again.
+  const usage = { session: 100, weekly: 40 }
+  const again = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: 't2', agent: 'claude', state: 'working', sessionId: 's2' }],
+    tails: { t2: ['⏺ Working on it…'] },
+    claudeUsage: usage,
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    state: { paneSeat: { t2: 'claude:c2' } },
+    chats
+  })
+  const aw = await again.mount()
+  await again.rotator.tick()
+  assert.equal(held(again).length, 1)
+  usage.session = 10
+  again.advance(6 * MIN)
+  await again.rotator.tick()
+  usage.session = 100
+  again.advance(6 * MIN)
+  await again.rotator.tick()
+  assert.equal(held(again).length, 2, bodies(again).join(' | '))
+  assert.deepEqual(selects(again), [])
+  await aw.deactivate()
   // Orca cannot list the sessions: one may be working, so nothing is changed until it can.
   let down = true
   const blind = world({

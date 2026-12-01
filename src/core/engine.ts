@@ -3094,9 +3094,19 @@ export class Rotator {
     // Orca restarts every running session of the service, not this one alone: while another is
     // in the middle of a turn the selection stays, so that its work is not cut off. A session at
     // a limit waits and is looked at again at the next tick; advice is given again later.
-    if ((await this.otherTerminalWorking(pane.agent, pane.server, pane.terminalId)) !== false) {
+    if ((await this.otherTerminalWorking(pane.agent, pane.server, { terminalId: pane.terminalId, ...(pane.sessionId ? { sessionId: pane.sessionId } : {}) })) !== false) {
       this.deps.log(`${pane.agent} ${pane.terminalId}: another ${service} terminal session works, the selection is not changed yet`)
-      if (reason !== 'threshold' && reason !== 'idle' && reason !== 'expiring' && reason !== 'switch_back') await this.waitAgain(pane, from, reason, model)
+      if (reason !== 'threshold' && reason !== 'idle' && reason !== 'expiring' && reason !== 'switch_back') {
+        // Said once, when the wait starts: the session then shows as waiting in the panel.
+        const waited = this.state.waiting.some((w) => w.terminalId === pane.terminalId)
+        await this.waitAgain(pane, from, reason, model)
+        if (!waited) {
+          await this.deps.notify(
+            'Auto Hand-off',
+            `${service}: a session is at its limit, but the account is not changed while another ${service} terminal session is in the middle of a turn (or waits on a question): Orca would restart that one too. It is changed once that turn ends.`
+          )
+        }
+      }
       return `Another ${service} terminal session is working: the account is changed once its turn ends.`
     }
     try {
@@ -4482,16 +4492,21 @@ export class Rotator {
    *  would restart it with the others, and its work would be cut off. Whatever account it is
    *  on: the count does not depend on what the plugin knows of the pane. null when Orca cannot
    *  say, which is read as "one may be": nothing is changed then, and the next look asks again. */
-  private async otherTerminalWorking(provider: Provider, server: string | undefined, except?: string): Promise<boolean | null> {
+  private async otherTerminalWorking(provider: Provider, server: string | undefined, except?: { terminalId: string; sessionId?: string }): Promise<boolean | null> {
     try {
-      const { workspaces } = await this.deps.host.call('workspace.list')
+      const { workspaces, truncated } = await this.deps.host.call('workspace.list')
+      // A list cut short may leave out the workspace of a session that works.
+      if (truncated) return null
       for (const ws of workspaces as { id: string; hostId?: string | null }[]) {
         if ((parseServer(ws.hostId) ?? (await this.serverOfWorkspace(ws.id))) !== server) continue
         if (await this.sshTargetOfWorkspace(ws.id)) continue
         const { agents } = await this.deps.host.call('agents.list', { workspaceId: ws.id })
         if (!Array.isArray(agents)) return null
         for (const row of agents) {
-          if (!row?.terminalId || row.terminalId === except || providerOf(row.agent) !== provider) continue
+          // (A pane Orca lists without its terminal is a session all the same; the pane this is
+          // asked for is left out by its terminal, or by its session when listed without one.)
+          if (!row || providerOf(row.agent) !== provider) continue
+          if (except && (row.terminalId === except.terminalId || (!row.terminalId && !!except.sessionId && row.sessionId === except.sessionId))) continue
           if (row.state !== 'waiting' && row.state !== 'done') return true
         }
       }
@@ -4501,23 +4516,32 @@ export class Rotator {
     }
   }
 
-  /** The selection is not changed now because a terminal session works (`otherTerminalWorking`).
-   *  When that keeps chats on a used-up account, the user is told once per account why. */
-  private async heldForWorkingTerminal(provider: Provider, view: AccountView, server: string | undefined, config: Config, now: number): Promise<boolean> {
+  /** Which account new launches should use instead of the selected one, and why; null to leave
+   *  the selection alone. With "Who restarts terminal sessions: Orca", a change that would be made
+   *  is held while a terminal session of the service works (`otherTerminalWorking`): when that
+   *  keeps chats on an account that cannot be used, the user is told once per account why. */
+  private async launchPlan(
+    provider: Provider,
+    view: AccountView,
+    server: string | undefined,
+    config: Config,
+    now: number
+  ): Promise<{ target: Seat; reason: SwapReason; why: string; leftLow?: Seat } | null> {
+    const plan = await this.launchPlanFor(provider, view, server, config, now)
+    if (config.terminalHandoff !== 'orca' || !ORCA_RESTARTS.has(provider)) return plan
     const key = scopedKey(server, provider)
+    if (!plan) {
+      this.heldTold.delete(key)
+      return null
+    }
     const working = await this.otherTerminalWorking(provider, server)
     if (working === false) {
       this.heldTold.delete(key)
-      return false
+      return plan
     }
     const selected = view.seats.find((s) => s.key === view.active[provider])
-    if (
-      working &&
-      selected &&
-      this.heldTold.get(key) !== selected.key &&
-      assess(selected, this.healthOf(selected.key, server), this.recentOf(selected, server), config, now).state === 'out' &&
-      (await this.chatsInUse(provider, server, now, true))
-    ) {
+    // (A plan for a used-up account: `threshold` without an account left as Low.)
+    if (working && selected && plan.reason === 'threshold' && !plan.leftLow && this.heldTold.get(key) !== selected.key && (await this.chatsInUse(provider, server, now, true))) {
       this.heldTold.set(key, selected.key)
       const label = displayLabels(view.seats, provider).get(selected.key) ?? selected.label
       await this.deps.notify(
@@ -4525,12 +4549,11 @@ export class Rotator {
         `${PROVIDER_NAME[provider]}: ${label} cannot be used for now, but the account is not changed while a ${PROVIDER_NAME[provider]} terminal session is in the middle of a turn (or waits on a question): Orca would restart it and its work would be lost. Chats go on once that turn ends.`
       )
     }
-    return true
+    return null
   }
 
-  /** Which account new launches should use instead of the selected one, and why; null to leave
-   *  the selection alone. */
-  private async launchPlan(
+  /** The plan itself (`launchPlan`), whatever runs in terminals. */
+  private async launchPlanFor(
     provider: Provider,
     view: AccountView,
     server: string | undefined,
@@ -4543,11 +4566,6 @@ export class Rotator {
     // plan is made from the settings as chosen, whether the user is here or not: one set of
     // thresholds for the seat to leave, the seats to avoid and the seat to go back to. With
     // "At limit" chosen nothing is Low either way.
-    // "Who restarts terminal sessions: Orca": every change of the selection makes Orca restart
-    // the running terminal sessions, so none is made while one of them is in the middle of a
-    // turn (its work would be cut off and not continued). The session's own turn end brings it
-    // to `leaveToOrca`, past the guards; a chat in use is still reason enough once none works.
-    if (config.terminalHandoff === 'orca' && ORCA_RESTARTS.has(provider) && (await this.heldForWorkingTerminal(provider, view, server, config, now))) return null
     const asSet = config
     const chosen = this.chosenConfig
     const forChats = !!chosen && this.userHere(chosen) && (await this.chatsInUse(provider, server, now, false)) > 0
