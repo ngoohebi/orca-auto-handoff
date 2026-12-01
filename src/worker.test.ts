@@ -2181,7 +2181,21 @@ test('focus: a terminal Orca shows is not displaced by a chat that is only newer
   options.chats = [{ sessionId: 'c1', agent: 'codex', state: 'working', updatedAt: 160, workspaceId: 'w1' }]
   w.advance(3_000)
   assert.deepEqual(await worker.request('rotator.focus', {}), { focused: 'codex' })
+  // A terminal agent in the middle of a turn is never displaced, not even by a working chat.
+  options.panes![0]!.state = 'working'
+  w.advance(3_000)
+  assert.deepEqual(await worker.request('rotator.focus', {}), { focused: 'claude' })
   await worker.deactivate()
+  // Without Orca saying which terminal is shown: a working chat takes an idle terminal's place
+  // even when the terminal changed more recently.
+  const unshown = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', stateStartedAt: 500 }],
+    tails: {},
+    chats: [{ sessionId: 'c1', agent: 'codex', state: 'working', updatedAt: 100, workspaceId: 'w1' }]
+  })
+  const uw = await unshown.mount()
+  assert.deepEqual(await uw.request('rotator.focus', {}), { focused: 'codex' })
+  await uw.deactivate()
 })
 
 test('a Claude agent team pane is shown as Claude in the panel, but is never handed off', async () => {
