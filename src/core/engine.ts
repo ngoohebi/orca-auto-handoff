@@ -269,6 +269,10 @@ const PANE_MAP_CAP = 500
 /** Said with every automatic change of the selected account: Orca then shows its own prompt
  *  offering to restart the running sessions, which the user can ignore. */
 export function restartNote(config: Config, provider: Provider): string {
+  // "Who restarts terminal sessions: Orca": the restart is what moves them, and OAH hands off none.
+  if (config.terminalHandoff === 'orca' && ORCA_RESTARTS.has(provider)) {
+    return `Orca restarts your running ${PROVIDER_NAME[provider]} terminal sessions on it when its setting "When you switch accounts while ${PROVIDER_NAME[provider]} is running in terminals" is Always restart; otherwise they stay on the account they are on.`
+  }
   // Only a session that resumes as itself is handed off early; the other services wait for a limit.
   const early = config.runningSessions === 'move' && ADAPTERS[provider].resume === 'by-session-id'
   return `Orca may now offer to restart your running sessions: you do not need to. They keep working on the account they are on${early ? ', and Auto Hand-off hands each one off by itself between turns or when it is idle' : ''}.`
@@ -903,7 +907,7 @@ export class Rotator {
       const label = displayLabels(view.seats, provider).get(selected!.key) ?? selected!.label
       await this.deps.notify(
         'Auto Hand-off',
-        `${PROVIDER_NAME[provider]}: ${label} is used up. A ${PROVIDER_NAME[provider]} chat keeps the account it started on, and Orca continues it when that account resets. To go on now, use Open in terminal on next account in the OAH panel.`
+        `${PROVIDER_NAME[provider]}: ${label} cannot be used for now (used up, or set aside after a limit). A ${PROVIDER_NAME[provider]} chat keeps the account it started on, and Orca continues it when that account resets. To go on now, use Open in terminal on next account in the OAH panel.`
       )
     }
   }
@@ -3119,7 +3123,10 @@ export class Rotator {
     view.active[target.provider] = target.key
     for (const s of view.seats) if (s.provider === target.provider) s.active = s.key === target.key
     this.noteSelectionChange(target.provider, this.deps.now(), pane.server)
-    const why = explained ?? this.why(reason, from, target, view, { selectionOnly: true })
+    // (Not the reason line the caller made for a hand-off: nothing is handed off here, and that
+    // line would say so.)
+    void explained
+    const why = this.why(reason, from, target, view, { selectionOnly: true })
     this.record({ provider: pane.agent, reason, result: 'selected', ...(from ? { from: from.key } : {}), to: target.key, why, detail: LEFT_TO_ORCA })
     await this.save()
     await this.deps.notify(
@@ -4155,7 +4162,9 @@ export class Rotator {
       // agent" prompt (buildAgentSessionContinuationPrompt); the plugin API gives no transcript
       // path, so the context is the conversation's last prompt and reply plus the screen's tail.
       `${HANDOFF_START} that ${PROVIDER_NAME[pane.agent]} was running in this workspace on another account.`,
-      'That session has ended. It is read-only context: do not try to resume or modify it.',
+      known !== undefined
+        ? 'That session is a chat that may still be open. It is read-only context: do not try to resume or modify it.'
+        : 'That session has ended. It is read-only context: do not try to resume or modify it.',
       banner ? `It stopped because: ${banner}` : 'It was handed off to another account.',
       [
         pane.title ? `Session: ${cut(pane.title, 200)}` : '',
@@ -4470,6 +4479,14 @@ export class Rotator {
     // plan is made from the settings as chosen, whether the user is here or not: one set of
     // thresholds for the seat to leave, the seats to avoid and the seat to go back to. With
     // "At limit" chosen nothing is Low either way.
+    // "Who restarts terminal sessions: Orca": every change of the selection makes Orca restart
+    // the running terminal sessions, so none is made while one of them is in the middle of a
+    // turn (its work would be cut off and not continued). The session's own turn end brings it
+    // to `leaveToOrca`, past the guards; a chat in use is still reason enough once none works.
+    if (config.terminalHandoff === 'orca' && ORCA_RESTARTS.has(provider)) {
+      const busy = await this.paneCounts(provider, view, server, true)
+      if (Object.values(busy).some((n) => n > 0)) return null
+    }
     const asSet = config
     const chosen = this.chosenConfig
     const forChats = !!chosen && this.userHere(chosen) && (await this.chatsInUse(provider, server, now, false)) > 0

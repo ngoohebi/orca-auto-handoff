@@ -610,6 +610,49 @@ test('Who restarts terminal sessions: Orca. A window of the new account that has
   await worker.deactivate()
 })
 
+test('Who restarts terminal sessions: Orca. The selection is not changed while a terminal session works; a chat alone changes it, and the notice says what Orca does', async () => {
+  // A session in the middle of a turn on a Low account: with OAH restarting, only the selection
+  // would change. Here Orca would restart that session and cut its work off, so nothing changes.
+  const busy = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'working', sessionId: 's1' }],
+    tails: { t1: ['⏺ Working on it…'] },
+    claudeUsage: { session: 97, weekly: 40 },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    state: { paneSeat: { t1: 'claude:c1' } },
+    chats: () => [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
+  })
+  const bw = await busy.mount()
+  await busy.rotator.tick()
+  assert.deepEqual(selects(busy), [])
+  await bw.deactivate()
+  // No terminal session works: the chat in use changes it, and the notice does not promise that
+  // sessions stay or that OAH hands them off.
+  const w = calm({ session: 97, weekly: 40 }, { settings: { terminal_handoff: 'orca' }, panes: [], tails: {}, state: {}, chats: () => [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }] })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.match(lastNote(w), /Orca restarts your running Claude terminal sessions on it when its setting "When you switch accounts while Claude is running in terminals" is Always restart; otherwise they stay on the account they are on\.$/)
+  assert.equal(/you do not need to|hands each one off/.test(lastNote(w)), false, lastNote(w))
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. An early move is recorded as a change of the selection, not as a hand-off', async () => {
+  // Between turns on a Low account, Early when away: OAH would hand the session off. Left to
+  // Orca, nothing is handed off, and neither History nor the notice says it was.
+  const w = calm({ session: 97, weekly: 40 }, { settings: { terminal_handoff: 'orca' } })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  const entry = stored(w).history.at(-1)
+  assert.deepEqual(entry, { ...entry, result: 'selected', to: 'claude:c2', detail: 'restart left to Orca' })
+  assert.equal(/handed off/.test(entry?.why ?? ''), false, entry?.why)
+  assert.match(entry?.why ?? '', /new sessions start on two/)
+  assert.equal(/handed off to/.test(lastNote(w)), false, lastNote(w))
+  await worker.deactivate()
+})
+
 test('Who restarts terminal sessions: Orca. Codex, which Orca does not restart, is still handed off by OAH', async () => {
   const w = world({
     settings: { terminal_handoff: 'orca', exact_resume: false },
@@ -8836,7 +8879,7 @@ test('Chats that keep their account: shown in the panel, and said once when the 
     { sessionId: 'cl-chat', agent: 'claude', state: 'working', updatedAt: 1_000_000, workspaceId: 'w1' },
     { sessionId: 'old', agent: 'opencode', state: 'done', updatedAt: 1_000_000 - 48 * 60 * MIN, workspaceId: 'w1' }
   ]
-  const said = (w: { host: { callsOf(m: string): unknown[] } }) => bodies(w).filter((b) => /^OpenCode: oc1 is used up\. A OpenCode chat keeps the account it started on/.test(b))
+  const said = (w: { host: { callsOf(m: string): unknown[] } }) => bodies(w).filter((b) => /^OpenCode: oc1 cannot be used for now \(used up, or set aside after a limit\)\. A OpenCode chat keeps the account it started on/.test(b))
   // With room: the chats are shown, and nothing is said.
   const calmWorld = openCodeChats({ chats })
   const cw = await calmWorld.mount()
