@@ -2165,16 +2165,22 @@ test('focus follows chats in chat mode and switches cleanly between terminal and
   await w2.deactivate()
 })
 
-test('focus: a terminal Orca shows in the focused workspace is not displaced by a newer chat', async () => {
-  const w = world({
+test('focus: a terminal Orca shows is not displaced by a chat that is only newer; a chat mid-turn takes it', async () => {
+  const options: Parameters<typeof world>[0] = {
     panes: [{ terminalId: 't1', agent: 'claude', state: 'done', stateStartedAt: 100 }],
     tails: {},
     activeTerminals: ['t1'],
     focusedTerminals: ['t1'],
     chats: [{ sessionId: 'c1', agent: 'codex', state: 'done', updatedAt: 150, workspaceId: 'w1' }]
-  })
+  }
+  const w = world(options)
   const worker = await w.mount()
   assert.deepEqual(await worker.request('rotator.focus', {}), { focused: 'claude' })
+  // Orca reports the same layout while a chat tab of the workspace is in front: a chat in the
+  // middle of a turn is the one in use.
+  options.chats = [{ sessionId: 'c1', agent: 'codex', state: 'working', updatedAt: 160, workspaceId: 'w1' }]
+  w.advance(3_000)
+  assert.deepEqual(await worker.request('rotator.focus', {}), { focused: 'codex' })
   await worker.deactivate()
 })
 

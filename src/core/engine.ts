@@ -1781,12 +1781,15 @@ export class Rotator {
         this.onScreen = undefined
       } else {
         const pickAt = pick ? (pick.stateStartedAt ?? pick.updatedAt ?? 0) : 0
-        // An agent in a terminal Orca says is shown in the focused workspace is what the user
-        // looks at: a chat never takes its place, however recent. With weaker signs (only the
-        // active tab of some workspace, or no layout at all) the more recent of the two wins.
+        // Orca's layout names a terminal tab as active even while a chat tab of the same
+        // workspace is in front, so a terminal "shown" there may not be what the user looks at.
+        // A chat in the middle of a turn is taken as the one in use; a chat that is merely more
+        // recent wins only without that sign of the terminal being shown.
         const chatWins =
           !!focusedChat &&
-          (!pick || (!shownByContext && pick.state !== 'working' && (focusedChat.state === 'working' || (focusedChat.updatedAt ?? 0) > pickAt)))
+          (!pick ||
+            (pick.state !== 'working' &&
+              (focusedChat.state === 'working' || (!shownByContext && (focusedChat.updatedAt ?? 0) > pickAt))))
         if (chatWins) {
           next = focusProvider(focusedChat.agent) ?? undefined
           this.onScreen = undefined
