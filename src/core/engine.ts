@@ -565,6 +565,9 @@ export class Rotator {
   private chatRows: { server: string | undefined; rows: ChatRow[] } | undefined
   /** The account a service's chats were last said to wait for, by server and service. */
   private readonly chatsTold = new Map<string, string>()
+  /** The account whose chats were last said to be kept waiting by a working terminal session
+   *  (`heldForWorkingTerminal`), by server and service. */
+  private readonly heldTold = new Map<string, string>()
 
   constructor(deps: Deps) {
     // Every account switch the plugin makes goes through here: note it, and read usage again
@@ -3088,6 +3091,14 @@ export class Rotator {
       if (handedOver()) await this.save()
       return undefined
     }
+    // Orca restarts every running session of the service, not this one alone: while another is
+    // in the middle of a turn the selection stays, so that its work is not cut off. A session at
+    // a limit waits and is looked at again at the next tick; advice is given again later.
+    if ((await this.otherTerminalWorking(pane.agent, pane.server, pane.terminalId)) !== false) {
+      this.deps.log(`${pane.agent} ${pane.terminalId}: another ${service} terminal session works, the selection is not changed yet`)
+      if (reason !== 'threshold' && reason !== 'idle' && reason !== 'expiring' && reason !== 'switch_back') await this.waitAgain(pane, from, reason, model)
+      return `Another ${service} terminal session is working: the account is changed once its turn ends.`
+    }
     try {
       await this.selectOn(target.provider, target.accountId, pane.server)
     } catch (error) {
@@ -4457,11 +4468,64 @@ export class Rotator {
         // Orca does not say which chats are open or stopped, so no number is given.
         const starts = chats
           ? `New sessions start on ${preferred.label}, and chats use it from their next message; Orca itself continues a chat that stopped at a limit.`
-          : `Only new sessions start on ${preferred.label}.`
+          : config.terminalHandoff === 'orca' && ORCA_RESTARTS.has(provider)
+            ? `New sessions start on ${preferred.label}.`
+            : `Only new sessions start on ${preferred.label}.`
         await this.deps.notify('Auto Hand-off', `${PROVIDER_NAME[provider]}: ${plan.why}. ${starts} ${restartNote(config, provider)}`)
         this.publishNow()
       })
     }
+  }
+
+  /** "Who restarts terminal sessions: Orca": is another terminal session of this service on
+   *  `server` in the middle of a turn (`blocked`, a permission question, is mid-turn too)? Orca
+   *  would restart it with the others, and its work would be cut off. Whatever account it is
+   *  on: the count does not depend on what the plugin knows of the pane. null when Orca cannot
+   *  say, which is read as "one may be": nothing is changed then, and the next look asks again. */
+  private async otherTerminalWorking(provider: Provider, server: string | undefined, except?: string): Promise<boolean | null> {
+    try {
+      const { workspaces } = await this.deps.host.call('workspace.list')
+      for (const ws of workspaces as { id: string; hostId?: string | null }[]) {
+        if ((parseServer(ws.hostId) ?? (await this.serverOfWorkspace(ws.id))) !== server) continue
+        if (await this.sshTargetOfWorkspace(ws.id)) continue
+        const { agents } = await this.deps.host.call('agents.list', { workspaceId: ws.id })
+        if (!Array.isArray(agents)) return null
+        for (const row of agents) {
+          if (!row?.terminalId || row.terminalId === except || providerOf(row.agent) !== provider) continue
+          if (row.state !== 'waiting' && row.state !== 'done') return true
+        }
+      }
+      return false
+    } catch {
+      return null
+    }
+  }
+
+  /** The selection is not changed now because a terminal session works (`otherTerminalWorking`).
+   *  When that keeps chats on a used-up account, the user is told once per account why. */
+  private async heldForWorkingTerminal(provider: Provider, view: AccountView, server: string | undefined, config: Config, now: number): Promise<boolean> {
+    const key = scopedKey(server, provider)
+    const working = await this.otherTerminalWorking(provider, server)
+    if (working === false) {
+      this.heldTold.delete(key)
+      return false
+    }
+    const selected = view.seats.find((s) => s.key === view.active[provider])
+    if (
+      working &&
+      selected &&
+      this.heldTold.get(key) !== selected.key &&
+      assess(selected, this.healthOf(selected.key, server), this.recentOf(selected, server), config, now).state === 'out' &&
+      (await this.chatsInUse(provider, server, now, true))
+    ) {
+      this.heldTold.set(key, selected.key)
+      const label = displayLabels(view.seats, provider).get(selected.key) ?? selected.label
+      await this.deps.notify(
+        'Auto Hand-off',
+        `${PROVIDER_NAME[provider]}: ${label} cannot be used for now, but the account is not changed while a ${PROVIDER_NAME[provider]} terminal session is in the middle of a turn (or waits on a question): Orca would restart it and its work would be lost. Chats go on once that turn ends.`
+      )
+    }
+    return true
   }
 
   /** Which account new launches should use instead of the selected one, and why; null to leave
@@ -4483,10 +4547,7 @@ export class Rotator {
     // the running terminal sessions, so none is made while one of them is in the middle of a
     // turn (its work would be cut off and not continued). The session's own turn end brings it
     // to `leaveToOrca`, past the guards; a chat in use is still reason enough once none works.
-    if (config.terminalHandoff === 'orca' && ORCA_RESTARTS.has(provider)) {
-      const busy = await this.paneCounts(provider, view, server, true)
-      if (Object.values(busy).some((n) => n > 0)) return null
-    }
+    if (config.terminalHandoff === 'orca' && ORCA_RESTARTS.has(provider) && (await this.heldForWorkingTerminal(provider, view, server, config, now))) return null
     const asSet = config
     const chosen = this.chosenConfig
     const forChats = !!chosen && this.userHere(chosen) && (await this.chatsInUse(provider, server, now, false)) > 0

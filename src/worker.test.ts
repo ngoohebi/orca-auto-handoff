@@ -637,6 +637,82 @@ test('Who restarts terminal sessions: Orca. The selection is not changed while a
   await worker.deactivate()
 })
 
+test('Who restarts terminal sessions: Orca. A session at its limit waits while another terminal session works, then the account is changed', async () => {
+  const w = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [
+      { terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' },
+      { terminalId: 't2', agent: 'claude', state: 'working', sessionId: 's2' }
+    ],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT, t2: ['⏺ Working on it…'] },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    // t2's account is one Orca no longer lists: it counts as working all the same.
+    state: { paneSeat: { t1: 'claude:c1', t2: 'claude:gone' } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  w.advance(31_000)
+  await w.rotator.tick()
+  // Orca would restart t2 too and cut its work off: nothing is selected, and t1 waits.
+  assert.deepEqual(selects(w), [])
+  assert.deepEqual(stored(w).waiting.map((x) => x.terminalId), ['t1'])
+  // t2's turn ends: the next tick changes the account, and the wait is over.
+  w.panes.find((p) => p.terminalId === 't2')!.state = 'done'
+  w.advance(31_000)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.deepEqual(stored(w).waiting, [])
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. A used-up account with a chat in use: held while a terminal session waits on a question, said once; not changed while Orca cannot list sessions', async () => {
+  const chats = (): ChatInfo[] => [{ sessionId: 'chat-1', agent: 'claude', state: 'done', updatedAt: 1_000_000 }]
+  const held = (w: { host: { callsOf(m: string): unknown[] } }) => bodies(w).filter((b) => /the account is not changed while a Claude terminal session is in the middle of a turn/.test(b))
+  // A session on another account sits on a permission question: Orca would restart it as well.
+  const w = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: 't2', agent: 'claude', state: 'blocked', sessionId: 's2' }],
+    tails: { t2: ['⏺ Allow this command?'] },
+    claudeUsage: { session: 100, weekly: 40 },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    state: { paneSeat: { t2: 'claude:c2' } },
+    chats
+  })
+  const worker = await w.mount()
+  for (let i = 0; i < 4; i++) {
+    await w.rotator.tick()
+    w.advance(31_000)
+  }
+  assert.deepEqual(selects(w), [])
+  assert.equal(held(w).length, 1, bodies(w).join(' | '))
+  // The question is answered and the turn ends: the account changes for the chat.
+  w.panes.find((p) => p.terminalId === 't2')!.state = 'done'
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2'])
+  await worker.deactivate()
+  // Orca cannot list the sessions: one may be working, so nothing is changed until it can.
+  let down = true
+  const blind = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [],
+    tails: {},
+    claudeUsage: { session: 100, weekly: 40 },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    agentsListFails: () => down,
+    chats
+  })
+  const bw = await blind.mount()
+  await blind.rotator.tick()
+  assert.deepEqual(selects(blind), [])
+  assert.equal(held(blind).length, 0)
+  down = false
+  blind.advance(31_000)
+  await blind.rotator.tick()
+  assert.deepEqual(selects(blind), ['select claude c2'])
+  await bw.deactivate()
+})
+
 test('Who restarts terminal sessions: Orca. An early move is recorded as a change of the selection, not as a hand-off', async () => {
   // Between turns on a Low account, Early when away: OAH would hand the session off. Left to
   // Orca, nothing is handed off, and neither History nor the notice says it was.
