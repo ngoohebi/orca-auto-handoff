@@ -139,6 +139,9 @@ export type SwapResult =
   /** A waiting session whose pane the user closed: dropped, not resumed. */
   | 'closed'
 
+/** A chat as the panel shows it (`Snapshot.chats`). */
+export type ChatRow = { sessionId: string; provider: Provider; state: string; follows: boolean; title?: string; updatedAt?: number }
+
 export type HistoryEntry = {
   at: number
   terminalId?: string
@@ -293,6 +296,10 @@ export type Config = {
   protectBackgroundJobs: boolean
   /** Codex and Antigravity are resumed by id first (setting `exact_resume`). */
   exactResume: boolean
+  /** Who gets a terminal session onto the next account (setting `terminal_handoff`): `oah`
+   *  closes and resumes it; `orca` only selects the account and leaves the restart to Orca's own
+   *  "When you switch accounts while … is running in terminals" (engine.ts ORCA_RESTARTS). */
+  terminalHandoff: 'oah' | 'orca'
   /** "Early when away": early moves start only this long after the last sign of the user; 0 = always. */
   awayMinutes: number
   /** How per-model weekly caps (e.g. Claude Fable) are handled: fallback-model, rotate, or ignore. */
@@ -350,6 +357,7 @@ export const DEFAULT_CONFIG: Config = {
   restoreUnsent: true,
   protectBackgroundJobs: true,
   exactResume: true,
+  terminalHandoff: 'oah',
   awayMinutes: 10,
   modelWindowPolicy: 'fallback-model',
   pins: {},
@@ -452,6 +460,11 @@ export type Snapshot = {
   lowOnScreen?: { terminalId: string; provider: Provider; from: string; to: string; why: string }
   /** Custom order: each service's accounts in that order, by seat key. */
   order?: Partial<Record<Provider, string[]>>
+  /** The chats in use in Orca's chat view (working, or changed within a day), newest first.
+   *  `follows`: the chat runs each turn on the selected account, so it needs nothing from the
+   *  user; one that does not keeps the account it started on, and the panel offers to open it in
+   *  a terminal on the next account. Absent when Orca's CLI cannot list chats. */
+  chats?: ChatRow[]
   /** The service of the agent the user is working with: the most recently active agent in the
    *  focused workspace. The panel lists that service first. */
   focused?: Provider

@@ -139,6 +139,7 @@ export function configFrom(s: Record<string, unknown>): Config {
     restoreUnsent: v.restore_unsent_text as boolean,
     protectBackgroundJobs: v.protect_background_jobs !== false,
     exactResume: v.exact_resume !== false,
+    terminalHandoff: v.terminal_handoff === 'orca' ? 'orca' : 'oah',
     directQuota: v.direct_quota !== false,
     awayMinutes: num('away_minutes'),
     modelWindowPolicy: v.model_window_policy as Config['modelWindowPolicy'],
@@ -595,6 +596,11 @@ export async function activateWith(
     rotator.notePresence()
     rotator.dismissLow(terminalId)
     return { ok: true as const }
+  })
+  orca.panels.handle('rotator.chatToTerminal', async ({ sessionId }) => {
+    if (typeof sessionId !== 'string') throw invalid('sessionId is required')
+    rotator.notePresence()
+    return { ok: true as const, message: await rotator.chatToTerminal(sessionId) }
   })
   orca.panels.handle('rotator.waitHere', async ({ terminalId }) => {
     if (typeof terminalId !== 'string') throw invalid('terminalId is required')

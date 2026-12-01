@@ -87,6 +87,7 @@ export function configFromStored(s: Record<string, unknown>): Config {
     restoreUnsent: v.restore_unsent_text as boolean,
     protectBackgroundJobs: v.protect_background_jobs !== false,
     exactResume: v.exact_resume !== false,
+    terminalHandoff: v.terminal_handoff === 'orca' ? 'orca' : 'oah',
     directQuota: v.direct_quota !== false,
     awayMinutes: num('away_minutes'),
     modelWindowPolicy: v.model_window_policy as Config['modelWindowPolicy'],

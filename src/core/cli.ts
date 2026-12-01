@@ -10,7 +10,7 @@ import { createRequire } from 'node:module'
 // Orca's runtime client is CommonJS; this module is an ES module, which has no `require` of its own.
 // (Without it every runtime call below fell back to starting the `orca` CLI.)
 const require = createRequire(import.meta.url)
-import type { Cli, Conversation } from './engine.ts'
+import type { ChatInfo, Cli, Conversation } from './engine.ts'
 import type { Provider } from './types.ts'
 
 const MAC_APP_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -317,6 +317,14 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       const read = id ? await orcaJson(cli, ['agent', 'read', id, '--limit', '40', ...envArgs(server)], 8_000).catch(() => null) : null
       return conversationOf(row, read)
     },
+    async chats(server?: string) {
+      const listed = await orcaJson(resolveOrcaCli(await getPath()), ['agent', 'list', ...envArgs(server)], 8_000)
+      return chatsOf(listed)
+    },
+    async chatConversation(sessionId: string, server?: string) {
+      const read = await orcaJson(resolveOrcaCli(await getPath()), ['agent', 'read', sessionId, '--limit', '40', ...envArgs(server)], 8_000)
+      return conversationOf({}, read)
+    },
     async draft(terminalId: string, server?: string) {
       const result = await orcaJson(resolveOrcaCli(await getPath()), ['terminal', 'read', '--terminal', terminalId, '--limit', '1', ...envArgs(server)])
       // Orca leaves `draft` out when the input box is empty. An answer without the terminal is
@@ -380,6 +388,23 @@ export function activeTerminalsIn(result: any, everyPane = false): string[] {
     }
   }
   return handles
+}
+
+/** The chats in `orca agent list --json` (`kind: "chat"`): Orca's chat view, which the host API
+ *  never lists. Rows without a session id or an agent are left out. */
+export function chatsOf(listed: any): ChatInfo[] {
+  const rows: any[] = Array.isArray(listed?.agents) ? listed.agents : []
+  return rows
+    .filter((r) => r?.kind === 'chat' && typeof r.orcaSessionId === 'string' && r.orcaSessionId && typeof r.agent === 'string' && r.agent)
+    .map((r) => ({
+      sessionId: r.orcaSessionId as string,
+      agent: r.agent as string,
+      state: typeof r.state === 'string' ? r.state : 'done',
+      ...(typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? { updatedAt: r.updatedAt } : {}),
+      ...(typeof r.hostId === 'string' && r.hostId ? { hostId: r.hostId } : {}),
+      ...(typeof r.worktreeId === 'string' && r.worktreeId ? { workspaceId: r.worktreeId } : {}),
+      ...(typeof r.title === 'string' && r.title ? { title: r.title } : {})
+    }))
 }
 
 /** An agent's newest user prompts (newest first, at most 5) and last assistant reply, from `orca

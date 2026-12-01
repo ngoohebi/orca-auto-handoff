@@ -87,6 +87,17 @@ export const ADVANCED_SETTINGS: SettingSpec[] = [
   { key: 'active_presence_seconds', title: 'Keep the session on screen waiting after your last activity', kind: 'number', default: 900, min: 10, max: 3600, unit: 's', help: `You count as using Orca for this long after your last activity (${HERE}).`, when: CAREFUL },
   { key: 'active_reminder_minutes', title: 'Remind me when the session on screen has waited', kind: 'number', default: 10, min: 0, max: 1440, unit: 'min', help: 'One reminder when the session on screen has waited this long to hand off. 0 = none.', when: HELD },
   { key: 'exact_resume', title: 'Resume Codex and Antigravity sessions by ID', kind: 'boolean', default: true, help: 'Codex and Antigravity: at a limit, or when you hand off by hand, the same session is resumed on the next account by its ID (Orca\'s, or the one the agent prints when OAH ends it with /exit), and a summary hand-off is used only when that fails. Off: always a new session with a summary.' },
+  {
+    key: 'terminal_handoff',
+    title: 'Who restarts terminal sessions',
+    kind: 'choice',
+    default: 'oah',
+    help: 'How a session in a terminal gets onto the next account. Chats are not affected: for them OAH always only selects the account, and Orca continues them.',
+    options: [
+      { value: 'oah', label: 'OAH', help: "OAH closes the session, resumes it on the next account and continues the interrupted work, as before." },
+      { value: 'orca', label: 'Orca', help: "Claude and Antigravity: once nothing keeps the session where it is (unsent text, a job in its tab, the session on screen), OAH only selects the next account, and Orca restarts the running sessions on it. This needs Orca's own setting (Settings → AI Provider Accounts → When you switch accounts while Claude is running in terminals) to be Always restart; otherwise sessions stay where they are. Orca then restarts every running session of the service at once, and work a limit interrupted is not continued for you. Other services, and a hand-off you start by hand, still use OAH." }
+    ]
+  },
   { key: 'restore_unsent_text', title: 'Put unsent text back after a hand-off', kind: 'boolean', default: true, help: 'Claude: text typed and not sent goes back, unsent, into the session after a hand-off. Off, and for other services: the session waits until the text is sent or cleared. Pasted images or blocks, queued messages, and text over 4,000 characters always wait.' },
   { key: 'protect_background_jobs', title: 'Keep sessions whose tab runs a job', kind: 'boolean', default: true, help: "A hand-off closes the session's tab, and with it whatever else runs there: a dev server, a build, a watcher. On: when something you started there still runs, the session waits at a limit until you press Hand off anyway or Don't hand off (or the job ends), and early hand-offs leave it alone. Only for tabs on this computer. Off: the tab is closed as before." },
   { key: 'auto_message', title: 'First message after a limit', kind: 'text', default: 'Continue.', help: 'Typed into a session whose work was interrupted (a limit or an API error) once it continues, and when a waiting session wakes. Empty = none after a hand-off; an API error retry then types “continue”.' },

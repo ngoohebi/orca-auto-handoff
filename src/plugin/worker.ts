@@ -364,6 +364,7 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.panels.handle('rotator.keepTextHandoff', (input) => rpc('keepTextHandoff', (input ?? {}) as Record<string, unknown>, 120_000))
   orca.panels.handle('rotator.dismissLow', (input) => rpc('dismissLow', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.waitHere', (input) => rpc('waitHere', (input ?? {}) as Record<string, unknown>))
+  orca.panels.handle('rotator.chatToTerminal', (input) => rpc('chatToTerminal', (input ?? {}) as Record<string, unknown>, 120_000))
   orca.panels.handle('rotator.moveBack', (input) => rpc('moveBack', (input ?? {}) as Record<string, unknown>, 120_000))
   orca.panels.handle('rotator.declineHandoff', (input) => rpc('declineHandoff', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.consoleLine', (input) => rpc('consoleLine', (input ?? {}) as Record<string, unknown>))

@@ -42,6 +42,7 @@ import {
   allServices,
   emptyState,
   isProvider,
+  type ChatRow,
   type Config,
   type Held,
   type HistoryEntry,
@@ -87,6 +88,11 @@ export type Cli = {
    *  host API never gives: its newest user prompts (newest first) and last assistant reply. null
    *  when Orca knows no conversation for the pane. */
   conversation?(terminalId: string, server?: string): Promise<Conversation | null>
+  /** The chats open in Orca's chat view (`orca agent list`, `kind: "chat"`). The host API lists
+   *  agents in terminal panes only, so this is the one way the plugin sees a chat. */
+  chats?(server?: string): Promise<ChatInfo[]>
+  /** A chat's own conversation by its Orca session id (`orca agent read`), as `conversation`. */
+  chatConversation?(sessionId: string, server?: string): Promise<Conversation | null>
   /** Resolves a workspace's host (`runtime:<env>` or `local`) from the desktop's paired-server
    *  catalog when local `workspace.list` / `project.list` does not carry the paired server's rows. */
   workspaceServer?(workspaceId?: string): Promise<string | undefined>
@@ -98,6 +104,43 @@ export type Cli = {
 }
 
 export type Conversation = { prompts: string[]; reply: string | null }
+
+/** A chat in Orca's chat view. `state` is Orca's last known one (`working`, `blocked`, `waiting`,
+ *  `done`), `updatedAt` when the chat last changed, `hostId` where it runs (`local`, `ssh:…`,
+ *  `runtime:…`). */
+export type ChatInfo = {
+  sessionId: string
+  agent: string
+  state: string
+  updatedAt?: number
+  title?: string
+  hostId?: string
+  /** The chat's workspace, as `agent.launch` takes it (Orca's worktree id). */
+  workspaceId?: string
+}
+
+/** The services whose chats start each turn on the account Orca has selected (Orca: "the account
+ *  a chat continues on follows the host's selection"), with their history shared by the accounts.
+ *  For these, selecting another account is the whole hand-off: the turn that is running ends on
+ *  the old account, the next message uses the new one, and Orca itself continues a chat that
+ *  stopped at a limit ("Continue where you left off.", its auto-continue setting, on by default).
+ *  OpenCode and Devin chats keep the account they started on. */
+export const CHAT_FOLLOWS_SELECTION: ReadonlySet<Provider> = new Set<Provider>(['claude', 'codex', 'antigravity'])
+/** The services whose running terminal sessions Orca restarts itself on the newly selected
+ *  account (its setting "When you switch accounts while … is running in terminals": Ask, Always
+ *  restart, Never restart). With `terminalHandoff: 'orca'` these are left to it. */
+export const ORCA_RESTARTS: ReadonlySet<Provider> = new Set<Provider>(['claude', 'antigravity'])
+/** A chat counts as in use while it is `working`, or for this long after it last changed. */
+export const CHAT_RECENT_MS = 60 * 60_000
+/** With the selected account used up, a chat that last changed within this time may be one that
+ *  stopped at the limit (Orca does not say which did), so it still counts. */
+export const CHAT_STOPPED_MS = 24 * 60 * 60_000
+/** The most chats the panel is told of. */
+const CHAT_ROWS_MAX = 30
+/** `orca agent list` is a process each time: its answer is kept this long. */
+const CHAT_LIST_MS = 20_000
+/** After a listing that failed, how long before it is asked again (each try can take seconds). */
+const CHAT_LIST_RETRY_MS = 2 * 60_000
 
 export type Deps = {
   host: HostLike
@@ -342,6 +385,10 @@ const NOT_CHECKED = 'Orca could not be asked whether the session is between turn
 const BUSY = 'The session is working, so it was not handed off.'
 const CHANGING = 'You are typing in this session, so it was not handed off.'
 const GONE = 'The session was closed.'
+/** How the History detail of a chat's terminal session that could not be started begins. */
+const CHAT_LAUNCH_FAILED = 'the chat could not be opened in a terminal'
+/** The History detail of a change of the selection whose restart is Orca's (`leaveToOrca`). */
+export const LEFT_TO_ORCA = 'restart left to Orca'
 const cannotGo = (service: string) => `${service}: the session has unsent text that cannot go along, so it was not handed off. Send or clear it first.`
 /** How many jobs a pane's are named by (`WaitingEntry.jobs`, the notification, the panel). */
 const JOBS_NAMED = 3
@@ -507,6 +554,13 @@ export class Rotator {
   private lastTickAt: number | undefined
 
   private deps: Deps
+
+  /** What `orca agent list` last said of the chats, by server (`chatsInUse`). */
+  private readonly chatLists = new Map<string, { at: number; chats: ChatInfo[]; failed?: true }>()
+  /** The chats the panel shows (`lookAtChats`); undefined until they were listed once. */
+  private chatRows: { server: string | undefined; rows: ChatRow[] } | undefined
+  /** The account a service's chats were last said to wait for, by server and service. */
+  private readonly chatsTold = new Map<string, string>()
 
   constructor(deps: Deps) {
     // Every account switch the plugin makes goes through here: note it, and read usage again
@@ -767,6 +821,198 @@ export class Rotator {
       return {}
     }
     return counts
+  }
+
+  /** How many chats of this service are in use on `server` and would follow a change of the
+   *  selected account (CHAT_FOLLOWS_SELECTION). `stopped`: the selected account is used up, so a
+   *  chat that changed within the last day counts too (it may have stopped at the limit). 0 when
+   *  the CLI cannot list chats, or the listing fails. Orca does not say how an Antigravity chat
+   *  signs in: one on an API key keeps its account, and is counted all the same. */
+  private async chatsInUse(provider: Provider, server: string | undefined, now: number, stopped: boolean): Promise<number> {
+    if (!CHAT_FOLLOWS_SELECTION.has(provider)) return 0
+    return (await this.chatsOn(server, now)).filter((c) => providerOf(c.agent) === provider && this.chatInUse(c, now, stopped)).length
+  }
+
+  /** The chats on `server` that run on its accounts (`orca agent list`, kept for CHAT_LIST_MS):
+   *  as for panes, a chat on an SSH target, or on another server, runs on other accounts. Empty
+   *  when the CLI cannot list chats, or the listing fails. */
+  private async chatsOn(server: string | undefined, now: number, fresh = false): Promise<ChatInfo[]> {
+    const list = this.deps.cli.chats
+    if (!list) return []
+    const key = server ?? 'local'
+    let entry = this.chatLists.get(key)
+    if (fresh || !entry || now - entry.at >= (entry.failed ? CHAT_LIST_RETRY_MS : CHAT_LIST_MS) || now < entry.at) {
+      try {
+        entry = { at: now, chats: await list.call(this.deps.cli, server) }
+      } catch (error) {
+        // Read as no chats, and not asked again at every look: a listing that fails (an older
+        // Orca on a paired server) can take seconds each time, for each service.
+        this.deps.log(`chat list failed: ${String((error as Error)?.message ?? error)}`)
+        entry = { at: now, chats: [], failed: true }
+      }
+      this.chatLists.set(key, entry)
+    }
+    return entry.chats.filter((c) => !parseSshTarget(c.hostId) && (parseServer(c.hostId) ?? server) === server)
+  }
+
+  /** A chat left on a question nobody answers (`waiting`, `blocked`) is not in use for ever: only
+   *  one that is working counts whatever its time. */
+  private chatInUse(chat: ChatInfo, now: number, stopped: boolean): boolean {
+    const within = stopped ? CHAT_STOPPED_MS : CHAT_RECENT_MS
+    return chat.state === 'working' || (chat.updatedAt !== undefined && now - chat.updatedAt < within)
+  }
+
+  /** Read on the tick, for the panel (`Snapshot.chats`) and for the chats that keep their
+   *  account: when the selected account of such a service (OpenCode, Devin) is used up while one
+   *  of its chats is in use, the user is told once, until the account has room again, that the
+   *  chat waits for the reset and can be opened in a terminal on the next account. */
+  private async lookAtChats(config: Config, view: AccountView): Promise<void> {
+    if (!this.deps.cli.chats) return
+    const server = this.server
+    const now = this.deps.now()
+    const chats = await this.chatsOn(server, now)
+    const rows: ChatRow[] = []
+    for (const c of chats) {
+      const provider = providerOf(c.agent)
+      if (!provider || !this.chatInUse(c, now, true)) continue
+      rows.push({
+        sessionId: c.sessionId,
+        provider,
+        state: c.state,
+        follows: CHAT_FOLLOWS_SELECTION.has(provider),
+        ...(c.title ? { title: cut(c.title, 120) } : {}),
+        ...(c.updatedAt !== undefined ? { updatedAt: c.updatedAt } : {})
+      })
+    }
+    rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    this.chatRows = { server, rows: rows.slice(0, CHAT_ROWS_MAX) }
+    // Nothing is said while paused, nor of another computer's chats: the panel's button, which
+    // the notice points to, works for chats on this computer only.
+    if (this.state.paused || server || this.sshHost) return
+    for (const provider of PROVIDERS) {
+      if (CHAT_FOLLOWS_SELECTION.has(provider)) continue
+      const selected = view.seats.find((s) => s.key === view.active[provider])
+      const key = scopedKey(server, provider)
+      const out = !!selected && config.services[provider] && assess(selected, this.healthOf(selected.key, server), this.recentOf(selected, server), config, now).state === 'out'
+      if (!out) {
+        this.chatsTold.delete(key)
+        continue
+      }
+      if (this.chatsTold.get(key) === selected!.key || !rows.some((r) => r.provider === provider)) continue
+      this.chatsTold.set(key, selected!.key)
+      const label = displayLabels(view.seats, provider).get(selected!.key) ?? selected!.label
+      await this.deps.notify(
+        'Auto Hand-off',
+        `${PROVIDER_NAME[provider]}: ${label} is used up. A ${PROVIDER_NAME[provider]} chat keeps the account it started on, and Orca continues it when that account resets. To go on now, use Open in terminal on next account in the OAH panel.`
+      )
+    }
+  }
+
+  /** *Open in terminal on next account* on a chat that keeps its account: the next account of
+   *  its service is selected and a new session is started in a terminal of the chat's workspace,
+   *  with a summary of the chat (as a summary hand-off). The chat itself is not touched: Orca
+   *  gives a plugin no way to close it or to cancel its auto-continue, and the answer says so.
+   *  Returns what happened, in a sentence for the panel. */
+  async chatToTerminal(sessionId: string): Promise<string> {
+    const server = this.server
+    if (server || this.sshHost) return 'A chat on another computer cannot be opened in a terminal from here.'
+    const chat = (await this.chatsOn(server, this.deps.now(), true)).find((c) => c.sessionId === sessionId)
+    if (!chat) return 'That chat is no longer open.'
+    const provider = providerOf(chat.agent)
+    if (!provider) return 'Auto Hand-off has no accounts for that chat.'
+    const service = PROVIDER_NAME[provider]
+    if (CHAT_FOLLOWS_SELECTION.has(provider)) return `A ${service} chat uses the selected account by itself: its next message runs there.`
+    if (!chat.workspaceId) return 'Orca does not say which workspace that chat is in.'
+    // Two copies of one conversation working at once is what this must not start: `blocked` (a
+    // permission question) is mid-turn too.
+    const midTurn = (c: ChatInfo) => c.state === 'working' || c.state === 'blocked'
+    if (midTurn(chat)) return 'That chat is working. Wait until its turn ends.'
+    const workspaceId = chat.workspaceId
+    return this.withLock(provider, async () => {
+      const config = await this.config()
+      const view = await this.accountsFor(server, true)
+      const now = this.deps.now()
+      // The lock and the account read took seconds: the chat is looked at once more.
+      const again = (await this.chatsOn(server, now, true)).find((c) => c.sessionId === sessionId)
+      if (!again) return 'That chat is no longer open.'
+      if (midTurn(again)) return 'That chat is working. Wait until its turn ends.'
+      const from = view.seats.find((s) => s.key === view.active[provider])
+      const chain = buildChain(view.seats, provider, config)
+      // Orca does not say which account a chat runs on, so where the terminal session starts is
+      // a guess from the selected account:
+      // - used up or set aside: the chat is taken to be on it, and the next account is picked;
+      // - known to have room: the selection moved on since the chat started, so it starts there;
+      // - no numbers (OpenCode and Devin report none): it starts there when OAH itself moved
+      //   the selection onto it within the last day (the chat's account was left then, and a
+      //   second press does not go round the accounts); otherwise the next account is picked,
+      //   as the button says, or this one when no other has room.
+      const bad = !from || exhausted(from, now, config) || assess(from, this.healthOf(from.key, server), this.recentOf(from, server), config, now).state === 'out'
+      const next = () => pickNext(chain, from?.key, this.healthOn(server), config, now, { mode: 'manual', sourceExhausted: true })
+      // (A launch that failed after the account was selected moved the selection too. An entry
+      // that names no other account it came from is no move.)
+      const movedOn =
+        !!from &&
+        this.state.history.some(
+          (h) =>
+            h.provider === provider &&
+            h.to === from.key &&
+            !!h.from &&
+            h.from !== h.to &&
+            now - h.at < CHAT_STOPPED_MS &&
+            (h.result === 'selected' || h.result === 'handoff' || h.result === 'resumed' || (h.result === 'failed' && (h.detail ?? '').startsWith(CHAT_LAUNCH_FAILED)))
+        )
+      const target = bad ? next() : from!.usage.known || movedOn ? from! : (next() ?? from!)
+      if (!target || target.provider !== provider) return `No other ${service} account has room.`
+      const label = displayLabels(view.seats, provider).get(target.key) ?? target.label
+      const read = this.deps.cli.chatConversation
+      const talk = read
+        ? await read.call(this.deps.cli, sessionId).catch((error) => {
+            this.deps.log(`chat ${sessionId}: conversation unavailable: ${String((error as Error)?.message ?? error)}`)
+            return null
+          })
+        : null
+      const pane: PaneInfo = { terminalId: `chat:${sessionId}`, workspaceId, agent: provider, agentId: chat.agent, ...(chat.title ? { title: chat.title } : {}) }
+      const prompt = await this.handoffPrompt(pane, [], undefined, config, talk)
+      let reselected = false
+      if (view.active[provider] !== target.key) {
+        try {
+          await this.selectOn(provider, target.accountId, server)
+        } catch (error) {
+          const message = String((error as Error)?.message ?? error)
+          this.record({ provider, reason: 'manual', result: 'failed', ...(from ? { from: from.key } : {}), to: target.key, detail: cut(`${label} could not be selected: ${message}`, 300) })
+          await this.save()
+          this.publishNow()
+          return `${label} could not be selected: ${message}`
+        }
+        view.active[provider] = target.key
+        for (const s of view.seats) if (s.provider === provider) s.active = s.key === target.key
+        this.noteSelectionChange(provider, this.deps.now(), server)
+        reselected = true
+      }
+      let terminalId: string | undefined
+      try {
+        terminalId = (await this.deps.host.call('agent.launch', { workspaceId, agent: chat.agent, prompt })).terminalId as string
+        const ready = await this.ensureHandoffPrompt(terminalId, workspaceId, prompt, server)
+        if (ready === 'timeout' || ready === 'aborted') throw new Error(`the new ${service} session did not become ready`)
+        this.state.paneSeat[terminalId] = target.key
+        const why = this.why('manual', from, target, view)
+        this.record({ provider, reason: 'manual', result: 'handoff', terminalId, ...(from && from.key !== target.key ? { from: from.key } : {}), to: target.key, why, detail: `from the chat${chat.title ? ` "${cut(chat.title, 80)}"` : ''}` })
+        await this.save()
+        this.publishNow()
+        await this.placePane(terminalId, undefined, server).catch(() => undefined)
+        const blocked = ready === 'blocked' ? ' It is waiting on an input choice: answer it there.' : ''
+        return `Opened in a terminal on ${label}.${blocked} The chat is still open, and Orca may continue it when its account resets: close it, or cancel its auto-continue, if you go on in the terminal.`
+      } catch (error) {
+        const message = String((error as Error)?.message ?? error)
+        if (terminalId) await this.abandonLaunch(terminalId, server)
+        this.deps.log(`chat ${sessionId}: could not be opened in a terminal: ${message}`)
+        // The account stays selected: said, and kept in History, so the change is not a surprise.
+        this.record({ provider, reason: 'manual', result: 'failed', ...(from && from.key !== target.key ? { from: from.key } : {}), to: target.key, detail: cut(`${CHAT_LAUNCH_FAILED}: ${message}`, 300) })
+        await this.save()
+        this.publishNow()
+        return `Could not open the chat in a terminal: ${message}${reselected ? `. New sessions now start on ${label}.` : ''}`
+      }
+    })
   }
 
   /** What Smart ranks with: the history, the pane counts and the accounts left as Low. */
@@ -1342,7 +1588,20 @@ export class Rotator {
         .reverse()
         .find((h) => h.provider === provider && h.to && (h.result === 'resumed' || h.result === 'handoff' || h.result === 'selected'))
       const fresh = recent && this.deps.now() - recent.at < 10 * 60_000
-      if (fresh && recent.to === view.active[provider] && recent.from) {
+      // Where Orca restarts the running sessions on the new account itself ("Who restarts
+      // terminal sessions: Orca", or a change whose restart was left to it), the pane may be on
+      // either account: Orca restarted it, or its setting is not Always restart and it stayed.
+      // The new account's own live numbers decide: nearly used up, a limit there is believable,
+      // and the pane is read as on it; with room, or without live numbers (remembered ones may
+      // be from before the change, and it was selected a moment ago because it had room), the
+      // pane is taken to have stayed behind, as otherwise.
+      const selectedNow = view.seats.find((s) => s.key === view.active[provider])
+      const orcaMoved =
+        !!recent &&
+        (recent.detail === LEFT_TO_ORCA || (this.chosenConfig?.terminalHandoff === 'orca' && ORCA_RESTARTS.has(provider))) &&
+        !!selectedNow &&
+        this.nearlyUsedUpLive(selectedNow)
+      if (fresh && !orcaMoved && recent.to === view.active[provider] && recent.from) {
         key = recent.from
         known = true
       } else key = view.active[provider]
@@ -1981,6 +2240,14 @@ export class Rotator {
 
   /** Could this seat be the one that just hit a limit? False when Orca's own numbers say it has
    *  plenty of room, i.e. the limited pane must be on some other (older) account. */
+  /** Orca's live numbers (not remembered ones, nor a pane's) show the account at 90 % or more of
+   *  a window. */
+  private nearlyUsedUpLive(seat: Seat): boolean {
+    const u = seat.usage
+    if (!u.known || (u.source !== undefined && u.source !== 'live') || u.origin === 'pane') return false
+    return Math.max(u.session?.usedPercent ?? 0, u.weekly?.usedPercent ?? 0, u.monthly?.usedPercent ?? 0, u.model?.usedPercent ?? 0) >= 90
+  }
+
   private plausiblyLimited(seat: Seat): boolean {
     const u = seat.usage
     // Only Orca's live numbers can clear an account; remembered ones may be out of date, and a
@@ -2779,6 +3046,87 @@ export class Rotator {
     await (server ? this.deps.cli.typeText(terminalId, wrapped, server) : this.deps.cli.typeText(terminalId, wrapped))
   }
 
+  /** "Who restarts terminal sessions: Orca": the hand-off of a terminal session is only the
+   *  change of the selected account. Nothing is closed, resumed or typed: Orca restarts the
+   *  running sessions on the new account when its own setting says Always restart (the plugin
+   *  cannot read it), and otherwise they stay where they are. Said once per change of the
+   *  selection: the next session at the same limit finds the account selected already. */
+  private async leaveToOrca(
+    pane: PaneInfo,
+    from: Seat | undefined,
+    target: Seat,
+    reason: SwapReason,
+    view: AccountView,
+    config: Config,
+    model: string | undefined,
+    explained?: string
+  ): Promise<string | undefined> {
+    const service = PROVIDER_NAME[pane.agent]
+    const label = displayLabels(view.seats, pane.agent).get(target.key) ?? target.label
+    // Once the account is selected: a wait this would have carried out is over (where the session
+    // runs is Orca's to change now), and since Orca may restart the pane on the new account or
+    // leave it, the pane's account is no longer taken as known: it is then read as the selected
+    // one, which is right once Orca restarted it (`locate` leaves these changes out of its guess
+    // that a pane stayed behind).
+    const handedOver = (): boolean => {
+      const waited = this.state.waiting.some((w) => w.terminalId === pane.terminalId)
+      if (waited) this.state.waiting = this.state.waiting.filter((w) => w.terminalId !== pane.terminalId)
+      const placed = this.state.paneSeat[pane.terminalId] !== undefined
+      delete this.state.paneSeat[pane.terminalId]
+      if (this.lowOnScreen?.terminalId === pane.terminalId) this.lowOnScreen = undefined
+      return waited || placed
+    }
+    if (view.active[target.provider] === target.key) {
+      this.deps.log(`${pane.agent} ${pane.terminalId}: ${label} is selected already, the restart is left to Orca`)
+      if (handedOver()) await this.save()
+      return undefined
+    }
+    try {
+      await this.selectOn(target.provider, target.accountId, pane.server)
+    } catch (error) {
+      // That account is set aside for a while, and a session at a limit waits: the next tick
+      // looks at it again and tries the next account. (Advice is simply given again later.)
+      const message = String((error as Error)?.message ?? error)
+      this.deps.log(`select ${target.key} failed: ${message}`)
+      this.state.health[scopedKey(pane.server, target.key)] = cooled(this.healthOf(target.key, pane.server), this.deps.now(), this.deps.now() + FAILED_SWITCH_SKIP_MS, `could not be selected: ${message}`, true)
+      this.record({ provider: pane.agent, reason, result: 'failed', terminalId: pane.terminalId, ...(from ? { from: from.key } : {}), to: target.key, detail: cut(`${label} could not be selected: ${message}`, 300) })
+      const advice = reason === 'threshold' || reason === 'idle' || reason === 'expiring' || reason === 'switch_back'
+      if (!advice) {
+        // Never forever: as for any hand-off that fails, the wait ends after MAX_HANDOFF_FAILURES
+        // in a row, and the user is told each time.
+        const failures = (this.state.waiting.find((w) => w.terminalId === pane.terminalId)?.failures ?? 0) + 1
+        const again = failures < MAX_HANDOFF_FAILURES
+        if (again) {
+          await this.waitAgain(pane, from, reason, model)
+          const kept = this.state.waiting.find((w) => w.terminalId === pane.terminalId)
+          if (kept) {
+            kept.failures = failures
+            kept.wakeAt = this.deps.now()
+          }
+        } else this.state.waiting = this.state.waiting.filter((w) => w.terminalId !== pane.terminalId)
+        await this.save()
+        await this.deps.notify('Auto Hand-off', `${service}: ${label} could not be selected (${cut(message, 160)}). ${again ? 'Another account is tried next, if one has room.' : 'The session was left where it is. Once an account can be selected again, use Early hand off on it in the Accounts tab of the OAH panel.'}`)
+      } else await this.save()
+      this.publishNow()
+      return `${label} could not be selected.`
+    }
+    handedOver()
+    // As after any move onto an account: advice waits until it has shown it works.
+    this.startProbation(target, config, this.deps.now(), pane.server)
+    view.active[target.provider] = target.key
+    for (const s of view.seats) if (s.provider === target.provider) s.active = s.key === target.key
+    this.noteSelectionChange(target.provider, this.deps.now(), pane.server)
+    const why = explained ?? this.why(reason, from, target, view, { selectionOnly: true })
+    this.record({ provider: pane.agent, reason, result: 'selected', ...(from ? { from: from.key } : {}), to: target.key, why, detail: LEFT_TO_ORCA })
+    await this.save()
+    await this.deps.notify(
+      'Auto Hand-off',
+      `${service}: ${why}. Restarting the running sessions on ${label} is left to Orca: it does so when its setting "When you switch accounts while ${service} is running in terminals" is Always restart, and otherwise they stay where they are.`
+    )
+    this.publishNow()
+    return undefined
+  }
+
   /** Moves the session to `target`. Returns why it was not moved, in a short sentence (for the
    *  panel's *Hand off now*), or undefined once it was handed off. A failed hand-off is said and
    *  noted here, and its reason returned too. */
@@ -2818,9 +3166,13 @@ export class Rotator {
       this.deps.log(`${pane.agent} ${pane.terminalId}: the pane is gone, nothing to hand off`)
       return GONE
     }
+    // "Who restarts terminal sessions: Orca". A hand-off the user asked for by hand (the Accounts
+    // tab, or Hand off now on a session that waits) is theirs to have carried out, so it runs here.
+    const byHand = reason === 'manual' || !!this.state.waiting.find((w) => w.terminalId === pane.terminalId)?.forceAt
+    const toOrca = config.terminalHandoff === 'orca' && !byHand && ORCA_RESTARTS.has(pane.agent)
     // The same session open in a second pane: Orca refuses to resume a session that still runs,
     // so this pane would be closed and nothing started in its place. It is left as it is.
-    if (canResume && (await this.runsElsewhere(pane))) {
+    if (!toOrca && canResume && (await this.runsElsewhere(pane))) {
       this.deps.log(`${pane.agent} ${pane.terminalId}: its session also runs in another pane, not handing it off`)
       return 'The session also runs in another pane, so it was not handed off.'
     }
@@ -2873,6 +3225,9 @@ export class Rotator {
         return jobsWords(jobs)
       }
     }
+    // Past every guard that keeps this session where it is (unsent text, a turn that runs, a job
+    // in its tab, the session on screen): only now is the selection changed for Orca to act on.
+    if (toOrca) return this.leaveToOrca(pane, from, target, reason, view, config, signal?.model, explained)
     // Unsent text that goes with the session: put back in the new pane's input box. A hand-off by
     // hand over text that cannot go along is one the user agreed to (`forceTo`): it is not carried.
     const carry: string | null = box !== null && goes ? box : null
@@ -3720,12 +4075,21 @@ export class Rotator {
     this.deps.log(`typed via orca CLI into ${terminalId}: ${text.slice(0, 40)}`)
   }
 
-  private async handoffPrompt(pane: PaneInfo, lines: string[], signal: Signal | undefined, config: Config): Promise<string> {
+  private async handoffPrompt(
+    pane: PaneInfo,
+    lines: string[],
+    signal: Signal | undefined,
+    config: Config,
+    /** The conversation already read (a chat's, by its session id); not given, the pane's is read. */
+    known?: Conversation | null
+  ): Promise<string> {
     let branch = ''
     let status = ''
     let diff = ''
     // The conversation is read alongside git (each takes up to seconds): the host API has neither.
-    const conversation = this.deps.cli.conversation
+    const conversation = known !== undefined
+      ? Promise.resolve(known)
+      : this.deps.cli.conversation
       ? (pane.server ? this.deps.cli.conversation(pane.terminalId, pane.server) : this.deps.cli.conversation(pane.terminalId)).catch((error) => {
           this.deps.log(`handoff: conversation unavailable: ${String((error as Error)?.message ?? error)}`)
           return null
@@ -3733,7 +4097,10 @@ export class Rotator {
       : Promise.resolve(null)
     try {
       const { workspaces } = await this.deps.host.call('workspace.list')
-      const ws = workspaces.find((w: any) => w.id === pane.workspaceId)
+      // A chat's workspace is Orca's worktree id (`<id>::<path>`), where `workspace.list` may
+      // give the same workspace another id: it is then found by its path.
+      const path = pane.workspaceId.includes('::') ? pane.workspaceId.slice(pane.workspaceId.indexOf('::') + 2) : undefined
+      const ws = workspaces.find((w: any) => w.id === pane.workspaceId) ?? (path ? workspaces.find((w: any) => w.path === path) : undefined)
       if (ws?.branch) branch = ws.branch
       // Remote servers and direct SSH targets have their paths on another machine: never run local `git -C` on them.
       if (ws?.path && !pane.server && !pane.sshHost) {
@@ -3962,6 +4329,9 @@ export class Rotator {
       await this.reselectForLaunches(config)
       await this.sweepIdle(config)
     }
+    // Passive (it lists, and at most says something once), so the panel's chats stay current
+    // while paused too.
+    await this.lookAtChats(config, view).catch((error) => this.deps.log(`look at chats failed: ${String((error as Error)?.message ?? error)}`))
     await this.prunePanes()
     await this.refreshFocus()
     this.publishNow()
@@ -4026,7 +4396,8 @@ export class Rotator {
    * - Switch-back (Custom order): a seat ahead of the selected one is healthy
    *   again.
    * - Auto and Custom order: the selected seat is Low or Out while a session on it is mid-turn, so
-   *   it cannot move yet.
+   *   it cannot move yet, or while a chat is in use: a chat runs each turn on the selected account
+   *   (CHAT_FOLLOWS_SELECTION), so for chats this change is the hand-off, made before the limit.
    * - Smart: another seat has weekly quota that would expire unused.
    * Every such change makes Orca show its own "sessions are still running… Restart" prompt, so it
    * happens at most once per switch cooldown, and the notification says why and that no restart
@@ -4070,7 +4441,12 @@ export class Rotator {
         if (plan.leftLow) this.markLeftLow(plan.leftLow, this.deps.now(), server)
         this.record({ provider, reason: plan.reason, result: 'selected', ...(from ? { from } : {}), to: preferred.key, why: plan.why })
         await this.save()
-        await this.deps.notify('Auto Hand-off', `${PROVIDER_NAME[provider]}: ${plan.why}. Only new sessions start on ${preferred.label}. ${restartNote(config, provider)}`)
+        const chats = await this.chatsInUse(provider, server, this.deps.now(), !plan.leftLow)
+        // Orca does not say which chats are open or stopped, so no number is given.
+        const starts = chats
+          ? `New sessions start on ${preferred.label}, and chats use it from their next message; Orca itself continues a chat that stopped at a limit.`
+          : `Only new sessions start on ${preferred.label}.`
+        await this.deps.notify('Auto Hand-off', `${PROVIDER_NAME[provider]}: ${plan.why}. ${starts} ${restartNote(config, provider)}`)
         this.publishNow()
       })
     }
@@ -4085,6 +4461,16 @@ export class Rotator {
     config: Config,
     now: number
   ): Promise<{ target: Seat; reason: SwapReason; why: string; leftLow?: Seat } | null> {
+    // "Early when away" with the user here reads as At limit (`config()`), so that a session in
+    // front of them is not closed and resumed. Changing the selection for a chat interrupts
+    // nothing (its running turn ends on the old account), so while a chat is in use the whole
+    // plan is made from the settings as chosen, whether the user is here or not: one set of
+    // thresholds for the seat to leave, the seats to avoid and the seat to go back to. With
+    // "At limit" chosen nothing is Low either way.
+    const asSet = config
+    const chosen = this.chosenConfig
+    const forChats = !!chosen && this.userHere(chosen) && (await this.chatsInUse(provider, server, now, false)) > 0
+    if (forChats) config = chosen!
     const chain = buildChain(view.seats, provider, config)
     if (chain.length < 2) return null
     const selected = view.seats.find((s) => s.key === view.active[provider])
@@ -4098,7 +4484,9 @@ export class Rotator {
       const out = assessment.state === 'out'
       // Sessions between turns move by themselves, and take the selection with them. Only while
       // one is in the middle of a turn there (it cannot be moved) is the selection changed alone.
-      if (!(await this.paneCounts(provider, view, server, true))[selected.key]) return null
+      // A chat follows the selection whatever it is doing, so one in use is reason enough too:
+      // changing the selection before the limit is how a chat is handed off.
+      if (!forChats && !(await this.paneCounts(provider, view, server, true))[selected.key] && !(await this.chatsInUse(provider, server, now, out))) return null
       const context = config.strategy === 'smart' ? await this.smartContext(provider, view, server, now) : undefined
       // As for any move that is advice: a seat with known room, or, when the selected one cannot
       // work at all (at 100 %, or cooling down), one without numbers and without strikes.
@@ -4117,8 +4505,9 @@ export class Rotator {
         ...(out ? {} : { leftLow: selected })
       }
     }
-    // Spending expiring quota is an early move: not with At limit, nor while the user is here.
-    if (config.runningSessions !== 'move') return null
+    // Spending expiring quota is an early move: not with At limit, nor while the user is here
+    // (a chat in use does not change that: nothing is about to stop).
+    if (asSet.runningSessions !== 'move') return null
     const target = await this.expiringTarget(selected, provider, view, server, config, now)
     return target ? { target, reason: 'expiring', why: this.explained('expiring', selected, target, view, { selectionOnly: true }) } : null
   }
@@ -5003,6 +5392,7 @@ export class Rotator {
     else if (this.chosenConfig && this.userHere(this.chosenConfig)) snap.userHere = true
     // Custom order: the panel lists each service's accounts in that order, with arrows.
     if (this.mode === 'my-order' && this.lastConfig) snap.order = this.orderOf(view, this.lastConfig)
+    if (this.chatRows && this.chatRows.server === this.server) snap.chats = this.chatRows.rows
     if (this.focused) snap.focused = this.focused
     if (this.server) snap.server = this.server
     if (this.sshHost) snap.sshHost = this.sshHost

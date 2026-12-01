@@ -62,6 +62,10 @@ declare module 'orca' {
     /** *Wait here for reset*: the waiting session stops looking for another account, waits for the
      *  one it ran on to reset and continues there. `message` says until when. */
     'rotator.waitHere': { input: { terminalId: string }; output: { ok: true; message: string } }
+    /** *Open in terminal on next account* on a chat that keeps the account it started on
+     *  (`Snapshot.chats`, `follows: false`): a new session with a summary of the chat is started
+     *  in a terminal on the next account. `message` says what happened. */
+    'rotator.chatToTerminal': { input: { sessionId: string }; output: { ok: true; message: string } }
     /** *Move back* on the newest hand-off in History: the session (in its new pane, `terminalId`)
      *  goes back to the account it left, unless that account is cooling or the session works. */
     /** *Dismiss* on the heads-up for the session on screen (`Snapshot.lowOnScreen`): not shown for

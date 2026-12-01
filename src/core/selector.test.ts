@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { parseAccounts } from './accounts.ts'
-import { activeTerminalsIn, conversationOf, shownTerminalsIn } from './cli.ts'
+import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn } from './cli.ts'
 import { accountList } from '../fixtures'
 import { blindCooldownMs, buildChain, earliestReset, enoughGap, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Config, type Seat, type SeatHealth } from './types.ts'
@@ -411,4 +411,23 @@ test('conversationOf: newest prompts first, harness-injected prompts left out, l
   // No readable transcript: the reply `orca agent list` gives.
   assert.deepEqual(conversationOf({ lastAssistantMessage: ' Done. ' }, null), { prompts: [], reply: 'Done.' })
   assert.equal(conversationOf({ lastAssistantMessage: null }, { entries: [] }), null)
+})
+
+test('chatsOf: only the chats of `orca agent list`, with what the engine reads of each', () => {
+  const listed = {
+    agents: [
+      { orcaSessionId: 'a', kind: 'chat', agent: 'claude', state: 'working', updatedAt: 5, title: 'Fix the parser', hostId: 'local', paneKey: 'structured-agent-session-a:x' },
+      { orcaSessionId: 'b', kind: 'terminal', agent: 'claude', state: 'done', updatedAt: 6 },
+      { orcaSessionId: 'c', kind: 'chat', agent: 'antigravity', updatedAt: 'soon', title: '' },
+      { orcaSessionId: '', kind: 'chat', agent: 'claude', state: 'done' },
+      { orcaSessionId: 'e', kind: 'chat', state: 'done' },
+      null
+    ]
+  }
+  assert.deepEqual(chatsOf(listed), [
+    { sessionId: 'a', agent: 'claude', state: 'working', updatedAt: 5, hostId: 'local', title: 'Fix the parser' },
+    { sessionId: 'c', agent: 'antigravity', state: 'done' }
+  ])
+  assert.deepEqual(chatsOf(null), [])
+  assert.deepEqual(chatsOf({ agents: 'none' }), [])
 })

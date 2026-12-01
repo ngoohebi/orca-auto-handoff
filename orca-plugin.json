@@ -229,6 +229,17 @@
         "description": "Codex and Antigravity: at a limit, or when you hand off by hand, the same session is resumed on the next account by its ID (Orca's, or the one the agent prints when OAH ends it with /exit), and a summary hand-off is used only when that fails. Off: always a new session with a summary."
       },
       {
+        "key": "terminal_handoff",
+        "title": "Advanced: Who restarts terminal sessions",
+        "type": "string",
+        "default": "oah",
+        "enum": [
+          "oah",
+          "orca"
+        ],
+        "description": "oah: OAH closes a terminal session, resumes it on the next account and continues the interrupted work. orca: for Claude and Antigravity OAH only selects the next account and Orca restarts the running sessions, which needs Orca's own setting (When you switch accounts while Claude is running in terminals) to be Always restart; work a limit interrupted is not continued for you. Chats are not affected."
+      },
+      {
         "key": "restore_unsent_text",
         "title": "Advanced: Put unsent text back after a hand-off",
         "type": "boolean",

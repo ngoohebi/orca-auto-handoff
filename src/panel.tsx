@@ -60,7 +60,7 @@ const isBusy = (key: string): boolean => read(busy).includes(key)
 const busyWith = (prefix: string): boolean => read(busy).some((k) => k.startsWith(prefix))
 /** A hand-off, or an answer about a session that would move, is on its way: the other hand-off
  *  controls wait for it, since two at once would race for the same session. */
-const MOVING = /^(switch|now|decline|cancel|keep|stay|back):/
+const MOVING = /^(switch|now|decline|cancel|keep|stay|back|chat):/
 const moving = (): boolean => read(busy).some((k) => MOVING.test(k))
 /** What the last action did. `at` is where it is said: under the setting or switch that was
  *  changed, so it is seen where the change was made; without it, at the top of the panel. */
@@ -984,6 +984,7 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
           {`Automatic hand-off for ${name} is off: limits are not handled.`}
         </Text>
       ) : null}
+      <ChatLines provider={provider} snap={snap} />
       {provider === 'antigravity' && seats.length < 2 ? (
         <Text muted size="xs">
           To add another Antigravity account, save each sign-in in Orca Settings → AI Provider Accounts, then refresh.
@@ -1192,6 +1193,58 @@ function keepTextHandOff(terminalId: string, text: string): Promise<void> {
 /** *Wait here for reset*: the session waits for its own account and continues there. */
 function waitHere(terminalId: string): Promise<void> {
   return act(`stay:${terminalId}`, async () => (await plugin.request('rotator.waitHere', { terminalId })).message)
+}
+
+/** *Open in terminal on next account*: a chat that keeps the account it started on is continued
+ *  in a terminal on the next account, from a summary. The chat itself stays open. */
+function chatToTerminal(sessionId: string): Promise<void> {
+  return act(`chat:${sessionId}`, async () => (await plugin.request('rotator.chatToTerminal', { sessionId }, { timeoutMs: SWITCH_TIMEOUT_MS })).message)
+}
+
+/** The chats of a service in Orca's chat view (`Snapshot.chats`). One that follows the selected
+ *  account needs nothing: they are only counted. One that keeps its account (OpenCode, Devin)
+ *  waits for that account's reset, and can be opened in a terminal on the next account. */
+function ChatLines({ provider, snap }: { provider: Provider; snap: Snapshot }) {
+  const chats = (snap.chats ?? []).filter((c) => c.provider === provider)
+  if (!chats.length) return null
+  const following = chats.filter((c) => c.follows).length
+  const fixed = chats.filter((c) => !c.follows)
+  const several = (snap.seats ?? []).filter((x) => x.provider === provider).length > 1
+  return (
+    <Stack gap="xs">
+      {following ? (
+        <Text size="xs" muted>
+          {`${following === 1 ? '1 chat in use: it runs' : `${following} chats in use: they run`} on the selected account from the next message, and Orca continues one that stopped at a limit.`}
+        </Text>
+      ) : null}
+      {fixed.length ? (
+        <Text size="xs" muted>
+          {`${fixed.length === 1 ? '1 chat keeps' : `${fixed.length} chats keep`} the account ${fixed.length === 1 ? 'it' : 'they'} started on, and ${fixed.length === 1 ? 'waits' : 'wait'} for its reset at a limit.`}
+        </Text>
+      ) : null}
+      {several
+        ? fixed.map((c) => (
+            <SplitRow
+              key={c.sessionId}
+              actions={
+                <SmallAction
+                  label="Open in terminal on next account"
+                  tooltip={
+                    c.state === 'working' || c.state === 'blocked'
+                      ? 'This chat is working: wait until its turn ends.'
+                      : 'Starts a new session in a terminal on the next account, with a summary of this chat. The chat stays open: close it, or cancel its auto-continue, if you go on in the terminal.'
+                  }
+                  disabled={moving() || c.state === 'working' || c.state === 'blocked'}
+                  onPress={() => chatToTerminal(c.sessionId)}
+                />
+              }
+            >
+              <Text size="xs">{c.title ?? 'Untitled chat'}</Text>
+            </SplitRow>
+          ))
+        : null}
+    </Stack>
+  )
 }
 
 /** *Move back*: the newest hand-off's session goes back to the account it left. */

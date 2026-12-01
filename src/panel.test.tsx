@@ -1351,3 +1351,53 @@ test('the heads-up for the session on screen: Hand off is the early hand-off to 
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
+
+test('Chats: those that follow the selected account are counted; one that keeps its account can be opened in a terminal', async () => {
+  const calls: unknown[] = []
+  const opencode: Snapshot['seats'] = [
+    { key: 'opencode:o1', provider: 'opencode', accountId: 'o1', label: 'o1@example.test', active: true, usage: { known: false } },
+    { key: 'opencode:o2', provider: 'opencode', accountId: 'o2', label: 'o2@example.test', active: false, usage: { known: false } }
+  ]
+  const chats: NonNullable<Snapshot['chats']> = [
+    { sessionId: 'a', provider: 'claude', state: 'working', follows: true },
+    { sessionId: 'b', provider: 'claude', state: 'done', follows: true },
+    { sessionId: 'c', provider: 'opencode', state: 'done', follows: false, title: 'Refactor the parser' },
+    { sessionId: 'd', provider: 'opencode', state: 'working', follows: false }
+  ]
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snapshot({ seats: [...snapshot().seats, ...opencode], chats }),
+      'rotator.consoleLine': () => ({ installed: false }),
+      'rotator.chatToTerminal': (input) => {
+        calls.push(input)
+        return { ok: true as const, message: 'Opened in a terminal on o2@example.test. The chat is still open.' }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: /^2 chats in use: they run on the selected account from the next message, and Orca continues one that stopped at a limit\.$/ }))
+  assert.ok(view.find({ text: /^2 chats keep the account they started on, and wait for its reset at a limit\.$/ }))
+  assert.ok(view.find({ text: 'Refactor the parser' }))
+  assert.ok(view.find({ text: 'Untitled chat' }))
+  // One line of each kind: Codex, which has no chats, gets none.
+  assert.equal(view.findAll({ text: /chats? in use/ }).length, 1)
+  assert.equal(view.findAll({ text: /chats? keeps? the account/ }).length, 1)
+  await view.press({ text: 'Open in terminal on next account' })
+  assert.deepEqual(calls, [{ sessionId: 'c' }])
+  assert.ok(view.find({ text: /Opened in a terminal on o2@example\.test/ }))
+  // A chat that is working cannot be opened: with only that one, the button does nothing.
+  await view.post('rotator.changed', snapshot({ seats: [...snapshot().seats, ...opencode], chats: chats.filter((c) => c.sessionId === 'd') }))
+  assert.ok(view.find({ text: /^1 chat keeps the account it started on, and waits for its reset at a limit\.$/ }))
+  assert.ok(view.find({ text: 'Open in terminal on next account' }))
+  await view.press({ text: 'Open in terminal on next account' }).catch(() => undefined)
+  assert.deepEqual(calls, [{ sessionId: 'c' }])
+  // With one account there is nowhere to go: the chat is counted, and no button is offered.
+  await view.post('rotator.changed', snapshot({ seats: [...snapshot().seats, opencode[0]!], chats: chats.filter((c) => c.sessionId === 'c') }))
+  assert.equal(view.find({ text: 'Open in terminal on next account' }), null)
+  // Without chats in the snapshot (an Orca whose CLI cannot list them) nothing is shown.
+  await view.post('rotator.changed', snapshot())
+  assert.equal(view.find({ text: /chats? in use/ }), null)
+  assert.equal(view.find({ text: 'Open in terminal on next account' }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

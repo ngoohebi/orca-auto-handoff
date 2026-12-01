@@ -1,7 +1,7 @@
 // End-to-end through the real worker: Orca events in, host calls and CLI calls out.
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { Rotator, restartNote, type Cli, type Deps } from './core/engine.ts'
+import { Rotator, restartNote, type ChatInfo, type Cli, type Deps } from './core/engine.ts'
 import { classify, draftOf } from './core/adapters.ts'
 import * as fx from './fixtures'
 import { likeOrca, type SettingsFaults } from './fixtures'
@@ -93,6 +93,9 @@ function world(options: {
   accounts?: (list: Record<string, any>) => any
   /** The agent conversation the CLI reports for a pane (`orca agent list` + `read`), by terminal. */
   conversations?: Record<string, { prompts: string[]; reply: string | null }>
+  /** The chats `orca agent list` reports (read on every list, so a test can change it); a throw
+   *  is the listing failing. Without it the CLI cannot list chats. */
+  chats?: ChatInfo[] | (() => ChatInfo[])
   /** What the daemon finds of a Claude session Orca has no id for (session-lookup.ts). */
   claudeResume?: Deps['claudeResume']
   /** What a pane shows once `/exit` is typed into it: its agent ends (Orca lists it no more)
@@ -202,6 +205,12 @@ function world(options: {
     },
     ...(options.conversations ? {
       conversation: async (terminalId: string) => options.conversations![terminalId] ?? null
+    } : {}),
+    ...(options.chats ? {
+      chats: async () => {
+        cliCalls.push('chats')
+        return typeof options.chats === 'function' ? options.chats() : options.chats!
+      }
     } : {}),
     ...(options.claudeTerminals ? {
       claudeTerminals: async () => options.claudeTerminals!.map((terminalId) => ({ terminalId, workspaceId: 'w1' })),
@@ -503,6 +512,194 @@ test('Claude rate limit: select next account, close, resume, send "Continue."', 
   // The same event again changes nothing: t1 is gone.
   await worker.emit('agent.status.changed', statusEvent('t1'))
   assert.equal(w.cliCalls.filter((c) => c.startsWith('select')).length, 1)
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. A Claude limit only selects the next account; nothing is closed, resumed or typed', async () => {
+  const w = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [
+      { terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' },
+      { terminalId: 't3', agent: 'claude', state: 'done', sessionId: 's3' }
+    ],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT, t3: fx.CLAUDE_SESSION_LIMIT },
+    state: { paneSeat: { t1: 'claude:c1', t3: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(w.host.callsOf('agent.launch').length, 0)
+  assert.deepEqual(w.typed, [])
+  let state = stored(w)
+  assert.ok(state.health['claude:c1']?.cooldownUntil! > 1_000_000)
+  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'rate_limit', result: 'selected', from: 'claude:c1', to: 'claude:c2' })
+  // Where the pane runs is Orca's to change now: its account is no longer taken as known.
+  assert.equal(state.paneSeat.t1, undefined)
+  assert.equal(state.waiting.length, 0)
+  assert.match(lastNote(w), /^Claude: one hit a usage limit; new sessions start on two\. Restarting the running sessions on two is left to Orca: it does so when its setting "When you switch accounts while Claude is running in terminals" is Always restart/)
+  // The second session at the same limit finds the account selected: no second select, no second note.
+  const notesBefore = w.host.callsOf('notifications.show').length
+  await worker.emit('agent.status.changed', statusEvent('t3'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.equal(w.host.callsOf('notifications.show').length, notesBefore)
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  state = stored(w)
+  assert.equal(state.paneSeat.t3, undefined)
+  // c2 has room: t3 is taken to have stayed behind on c1, so c2 is not the account set aside.
+  assert.equal(state.health['claude:c2']?.cooldownUntil, undefined, JSON.stringify(state.health))
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. A reading for the new account from before the change does not make a pane that stayed behind count as on it', async () => {
+  const w = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [
+      { terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' },
+      { terminalId: 't3', agent: 'claude', state: 'done', sessionId: 's3' }
+    ],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT, t3: fx.CLAUDE_SESSION_LIMIT },
+    inactiveClaude: { c2: { session: 5, weekly: 5 }, c3: { session: 6, weekly: 6 } },
+    // Once c2 is selected, Orca still gives the active slot's reading from before the change:
+    // it is not trusted for c2, whose remembered reading (5 %) is what is known.
+    accounts: (list) => {
+      if (list.claude.activeAccountId === 'c2') list.rateLimits.claude.updatedAt = 1_000_000 - 60_000
+      return list
+    },
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  // t3, which OAH has no account for, stayed on c1 (Orca did not restart it) and shows its limit.
+  await worker.emit('agent.status.changed', statusEvent('t3'))
+  const state = stored(w)
+  assert.equal(state.health['claude:c2']?.cooldownUntil, undefined, JSON.stringify(state.health))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. Codex, which Orca does not restart, is still handed off by OAH', async () => {
+  const w = world({
+    settings: { terminal_handoff: 'orca', exact_resume: false },
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'cs1', title: 'fix parser' }],
+    tails: { t1: fx.CODEX_USAGE_LIMIT }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select codex system'])
+  assert.equal(w.host.callsOf('agent.launch').length, 1)
+  assert.equal(stored(w).history.at(-1)?.result, 'handoff')
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. An account that cannot be selected is set aside, and the next one is tried at the next tick', async () => {
+  const w = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    inactiveClaude: { c2: { session: 5, weekly: 5 }, c3: { session: 6, weekly: 6 } },
+    state: { paneSeat: { t1: 'claude:c1' } },
+    failSelect: ['c2']
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  let state = stored(w)
+  // Kept where it was, and kept waiting: it is not forgotten at its limit.
+  assert.equal(state.paneSeat.t1, 'claude:c1')
+  assert.match(state.health['claude:c2']?.reason ?? '', /could not be selected/)
+  assert.deepEqual(state.waiting.map((x) => x.terminalId), ['t1'])
+  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'rate_limit', result: 'failed', terminalId: 't1', from: 'claude:c1', to: 'claude:c2' })
+  assert.match(state.history.at(-1)?.detail ?? '', /could not be selected/)
+  // The next tick tries the next account, and that one is selected for Orca to restart on.
+  w.advance(31_000)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w).at(-1), 'select claude c3')
+  state = stored(w)
+  assert.deepEqual(state.waiting, [])
+  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), result: 'selected', to: 'claude:c3', detail: 'restart left to Orca' })
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. When no account can be selected the wait ends after three tries, and each is said', async () => {
+  const w = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    inactiveClaude: { c2: { session: 5, weekly: 5 }, c3: { session: 6, weekly: 6 } },
+    state: { paneSeat: { t1: 'claude:c1' } },
+    failSelect: ['c2', 'c3']
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  for (let i = 0; i < 140; i++) {
+    w.advance(31_000)
+    await w.rotator.tick()
+  }
+  const state = stored(w)
+  const failed = state.history.filter((h) => h.result === 'failed' && /could not be selected/.test(h.detail ?? ''))
+  assert.equal(failed.length, 3, JSON.stringify(state.history.map((h) => [h.result, h.to])))
+  assert.deepEqual(state.waiting, [])
+  const said = bodies(w).filter((b) => /could not be selected/.test(b))
+  assert.equal(said.length, 3)
+  assert.match(said[0]!, /Another account is tried next, if one has room\.$/)
+  assert.match(said[2]!, /The session was left where it is\. Once an account can be selected again, use Early hand off on it in the Accounts tab of the OAH panel\.$/)
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. The session on screen is still held first, and Hand off now is carried out by OAH', async () => {
+  const { w } = onTab({ settings: { terminal_handoff: 'orca' } })
+  const worker = await w.mount()
+  w.advance(301_000)
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  await worker.request('rotator.clearCooldown', { seatKey: 'claude:c9' })
+  w.advance(61_000)
+  await w.rotator.tick()
+  // Held like any session on screen: the selection is not changed under it (Orca would restart it).
+  assert.deepEqual(selects(w), [])
+  assert.ok(w.rotator.snapshot().waiting.some((x) => x.terminalId === 't1'))
+  // Hand off now is the user's own hand-off: closed, resumed and continued by OAH.
+  await worker.request('rotator.handoffNow', { terminalId: 't1' })
+  assert.equal(w.host.callsOf('agent.resume').length, 1)
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  assert.deepEqual(w.rotator.snapshot().waiting, [])
+  assert.equal(stored(w).history.at(-1)?.result, 'resumed')
+  await worker.deactivate()
+})
+
+test('Who restarts terminal sessions: Orca. A pane left to Orca is read as on the selected account, not as left behind', async () => {
+  const w = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    inactiveClaude: { c2: { session: 5, weekly: 5 }, c3: { session: 6, weekly: 6 } },
+    // What Orca reads for c2 once it is the selected account: used up by then.
+    laterClaudeUsage: { session: 100, weekly: 40 },
+    state: {
+      paneSeat: { t1: 'claude:c1' },
+      history: [{ at: 1_000_000 - 3 * MIN, provider: 'claude', reason: 'threshold', result: 'selected', from: 'claude:c1', to: 'claude:c2' }]
+    }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  const cooledAt = stored(w).health['claude:c1']?.cooldownUntil
+  // (An older change onto c2, still fresh, is not gone back to for a guess either.)
+  assert.equal(stored(w).history.filter((h) => h.to === 'claude:c2').length, 2)
+  // Orca restarted it on c2, where it hits a limit a minute later (a new banner): c2 is the
+  // account set aside, and the next one is selected. c1's cooldown is not touched again.
+  w.advance(1 * MIN)
+  w.tails.t1 = [...fx.CLAUDE_SESSION_LIMIT, '⏺ Going on.', ...fx.CLAUDE_SESSION_LIMIT]
+  await worker.emit('agent.status.changed', statusEvent('t1', 'done', 2))
+  const state = stored(w)
+  assert.ok(state.health['claude:c2']?.cooldownUntil, JSON.stringify(state.health))
+  assert.equal(state.health['claude:c1']?.cooldownUntil, cooledAt)
+  assert.deepEqual(selects(w), ['select claude c2', 'select claude c3'])
   await worker.deactivate()
 })
 
@@ -2857,6 +3054,167 @@ test('Auto: a selection-only change needs a session in mid-turn on the selected 
   const worker = await w.mount()
   await w.rotator.tick()
   assert.deepEqual(selects(w), [])
+  await worker.deactivate()
+})
+
+test('Chats: a chat in use is reason enough to change the selection before the limit', async () => {
+  // No terminal session is mid-turn (t1 is between turns), but a Claude chat is working: it
+  // follows the selection, so the selection moves while the account is only Low.
+  const chats: ChatInfo[] = [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
+  const w = calm({ session: 97, weekly: 40 }, { panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1', stateStartedAt: 1_000_000 }], chats: () => chats })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2'])
+  // Only the selection: nothing is closed, resumed or typed (Orca continues the chat itself).
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.deepEqual(w.typed, [])
+  const state = stored(w)
+  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'threshold', result: 'selected', from: 'claude:c1', to: 'claude:c2' })
+  assert.match(lastNote(w), /New sessions start on two@example\.test, and chats use it from their next message; Orca itself continues a chat that stopped at a limit\./)
+  await worker.deactivate()
+})
+
+test('Chats: an idle chat counts for an hour while the account is Low, for a day once it is used up', async () => {
+  const HOUR = 60 * MIN
+  // Last changed 2 h ago, account Low: nobody is using chats, the selection stays.
+  const idle = (ago: number): ChatInfo[] => [{ sessionId: 'chat-1', agent: 'claude', state: 'done', updatedAt: 1_000_000 - ago }]
+  const none = { panes: [] as never[], tails: {}, state: {} }
+  const low = calm({ session: 97, weekly: 40 }, { ...none, chats: () => idle(2 * HOUR) })
+  const lw = await low.mount()
+  await low.rotator.tick()
+  assert.deepEqual(selects(low), [])
+  await lw.deactivate()
+  // Changed 10 minutes ago: in use.
+  const recent = calm({ session: 97, weekly: 40 }, { ...none, chats: () => idle(10 * MIN) })
+  const rw = await recent.mount()
+  await recent.rotator.tick()
+  assert.deepEqual(selects(recent), ['select claude c2'])
+  await rw.deactivate()
+  // Used up: the chat that changed 2 h ago may be one that stopped at the limit.
+  const out = calm({ session: 100, weekly: 40 }, { ...none, chats: () => idle(2 * HOUR) })
+  const ow = await out.mount()
+  await out.rotator.tick()
+  assert.deepEqual(selects(out), ['select claude c2'])
+  assert.match(lastNote(out), /chats use it from their next message/)
+  await ow.deactivate()
+  // Two days ago: left alone even then.
+  const old = calm({ session: 100, weekly: 40 }, { ...none, chats: () => idle(48 * HOUR) })
+  const dw = await old.mount()
+  await old.rotator.tick()
+  assert.deepEqual(selects(old), [])
+  await dw.deactivate()
+})
+
+test('Chats: other services\' chats, chats on other hosts, and a failed listing change nothing', async () => {
+  const none = { panes: [] as never[], tails: {}, state: {} }
+  // A Codex chat says nothing of the Claude account (it moves Codex's own selection, whose
+  // account is used up in this world).
+  const others = calm({ session: 97, weekly: 40 }, { ...none, chats: () => [
+    { sessionId: 'chat-x', agent: 'codex', state: 'working', updatedAt: 1_000_000 },
+    // A Claude chat on an SSH target, and one on a paired server, run on other accounts.
+    { sessionId: 'chat-s', agent: 'claude', state: 'working', updatedAt: 1_000_000, hostId: 'ssh:box' },
+    { sessionId: 'chat-r', agent: 'claude', state: 'working', updatedAt: 1_000_000, hostId: 'runtime:other' }
+  ] })
+  const ow = await others.mount()
+  await others.rotator.tick()
+  assert.deepEqual(selects(others), ['select codex system'])
+  await ow.deactivate()
+  // The listing fails: as if there were no chats, and it is asked again two minutes later only.
+  let fails = true
+  const failing = calm({ session: 97, weekly: 40 }, { ...none, chats: () => {
+    if (fails) throw new Error('orca agent list: runtime_unavailable')
+    return [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
+  } })
+  const fw = await failing.mount()
+  await failing.rotator.tick()
+  assert.deepEqual(selects(failing), [])
+  fails = false
+  failing.advance(1 * MIN)
+  await failing.rotator.tick()
+  assert.deepEqual(selects(failing), [])
+  assert.equal(failing.cliCalls.filter((c) => c === 'chats').length, 1)
+  failing.advance(1 * MIN + 1000)
+  await failing.rotator.tick()
+  assert.deepEqual(selects(failing), ['select claude c2'])
+  await fw.deactivate()
+})
+
+test('Chats: a chat left on a question is in use only while it is recent; the listing is kept for 20 s', async () => {
+  const HOUR = 60 * MIN
+  const none = { panes: [] as never[], tails: {}, state: {} }
+  for (const state of ['waiting', 'blocked']) {
+    const stale = calm({ session: 97, weekly: 40 }, { ...none, chats: () => [{ sessionId: 'chat-1', agent: 'claude', state, updatedAt: 1_000_000 - 2 * HOUR }] })
+    const sw = await stale.mount()
+    await stale.rotator.tick()
+    assert.deepEqual(selects(stale), [], state)
+    // Twice within 20 s: one listing.
+    stale.advance(10_000)
+    await stale.rotator.tick()
+    assert.equal(stale.cliCalls.filter((c) => c === 'chats').length, 1, state)
+    stale.advance(15_000)
+    await stale.rotator.tick()
+    assert.equal(stale.cliCalls.filter((c) => c === 'chats').length, 2, state)
+    await sw.deactivate()
+  }
+  const fresh = calm({ session: 97, weekly: 40 }, { ...none, chats: () => [{ sessionId: 'chat-1', agent: 'claude', state: 'waiting', updatedAt: 1_000_000 - 5 * MIN }] })
+  const fw = await fresh.mount()
+  await fresh.rotator.tick()
+  assert.deepEqual(selects(fresh), ['select claude c2'])
+  await fw.deactivate()
+})
+
+test('Chats: Early when away changes the selection for a chat while you are here too; At limit waits for the limit', async () => {
+  const none = { panes: [] as never[], tails: {}, state: {} }
+  const working = (): ChatInfo[] => [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
+  // Here, and no chat: Low is not looked at (as for sessions in panes).
+  const alone = calm({ session: 97, weekly: 40 }, { ...none, settings: { away_minutes: 10 }, chats: () => [] })
+  const aw = await alone.mount()
+  alone.rotator.notePresence()
+  await alone.rotator.tick()
+  assert.equal(alone.rotator.snapshot().userHere, true)
+  assert.deepEqual(selects(alone), [])
+  await aw.deactivate()
+  // Here, with a chat in use: the selection moves before the limit.
+  const here = calm({ session: 97, weekly: 40 }, { ...none, settings: { away_minutes: 10 }, chats: working })
+  const hw = await here.mount()
+  here.rotator.notePresence()
+  await here.rotator.tick()
+  assert.equal(here.rotator.snapshot().userHere, true)
+  assert.deepEqual(selects(here), ['select claude c2'])
+  assert.match(lastNote(here), /chats use it from their next message/)
+  await hw.deactivate()
+  // At limit: not at 97 %, only once the account is used up.
+  const usage = { session: 97, weekly: 40 }
+  const limit = calm(usage, { ...none, settings: { timing: 'at-limit' }, chats: working })
+  const lw = await limit.mount()
+  await limit.rotator.tick()
+  assert.deepEqual(selects(limit), [])
+  usage.session = 100
+  limit.advance(6 * MIN)
+  await limit.rotator.tick()
+  assert.deepEqual(selects(limit), ['select claude c2'])
+  await lw.deactivate()
+})
+
+test('Chats: the selection still changes at most once per cooldown', async () => {
+  const later = { session: 5, weekly: 5 }
+  const w = calm({ session: 97, weekly: 40 }, {
+    panes: [], tails: {}, state: {},
+    laterClaudeUsage: later,
+    inactiveClaude: { c2: { session: 5, weekly: 5 }, c3: { session: 6, weekly: 6 } },
+    chats: () => [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2'])
+  later.session = 98
+  w.advance(1 * MIN + 1000)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2'])
+  w.advance(5 * MIN)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2', 'select claude c3'])
   await worker.deactivate()
 })
 
@@ -8376,6 +8734,196 @@ test('OpenCode summary hand-off also verifies readiness and sends a dropped prom
   assert.match(typed[0]!.text, /^\u001b\[200~Continue work from a coding session that OpenCode was running in this workspace on another account\./)
   assert.equal(typed[1]!.text, '\r')
   assert.deepEqual(events, ['select:oc-2', 'launch:opencode', 'type:t2', 'type:t2', 'close:t1'])
+  await worker.deactivate()
+})
+
+/** OpenCode with two accounts, no panes, and the chats `orca agent list` reports. */
+function openCodeChats(options: { chats: () => ChatInfo[]; /** oc-1 is set aside (a limit) until then. */ coolingUntil?: number; conversation?: Record<string, { prompts: string[]; reply: string | null }>; launchFails?: boolean | (() => boolean) }) {
+  let active = 'oc-1'
+  let clock = 1_000_000
+  const events: string[] = []
+  const typed: { terminalId: string; text: string }[] = []
+  const panes: any[] = []
+  const accounts = () => {
+    const base = fx.accountList() as Record<string, any>
+    base.opencode = {
+      accounts: [
+        { id: 'oc-1', email: 'oc1@example.test', label: 'oc1@example.test' },
+        { id: 'oc-2', email: 'oc2@example.test', label: 'oc2@example.test' }
+      ],
+      activeAccountId: active
+    }
+    return base
+  }
+  const cli: Cli = {
+    async listAccounts() { return accounts() },
+    async select(_provider, id) { active = id; events.push(`select:${id}`) },
+    async closeTerminal(id) { events.push(`close-cli:${id}`) },
+    async sendText(id, text) { typed.push({ terminalId: id, text }) },
+    async git() { return '' },
+    async activeTerminals() { return panes.map((p) => p.terminalId) },
+    async visibleTerminals() { return panes.map((p) => p.terminalId) },
+    async draft() { return '' },
+    async chats() { return options.chats() },
+    async chatConversation(sessionId) { events.push(`read:${sessionId}`); return options.conversation?.[sessionId] ?? null }
+  }
+  let launchedPrompt = ''
+  const health = options.coolingUntil ? { 'opencode:oc-1': { cooldownUntil: options.coolingUntil, reason: 'usage limit', resetKnown: true } } : {}
+  const host = mockHost({
+    settings: {},
+    storage: { 'migrated-manual': true as never, state: { paused: false, health, paneSeat: {}, seen: {}, apiRetries: {}, modelStep: {}, waiting: [], history: [] } as never },
+    results: {
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
+      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
+      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
+      'terminal.read': () => ({ lines: [launchedPrompt.split('\n')[0]!, '❯ '], truncated: false }),
+      'agent.launch': ({ agent, workspaceId, prompt }: { agent: string; workspaceId: string; prompt: string }) => {
+        if (typeof options.launchFails === 'function' ? options.launchFails() : options.launchFails) throw new Error('agent_not_installed')
+        events.push(`launch:${agent}:${workspaceId}`)
+        launchedPrompt = prompt
+        panes.push({ terminalId: 't9', agent: 'opencode', state: 'working' })
+        return { terminalId: 't9' }
+      },
+      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => { typed.push({ terminalId, text }); return { accepted: true } },
+      'terminal.close': ({ terminalId }: { terminalId: string }) => { events.push(`close:${terminalId}`); return { closed: true } },
+      'terminal.focus': { ok: true },
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+  let rotator!: Rotator
+  const mount = () =>
+    mountWorker(
+      { default: async (orca: OrcaWorkerApi) => { rotator = await activateWith(likeOrca(orca), { cli, now: () => clock, sleep: async () => undefined }, { tick: false }) } },
+      { host }
+    )
+  return { host, events, typed, mount, prompt: () => launchedPrompt, get rotator() { return rotator }, advance(ms: number) { clock += ms } }
+}
+
+test('Chats that keep their account: shown in the panel, and said once when the account is used up', async () => {
+  const chats = (): ChatInfo[] => [
+    { sessionId: 'oc-chat', agent: 'opencode', state: 'done', updatedAt: 1_000_000 - 5 * MIN, title: 'Refactor the parser', workspaceId: 'w1' },
+    { sessionId: 'cl-chat', agent: 'claude', state: 'working', updatedAt: 1_000_000, workspaceId: 'w1' },
+    { sessionId: 'old', agent: 'opencode', state: 'done', updatedAt: 1_000_000 - 48 * 60 * MIN, workspaceId: 'w1' }
+  ]
+  const said = (w: { host: { callsOf(m: string): unknown[] } }) => bodies(w).filter((b) => /^OpenCode: oc1 is used up\. A OpenCode chat keeps the account it started on/.test(b))
+  // With room: the chats are shown, and nothing is said.
+  const calmWorld = openCodeChats({ chats })
+  const cw = await calmWorld.mount()
+  await calmWorld.rotator.tick()
+  assert.deepEqual(calmWorld.rotator.snapshot().chats, [
+    { sessionId: 'cl-chat', provider: 'claude', state: 'working', follows: true, updatedAt: 1_000_000 },
+    { sessionId: 'oc-chat', provider: 'opencode', state: 'done', follows: false, title: 'Refactor the parser', updatedAt: 1_000_000 - 5 * MIN }
+  ])
+  assert.equal(said(calmWorld).length, 0)
+  await cw.deactivate()
+  // The account is set aside at a limit: said once, however many ticks follow, and the selection
+  // is not changed for the chat (it would not follow).
+  const w = openCodeChats({ chats, coolingUntil: 1_000_000 + 30 * MIN })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  w.advance(2 * MIN)
+  await w.rotator.tick()
+  w.advance(2 * MIN)
+  await w.rotator.tick()
+  assert.equal(said(w).length, 1, bodies(w).join(' | '))
+  assert.match(said(w)[0]!, /To go on now, use Open in terminal on next account in the OAH panel\./)
+  assert.deepEqual(w.events.filter((e: string) => e.startsWith('select')), [])
+  await worker.deactivate()
+  // No chat of that service in use: nothing to say.
+  const none = openCodeChats({ chats: () => chats().filter((c) => c.agent !== 'opencode' || c.sessionId === 'old'), coolingUntil: 1_000_000 + 30 * MIN })
+  const nw = await none.mount()
+  await none.rotator.tick()
+  assert.equal(said(none).length, 0)
+  await nw.deactivate()
+})
+
+test('Open in terminal on next account: the next account is selected and a new session starts from a summary of the chat', async () => {
+  const chats: ChatInfo[] = [
+    { sessionId: 'oc-chat', agent: 'opencode', state: 'done', updatedAt: 1_000_000, title: 'Refactor the parser', workspaceId: 'w1' },
+    { sessionId: 'busy', agent: 'opencode', state: 'working', updatedAt: 1_000_000, workspaceId: 'w1' },
+    { sessionId: 'nowhere', agent: 'opencode', state: 'done', updatedAt: 1_000_000 },
+    { sessionId: 'cl-chat', agent: 'claude', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' }
+  ]
+  const w = openCodeChats({ chats: () => chats, coolingUntil: 1_000_000 + 30 * MIN, conversation: { 'oc-chat': { prompts: ['Split the parser into two files'], reply: 'Moved the lexer out; tests next.' } } })
+  const worker = await w.mount()
+  // Refused, each with its reason, and nothing started.
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'gone' })).message, /no longer open/)
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'busy' })).message, /is working/)
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'nowhere' })).message, /which workspace/)
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'cl-chat' })).message, /uses the selected account by itself/)
+  assert.deepEqual(w.events, [])
+  const res = await worker.request('rotator.chatToTerminal', { sessionId: 'oc-chat' })
+  assert.match(res.message, /^Opened in a terminal on oc2\. The chat is still open, and Orca may continue it when its account resets/)
+  assert.deepEqual(w.events, ['read:oc-chat', 'select:oc-2', 'launch:opencode:w1'])
+  assert.match(w.prompt(), /^Continue work from a coding session that OpenCode was running in this workspace on another account\./)
+  assert.match(w.prompt(), /Session: Refactor the parser\nBranch: main/)
+  assert.match(w.prompt(), /Last user prompt:\n```text\nSplit the parser into two files/)
+  assert.match(w.prompt(), /Last assistant update:\n```text\nMoved the lexer out; tests next\./)
+  const state = w.host.data().storage.state as RotatorState
+  assert.equal(state.paneSeat.t9, 'opencode:oc-2')
+  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), provider: 'opencode', reason: 'manual', result: 'handoff', terminalId: 't9', from: 'opencode:oc-1', to: 'opencode:oc-2', detail: 'from the chat "Refactor the parser"' })
+  // The chat itself is never closed or typed into.
+  assert.equal(w.events.some((e: string) => e.startsWith('close')), false)
+  await worker.deactivate()
+})
+
+test('Open in terminal on next account: a launch that fails is said with the account that is now selected, and kept in History', async () => {
+  const w = openCodeChats({ launchFails: true, coolingUntil: 1_000_000 + 30 * MIN, chats: () => [{ sessionId: 'oc-chat', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' }] })
+  const worker = await w.mount()
+  const res = await worker.request('rotator.chatToTerminal', { sessionId: 'oc-chat' })
+  assert.match(res.message, /^Could not open the chat in a terminal: .*agent_not_installed.*\. New sessions now start on oc2\.$/)
+  const state = w.host.data().storage.state as RotatorState
+  assert.equal(state.history.some((h) => h.result === 'handoff'), false)
+  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), provider: 'opencode', reason: 'manual', result: 'failed', from: 'opencode:oc-1', to: 'opencode:oc-2' })
+  assert.match(state.history.at(-1)?.detail ?? '', /the chat could not be opened in a terminal/)
+  await worker.deactivate()
+})
+
+test('Open in terminal on next account: an account without numbers counts as the used-up one; a chat on a permission question is left', async () => {
+  const chats: ChatInfo[] = [
+    { sessionId: 'oc-chat', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'id-of-w1::/repo' },
+    { sessionId: 'asking', agent: 'opencode', state: 'blocked', updatedAt: 1_000_000, workspaceId: 'w1' }
+  ]
+  const w = openCodeChats({ chats: () => chats })
+  const worker = await w.mount()
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'asking' })).message, /is working/)
+  const res = await worker.request('rotator.chatToTerminal', { sessionId: 'oc-chat' })
+  // Orca reports no usage for OpenCode, and nothing is set aside: the selected account is not
+  // known to have room, so the session starts on the next one, as the button says.
+  assert.match(res.message, /^Opened in a terminal on oc2\./)
+  // The workspace Orca lists under another id is found by its path.
+  assert.deepEqual(w.events, ['read:oc-chat', 'select:oc-2', 'launch:opencode:id-of-w1::/repo'])
+  assert.match(w.prompt(), /Branch: main/)
+  const state = w.host.data().storage.state as RotatorState
+  assert.equal(state.paneSeat.t9, 'opencode:oc-2')
+  assert.equal(state.history.at(-1)?.from, 'opencode:oc-1')
+  await worker.deactivate()
+})
+
+test('Open in terminal on next account: a second press stays on the account the first one moved to; with no other account free it starts on the selected one', async () => {
+  const chats: ChatInfo[] = [
+    { sessionId: 'a', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' },
+    { sessionId: 'b', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' }
+  ]
+  // oc-1 is set aside: the first press moves on to oc-2, the second starts there too (it does
+  // not go round to the next account, nor back to oc-1).
+  const w = openCodeChats({ chats: () => chats, coolingUntil: 1_000_000 + 30 * MIN })
+  const worker = await w.mount()
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'a' })).message, /^Opened in a terminal on oc2\./)
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'b' })).message, /^Opened in a terminal on oc2\./)
+  assert.deepEqual(w.events.filter((e: string) => e.startsWith('select')), ['select:oc-2'])
+  await worker.deactivate()
+})
+
+test('Open in terminal on next account: after a launch that failed on the next account, a second press starts there, not on a third', async () => {
+  let fails = true
+  const w = openCodeChats({ launchFails: () => fails, chats: () => [{ sessionId: 'a', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' }] })
+  const worker = await w.mount()
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'a' })).message, /New sessions now start on oc2\.$/)
+  fails = false
+  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'a' })).message, /^Opened in a terminal on oc2\./)
+  assert.deepEqual(w.events.filter((e: string) => e.startsWith('select')), ['select:oc-2'])
   await worker.deactivate()
 })
 
