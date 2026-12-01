@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { parseAccounts } from './accounts.ts'
-import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn } from './cli.ts'
+import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn, terminalAgentsOf } from './cli.ts'
 import { accountList } from '../fixtures'
 import { blindCooldownMs, buildChain, earliestReset, enoughGap, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Config, type Seat, type SeatHealth } from './types.ts'
@@ -430,4 +430,21 @@ test('chatsOf: only the chats of `orca agent list`, with what the engine reads o
   ])
   assert.deepEqual(chatsOf(null), [])
   assert.deepEqual(chatsOf({ agents: 'none' }), [])
+})
+
+test('terminalAgentsOf: only the agents in terminals of `orca agent list`, with their state and host', () => {
+  const listed = {
+    agents: [
+      { orcaSessionId: 'a', kind: 'chat', agent: 'claude', state: 'working', hostId: 'local' },
+      { orcaSessionId: 'b', kind: 'terminal', agent: 'claude', state: 'working', hostId: 'local' },
+      { orcaSessionId: 'c', kind: 'terminal', agent: 'codex' },
+      { orcaSessionId: 'd', kind: 'terminal', state: 'done' },
+      null
+    ]
+  }
+  assert.deepEqual(terminalAgentsOf(listed), [
+    { agent: 'claude', state: 'working', hostId: 'local' },
+    { agent: 'codex', state: 'done' }
+  ])
+  assert.deepEqual(terminalAgentsOf(null), [])
 })

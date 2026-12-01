@@ -321,6 +321,10 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       const listed = await orcaJson(resolveOrcaCli(await getPath()), ['agent', 'list', ...envArgs(server)], 8_000)
       return chatsOf(listed)
     },
+    async terminalAgents(server?: string) {
+      const listed = await orcaJson(resolveOrcaCli(await getPath()), ['agent', 'list', ...envArgs(server)], 8_000)
+      return terminalAgentsOf(listed)
+    },
     async chatConversation(sessionId: string, server?: string) {
       const read = await orcaJson(resolveOrcaCli(await getPath()), ['agent', 'read', sessionId, '--limit', '40', ...envArgs(server)], 8_000)
       return conversationOf({}, read)
@@ -405,6 +409,16 @@ export function chatsOf(listed: any): ChatInfo[] {
       ...(typeof r.worktreeId === 'string' && r.worktreeId ? { workspaceId: r.worktreeId } : {}),
       ...(typeof r.title === 'string' && r.title ? { title: r.title } : {})
     }))
+}
+
+/** The agents in terminals in `orca agent list --json` (`kind: "terminal"`), with the state Orca
+ *  last knew for each. Unlike the host API's `agents.list`, the kind tells them from chats
+ *  whether or not Orca can name their terminal. */
+export function terminalAgentsOf(listed: any): { agent: string; state: string; hostId?: string }[] {
+  const rows: any[] = Array.isArray(listed?.agents) ? listed.agents : []
+  return rows
+    .filter((r) => r?.kind === 'terminal' && typeof r.agent === 'string' && r.agent)
+    .map((r) => ({ agent: r.agent as string, state: typeof r.state === 'string' ? r.state : 'done', ...(typeof r.hostId === 'string' && r.hostId ? { hostId: r.hostId } : {}) }))
 }
 
 /** An agent's newest user prompts (newest first, at most 5) and last assistant reply, from `orca

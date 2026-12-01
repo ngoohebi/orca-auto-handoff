@@ -91,6 +91,10 @@ export type Cli = {
   /** The chats open in Orca's chat view (`orca agent list`, `kind: "chat"`). The host API lists
    *  agents in terminal panes only, so this is the one way the plugin sees a chat. */
   chats?(server?: string): Promise<ChatInfo[]>
+  /** The agents in terminals (`orca agent list`, `kind: "terminal"`) with their last known state:
+   *  the host API's `agents.list` gives a chat, and a terminal agent Orca cannot name the
+   *  terminal of, as the same kind of row, and only this listing tells them apart. */
+  terminalAgents?(server?: string): Promise<{ agent: string; state: string; hostId?: string }[]>
   /** A chat's own conversation by its Orca session id (`orca agent read`), as `conversation`. */
   chatConversation?(sessionId: string, server?: string): Promise<Conversation | null>
   /** Resolves a workspace's host (`runtime:<env>` or `local`) from the desktop's paired-server
@@ -4509,6 +4513,15 @@ export class Rotator {
           if (!row?.terminalId || row.terminalId === except?.terminalId || providerOf(row.agent) !== provider) continue
           if (row.state !== 'waiting' && row.state !== 'done') return true
         }
+      }
+      // A session in a terminal Orca does not name (started in the background and never shown)
+      // has no terminal in that listing. The CLI's listing says which agents are in terminals:
+      // one of them at work counts too. (The pane this is asked for is between turns, so it is
+      // not among them.)
+      const list = this.deps.cli.terminalAgents
+      if (list) {
+        const rows = await list.call(this.deps.cli, server)
+        if (rows.some((r) => providerOf(r.agent) === provider && !parseSshTarget(r.hostId) && (parseServer(r.hostId) ?? server) === server && r.state !== 'waiting' && r.state !== 'done')) return true
       }
       return false
     } catch {

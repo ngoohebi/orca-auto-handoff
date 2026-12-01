@@ -96,6 +96,8 @@ function world(options: {
   /** The chats `orca agent list` reports (read on every list, so a test can change it); a throw
    *  is the listing failing. Without it the CLI cannot list chats. */
   chats?: ChatInfo[] | (() => ChatInfo[])
+  /** The agents in terminals `orca agent list` reports (`kind: "terminal"`), read on every list. */
+  terminalAgents?: () => { agent: string; state: string; hostId?: string }[]
   /** What the daemon finds of a Claude session Orca has no id for (session-lookup.ts). */
   claudeResume?: Deps['claudeResume']
   /** What a pane shows once `/exit` is typed into it: its agent ends (Orca lists it no more)
@@ -212,6 +214,7 @@ function world(options: {
         return typeof options.chats === 'function' ? options.chats() : options.chats!
       }
     } : {}),
+    ...(options.terminalAgents ? { terminalAgents: async () => options.terminalAgents!() } : {}),
     ...(options.claudeTerminals ? {
       claudeTerminals: async () => options.claudeTerminals!.map((terminalId) => ({ terminalId, workspaceId: 'w1' })),
       terminalScreen: async (terminalId: string) => ({ lines: options.tails[terminalId] ?? [], truncated: false })
@@ -750,6 +753,27 @@ test('Who restarts terminal sessions: Orca. A used-up account with a chat in use
   assert.deepEqual(selects(chatRow), ['select claude c2'])
   assert.equal(held(chatRow).length, 0)
   await cw.deactivate()
+  // A session in a terminal Orca does not name (started in the background, never shown) has a
+  // row without a terminal too. The CLI's listing says it is in a terminal: it holds the change.
+  let background = 'working'
+  const unnamed = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: null as never, agent: 'claude', state: 'working', sessionId: 's9' }],
+    tails: {},
+    claudeUsage: { session: 100, weekly: 40 },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    terminalAgents: () => [{ agent: 'claude', state: background, hostId: 'local' }, { agent: 'codex', state: 'working', hostId: 'local' }, { agent: 'claude', state: 'working', hostId: 'ssh:box' }],
+    chats
+  })
+  const uw = await unnamed.mount()
+  await unnamed.rotator.tick()
+  assert.deepEqual(selects(unnamed), [])
+  assert.equal(held(unnamed).length, 1)
+  background = 'done'
+  unnamed.advance(31_000)
+  await unnamed.rotator.tick()
+  assert.deepEqual(selects(unnamed), ['select claude c2'])
+  await uw.deactivate()
   // Custom order, where the plan is the way back to an earlier account: the hold is said too.
   const ordered = world({
     settings: { terminal_handoff: 'orca', pick: 'my-order', chain: 'claude:c2, claude:c1' },
