@@ -430,7 +430,7 @@ export async function activateWith(
   orca.events.on('workspace.changed', async () => {
     // The panel's Status line switch is per workspace: tell it the state of the one in focus now.
     await tellConsoleLine()
-    if (await rotator.refreshFocus()) rotator.publishNow()
+    if (await rotator.refreshFocus({ focusPoll: true })) rotator.publishNow()
   })
 
   orca.hooks.on('agent.launch.before', (event) => {
@@ -570,7 +570,7 @@ export async function activateWith(
     return { message }
   })
   orca.panels.handle('rotator.focus', async () => {
-    if (await rotator.refreshFocus()) rotator.publishNow()
+    if (await rotator.refreshFocus({ focusPoll: true })) rotator.publishNow()
     return rotator.focused ? { focused: rotator.focused } : {}
   })
   orca.panels.handle('rotator.cancelWaiting', async ({ terminalId }) => {

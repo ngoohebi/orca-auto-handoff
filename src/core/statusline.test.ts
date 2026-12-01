@@ -95,7 +95,7 @@ test('status file: accounts in the order the panel shows them, not the order Orc
     .split('\n')
     .filter((l) => l.startsWith('seat\t'))
     .map((l) => l.split('\t')[2])
-  assert.deepEqual(ids, ['active', 'fresh', 'low', 'unknown', 'limited', 'drained'])
+  assert.deepEqual(ids, ['fresh', 'active', 'low', 'unknown', 'limited', 'drained'])
 })
 
 test('status file: the account in use is listed first and marked, as the panel does', () => {

@@ -259,6 +259,53 @@ test('OahDaemon routes host.call requests to a registered Orca plugin bridge', a
   }
 })
 
+test('OahDaemon falls back to the previous bridge when a temporary second bridge disconnects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oah-bridge-fallback-'))
+  const daemon = new OahDaemon({
+    home: dir,
+    cli: fakeCli(),
+    files: memoryFiles('/home/test'),
+    background: false
+  })
+  try {
+    await daemon.start()
+    const client = new OahClient(dir, daemon.sockPath)
+
+    const connectMock = async (tag: string) => {
+      const sock = createConnection(daemon.sockPath)
+      sock.setEncoding('utf8')
+      const parse = createLineParser((msg: WireMessage) => {
+        if (msg.type === 'req' && msg.method === 'host.call') {
+          const p = msg.params as { method: string }
+          sock.write(encodeMessage({ type: 'res', id: msg.id, ok: true, result: { from: tag, method: p.method } }))
+        }
+      })
+      sock.on('data', (c) => parse(c.toString('utf8')))
+      await new Promise<void>((resolve) => sock.on('connect', () => resolve()))
+      sock.write(encodeMessage({ type: 'req', id: `reg-${tag}`, method: 'bridge.register', params: {} }))
+      await new Promise((r) => setTimeout(r, 40))
+      return sock
+    }
+
+    const first = await connectMock('primary')
+    const second = await connectMock('temp')
+
+    assert.deepEqual(await daemon.transport.call('agents.list'), { from: 'temp', method: 'agents.list' })
+
+    second.destroy()
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal((await client.ping())?.bridgeConnected, true)
+    assert.deepEqual(await daemon.transport.call('agents.list'), { from: 'primary', method: 'agents.list' })
+
+    first.destroy()
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal((await client.ping())?.bridgeConnected, false)
+  } finally {
+    await daemon.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('accounts a direct check can serve are turned on automatically and checked in the same read', async () => {
   const cli = fakeCli({
     codex: { activeAccountId: 'c1', accounts: [{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }] },
@@ -458,4 +505,42 @@ test('an account read that fails is not taken for a fresh one: the next read ask
   await rotator.accounts()
   assert.equal(asked, before + 1)
   assert.equal(rotator.snapshot().error, undefined)
+})
+
+test('OrcaTransport agents.list without a bridge: no workspace lists every one, chats are left out, and a missing time is now', async () => {
+  const { writeFileSync, readFileSync, chmodSync } = await import('node:fs')
+  const { OrcaTransport } = await import('./orca-transport.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'oah-transport-'))
+  try {
+    // A stand-in `orca` that records its arguments and answers like the real CLI.
+    const cli = join(dir, 'orca')
+    const calls = join(dir, 'calls.txt')
+    writeFileSync(
+      cli,
+      `#!/bin/sh
+echo "$@" >> '${calls}'
+case "$1 $2" in
+  "agent list") echo '{"ok":true,"result":{"agents":[{"kind":"terminal","agent":"claude","state":"working","paneKey":"tab1:leaf1","orcaSessionId":"s1"},{"kind":"chat","agent":"claude","state":"working","paneKey":"structured-agent-session-x:y","updatedAt":5}]}}' ;;
+  "terminal list") echo '{"ok":true,"result":{"terminals":[{"handle":"term_1","tabId":"tab1","leafId":"leaf1"}]}}' ;;
+  *) echo '{"ok":true,"result":{}}' ;;
+esac
+`
+    )
+    chmodSync(cli, 0o755)
+    const transport = new OrcaTransport(() => cli, () => undefined)
+    const before = Date.now()
+    const { agents } = await transport.call('agents.list')
+    // (`--worktree active` would go by the daemon's own folder and never match.)
+    const lines = readFileSync(calls, 'utf8').trim().split('\n')
+    assert.ok(lines.every((l) => !l.includes('--worktree')), lines.join(' | '))
+    assert.equal(agents.length, 1)
+    assert.equal(agents[0].terminalId, 'term_1')
+    assert.ok(agents[0].stateStartedAt >= before, String(agents[0].stateStartedAt))
+    // With a workspace, both listings are scoped to it.
+    await transport.call('agents.list', { workspaceId: 'w1' })
+    const scoped = readFileSync(calls, 'utf8').trim().split('\n').slice(lines.length)
+    assert.ok(scoped.length === 2 && scoped.every((l) => l.includes('--worktree id:w1')), scoped.join(' | '))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

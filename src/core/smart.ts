@@ -248,9 +248,9 @@ export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'model
  * 1. how much is known (A: numbers; B+: presumed reset; B: nothing, fewest strikes first);
  * 2. a projected runway of at least three horizons;
  * 3. the user's own order, if set;
- * 4. weekly quota that would expire unused;
- * 5. the sooner weekly reset;
- * 6. more headroom;
+ * 4. weekly quota that would expire unused (the sooner weekly reset first among those);
+ * 5. more headroom (the most available account);
+ * 6. the sooner weekly reset;
  * 7. sustainable whole-window pace (no nested overrun, or gentler projected overrun);
  * then the next account after the current one.
  */
@@ -261,8 +261,9 @@ export function rank(candidates: readonly Candidate[], config: Config): Candidat
     lastsLongEnough(c, config) ? 0 : 1,
     c.chainIndex,
     c.expiring ? 0 : 1,
-    weeklyResetOf(c.seat),
+    c.expiring ? weeklyResetOf(c.seat) : 0,
     -headroom(c.seat, config),
+    weeklyResetOf(c.seat),
     c.assessment.nestedOverrun ? Math.round(c.assessment.nestedOverrun.projectedPercent) : 0,
     c.turn
   ]

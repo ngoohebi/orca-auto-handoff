@@ -222,6 +222,24 @@ test('activeTerminalsIn picks the active leaf of each workspace\u2019s active ta
   // is not "nothing is shown", so the engine is not told that.
   assert.deepEqual(shownTerminalsIn(result), ['term_c', 'term_d'])
   assert.deepEqual(shownTerminalsIn({ terminals: [], visualLayouts: [] }), [])
+  // Zero terminals everywhere (e.g. chat-only Orca): omitting visualLayouts still means nothing shown.
+  assert.deepEqual(shownTerminalsIn({ terminals: [] }), [])
+  // When activeTabId names a non-terminal tab (chat, browser, editor), do not fall back to tabs[0].
+  assert.deepEqual(
+    activeTerminalsIn({
+      visualLayouts: [
+        {
+          worktreeId: 'w1',
+          root: {
+            type: 'group',
+            activeTabId: 'structured-agent-session-123',
+            tabs: [{ tabId: 'term-tab-1', activeLeafId: 'l1', panes: { type: 'terminal', handle: 'term_a', leafId: 'l1', active: true } }]
+          }
+        }
+      ]
+    }),
+    []
+  )
   assert.throws(() => shownTerminalsIn({ terminals: [{ handle: 'term_c' }] }), /no layouts/)
   assert.throws(() => shownTerminalsIn(undefined), /no layouts/)
 })

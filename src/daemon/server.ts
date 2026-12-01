@@ -101,7 +101,8 @@ export class OahDaemon {
   private clients = new Set<Socket>()
   private subscribers = new Set<Socket>()
   private bridgeSocket: Socket | null = null
-  private bridgePending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+  private bridgeSockets: Socket[] = []
+  private bridgePending = new Map<string, { socket: Socket; resolve: (v: unknown) => void; reject: (e: Error) => void }>()
   private bridgeSeq = 0
   private tickTimer: ReturnType<typeof setTimeout> | null = null
   private liveWatchers: FSWatcher[] = []
@@ -414,9 +415,18 @@ export class OahDaemon {
 
   private clearBridge(reason: Error): void {
     this.bridgeSocket = null
+    this.bridgeSockets = []
     this.transport.setBridge(null)
     for (const pending of this.bridgePending.values()) pending.reject(reason)
     this.bridgePending.clear()
+  }
+
+  private rejectBridgeCalls(socket: Socket, reason: Error): void {
+    for (const [id, pending] of this.bridgePending) {
+      if (pending.socket !== socket) continue
+      this.bridgePending.delete(id)
+      pending.reject(reason)
+    }
   }
 
   private callBridge(method: string, params?: unknown): Promise<unknown> {
@@ -428,6 +438,7 @@ export class OahDaemon {
         if (this.bridgePending.delete(id)) reject(new Error(`Orca bridge timed out calling ${method}`))
       }, 30_000)
       this.bridgePending.set(id, {
+        socket: sock,
         resolve: (v) => {
           clearTimeout(timer)
           resolve(v)
@@ -463,9 +474,17 @@ export class OahDaemon {
     socket.on('close', () => {
       this.clients.delete(socket)
       this.subscribers.delete(socket)
+      this.bridgeSockets = this.bridgeSockets.filter((s) => s !== socket && !(s as any).destroyed)
+      this.rejectBridgeCalls(socket, new Error('Orca plugin bridge disconnected'))
       if (this.bridgeSocket === socket) {
-        this.clearBridge(new Error('Orca plugin bridge disconnected'))
-        this.log('Orca plugin bridge disconnected')
+        const fallback = this.bridgeSockets.at(-1) ?? null
+        if (fallback) {
+          this.bridgeSocket = fallback
+          this.log('Orca plugin bridge fell back to previous connection')
+        } else {
+          this.clearBridge(new Error('Orca plugin bridge disconnected'))
+          this.log('Orca plugin bridge disconnected')
+        }
       }
     })
     socket.on('error', () => {
@@ -506,6 +525,7 @@ export class OahDaemon {
         return { ok: true, version: VERSION }
       case 'bridge.register':
         if (socket) {
+          this.bridgeSockets = [...this.bridgeSockets.filter((s) => s !== socket && !(s as any).destroyed), socket]
           this.bridgeSocket = socket
           this.transport.setBridge((m, params) => this.callBridge(m, params))
           this.log('Orca plugin bridge connected')
@@ -638,7 +658,7 @@ export class OahDaemon {
         return { ok: true }
       }
       case 'focus': {
-        if (await this.rotator.refreshFocus()) this.rotator.publishNow()
+        if (await this.rotator.refreshFocus({ focusPoll: true })) this.rotator.publishNow()
         return this.rotator.focused ? { focused: this.rotator.focused } : {}
       }
       case 'consoleLine': {
@@ -663,7 +683,7 @@ export class OahDaemon {
       }
       case 'event.workspace': {
         this.rotator.notePresence()
-        if (await this.rotator.refreshFocus()) this.rotator.publishNow()
+        if (await this.rotator.refreshFocus({ focusPoll: true })) this.rotator.publishNow()
         // A workspace opened since the status line was turned on gets it too.
         if (this.store.settingValues().console_statusline === true) {
           await this.consoleLine.ensureFocused().catch((error: Error) => this.log(`console status line: ${error.message}`))

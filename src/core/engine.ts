@@ -143,6 +143,8 @@ export const CHAT_STOPPED_MS = 24 * 60 * 60_000
 const CHAT_ROWS_MAX = 30
 /** `orca agent list` is a process each time: its answer is kept this long. */
 const CHAT_LIST_MS = 20_000
+/** Shorter chat-list TTL used by the panel's focus poll so tab/chat switches update promptly. */
+const FOCUS_CHAT_LIST_MS = 2_000
 /** After a listing that failed, how long before it is asked again (each try can take seconds). */
 const CHAT_LIST_RETRY_MS = 2 * 60_000
 
@@ -847,12 +849,12 @@ export class Rotator {
   /** The chats on `server` that run on its accounts (`orca agent list`, kept for CHAT_LIST_MS):
    *  as for panes, a chat on an SSH target, or on another server, runs on other accounts. Empty
    *  when the CLI cannot list chats, or the listing fails. */
-  private async chatsOn(server: string | undefined, now: number, fresh = false): Promise<ChatInfo[]> {
+  private async chatsOn(server: string | undefined, now: number, fresh = false, maxAgeMs = CHAT_LIST_MS): Promise<ChatInfo[]> {
     const list = this.deps.cli.chats
     if (!list) return []
     const key = server ?? 'local'
     let entry = this.chatLists.get(key)
-    if (fresh || !entry || now - entry.at >= (entry.failed ? CHAT_LIST_RETRY_MS : CHAT_LIST_MS) || now < entry.at) {
+    if (fresh || !entry || now - entry.at >= (entry.failed ? CHAT_LIST_RETRY_MS : maxAgeMs) || now < entry.at) {
       try {
         entry = { at: now, chats: await list.call(this.deps.cli, server) }
       } catch (error) {
@@ -1650,33 +1652,38 @@ export class Rotator {
    *  focused workspace's active terminal tab (from the CLI's layout listing); failing that, the
    *  agent whose state changed last, since the host API names the focused workspace but not the
    *  focused pane. Returns whether the focused server or agent moved. */
-  refreshFocus(): Promise<boolean> {
+  refreshFocus(options?: { focusPoll?: boolean }): Promise<boolean> {
     // One read at a time. Each costs a CLI process, and the panel's poll, the tick and Orca's
     // events all ask: reads that overlapped piled up, and one that finished late could put back
     // an older answer. Whoever asks during a read shares one further read made after it, so the
     // answer is never older than the question.
     if (!this.focusRead) {
-      const read: Promise<boolean> = this.readFocus().finally(() => {
+      const read: Promise<boolean> = this.readFocus(options).finally(() => {
         if (this.focusRead === read) this.focusRead = undefined
       })
       this.focusRead = read
       return read
     }
+    if (options?.focusPoll) this.focusNextPoll = true
     this.focusNext ??= this.focusRead
       .then(() => undefined, () => undefined)
       .then(() => {
+        const focusPoll = this.focusNextPoll
         this.focusNext = undefined
-        return this.refreshFocus()
+        this.focusNextPoll = false
+        return this.refreshFocus(focusPoll ? { focusPoll: true } : undefined)
       })
     return this.focusNext
   }
 
   private focusRead: Promise<boolean> | undefined
   private focusNext: Promise<boolean> | undefined
+  private focusNextPoll = false
+  private lastFocusedWorkspaceId: string | undefined
 
-  private async readFocus(): Promise<boolean> {
+  private async readFocus(options?: { focusPoll?: boolean }): Promise<boolean> {
     const usedBefore = this.inUseKey()
-    const moved = await this.readFocusOnce()
+    const moved = await this.readFocusOnce(options)
     return moved || this.inUseKey() !== usedBefore
   }
 
@@ -1692,7 +1699,7 @@ export class Rotator {
     return view?.seats.some((s) => s.key === key) ? key : undefined
   }
 
-  private async readFocusOnce(): Promise<boolean> {
+  private async readFocusOnce(options?: { focusPoll?: boolean }): Promise<boolean> {
     const nextServer = await this.currentServer()
     const serverMoved = nextServer !== this.server
     if (serverMoved) {
@@ -1700,7 +1707,10 @@ export class Rotator {
       await this.accountsFor(nextServer)
     }
     const context = await this.deps.host.call('workspace.readContext').catch(() => null)
-    const nextSsh = await this.sshTargetOfWorkspace(context?.workspaceId)
+    const workspaceId: string | undefined = context?.workspaceId
+    const workspaceMoved = workspaceId !== this.lastFocusedWorkspaceId
+    this.lastFocusedWorkspaceId = workspaceId
+    const nextSsh = await this.sshTargetOfWorkspace(workspaceId)
     const sshMoved = nextSsh !== this.sshHost
     this.sshHost = nextSsh
     let next: Provider | undefined
@@ -1709,26 +1719,84 @@ export class Rotator {
         this.deps.host.call('agents.list'),
         this.activeTerminalsRead(nextServer)
       ])
+      const allAgents: any[] = Array.isArray(agents) ? agents : []
       const active = read ?? []
       // Switching workspace or tab is the user at Orca. A move of the plugin's own replaces the
       // pane, so the next read after one starts afresh instead of counting; a read that failed
       // says nothing about the user.
-      const shownIds: string[] | undefined = context && read ? context.terminals.map((t: { id: string }) => t.id).filter((id: string) => active.includes(id)) : undefined
+      const shownIds: string[] | undefined =
+        context && read ? context.terminals.map((t: { id: string }) => t.id).filter((id: string) => active.includes(id)) : undefined
       this.shownNow = shownIds ? new Set(shownIds) : undefined
       if (shownIds && this.moving.size === 0) {
-        const scene = `${context.workspaceId ?? ''}|${[...shownIds].sort().join(',')}`
+        const scene = `${workspaceId ?? ''}|${[...shownIds].sort().join(',')}`
         if (this.lastScene !== undefined && scene !== this.lastScene) this.notePresence()
         this.lastScene = scene
       }
-      const candidates = agents.filter((a: any) => providerOf(a.agent))
-      const inActiveTab = candidates.find((a: any) => a.terminalId && active.includes(a.terminalId))
-      const latest = [...candidates].sort((a: any, b: any) => (b.stateStartedAt ?? 0) - (a.stateStartedAt ?? 0))[0]
+      // Identify the agent in the currently shown terminal tab BEFORE filtering by supported
+      // providers: if the active tab is a plain shell or an unsupported agent (e.g. hermes,
+      // cursor), we must NOT fall back to a supported agent running in another tab.
+      const hasShownInContext = !!shownIds && shownIds.length > 0
+      const shownByContext = hasShownInContext
+        ? allAgents.find((a: any) => a.terminalId && shownIds.includes(a.terminalId))
+        : undefined
+      const shownByActive =
+        !hasShownInContext && (!context || context.terminals.length === 0) && active.length > 0
+          ? allAgents.find((a: any) => a.terminalId && active.includes(a.terminalId))
+          : undefined
+      const inActiveTab = shownByContext ?? shownByActive
+      // Layout is known when a terminal in this workspace is active, OR when the workspace has
+      // terminals and the layout read succeeded (meaning none of them is the active tab, e.g. a
+      // chat/browser/editor tab is shown instead).
+      const layoutKnown = hasShownInContext || !!shownByActive || (read !== null && !!context && context.terminals.length > 0)
+      const latest = !layoutKnown
+        ? [...allAgents].sort((a: any, b: any) => (b.stateStartedAt ?? b.updatedAt ?? 0) - (a.stateStartedAt ?? a.updatedAt ?? 0))[0]
+        : undefined
       const pick = inActiveTab ?? latest
-      next = pick ? providerOf(pick.agent) ?? undefined : undefined
-      // The agent shown in the focused workspace; failing that, the one `focused` names.
-      const shown = (shownIds && candidates.find((a: any) => a.terminalId && shownIds.includes(a.terminalId))) || inActiveTab
-      const shownProvider = shown ? providerOf(shown.agent) : undefined
-      this.onScreen = shown && shownProvider ? { terminalId: shown.terminalId, provider: shownProvider } : undefined
+      // For the panel's highlight only: a Claude agent team runs on Claude's accounts. (Not in
+      // `providerOf`, which decides what is handed off: a team's panes are left alone.)
+      const focusProvider = (agent: string | null | undefined): Provider | null => (agent === 'claude-agent-teams' ? 'claude' : providerOf(agent))
+      // Orca's host `agents.list` lists terminal panes only. In chat mode (or when a workspace's
+      // chat is more active than its idle terminal), fall back to the workspace's chats. Keep
+      // unsupported chats in the sort so an active unsupported chat does not highlight an older
+      // supported provider.
+      const chatsMaxAge = options?.focusPoll ? FOCUS_CHAT_LIST_MS : CHAT_LIST_MS
+      const freshChats = Boolean(options?.focusPoll && workspaceMoved)
+      const wsChats = workspaceId
+        ? (await this.chatsOn(nextServer, this.deps.now(), freshChats, chatsMaxAge)).filter((c) => c.workspaceId === workspaceId)
+        : []
+      const focusedChat = [...wsChats].sort((a, b) => {
+        const aw = a.state === 'working' ? 1 : 0
+        const bw = b.state === 'working' ? 1 : 0
+        if (aw !== bw) return bw - aw
+        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+      })[0]
+      if (hasShownInContext && !inActiveTab) {
+        // Active terminal tab is a plain shell (no agent). Only a currently-working chat in the
+        // same workspace overrides it (Orca's terminal layout does not track chat tabs).
+        if (focusedChat && focusedChat.state === 'working') {
+          next = focusProvider(focusedChat.agent) ?? undefined
+        } else {
+          next = undefined
+        }
+        this.onScreen = undefined
+      } else {
+        const pickAt = pick ? (pick.stateStartedAt ?? pick.updatedAt ?? 0) : 0
+        // An agent in a terminal Orca says is shown in the focused workspace is what the user
+        // looks at: a chat never takes its place, however recent. With weaker signs (only the
+        // active tab of some workspace, or no layout at all) the more recent of the two wins.
+        const chatWins =
+          !!focusedChat &&
+          (!pick || (!shownByContext && pick.state !== 'working' && (focusedChat.state === 'working' || (focusedChat.updatedAt ?? 0) > pickAt)))
+        if (chatWins) {
+          next = focusProvider(focusedChat.agent) ?? undefined
+          this.onScreen = undefined
+        } else {
+          const pickedProvider = pick ? focusProvider(pick.agent) : null
+          next = pickedProvider ?? undefined
+          const shownProvider = inActiveTab ? focusProvider(inActiveTab.agent) : null
+          this.onScreen = inActiveTab && shownProvider && inActiveTab.terminalId ? { terminalId: inActiveTab.terminalId, provider: shownProvider } : undefined
+        }
+      }
     } catch {
       next = undefined
       this.onScreen = undefined

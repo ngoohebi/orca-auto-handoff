@@ -2129,6 +2129,140 @@ test('the agent in the active terminal tab wins over the most recently changed o
   assert.equal((await worker.request('rotator.snapshot', {})).focused, 'codex')
 })
 
+test('focus follows chats in chat mode and switches cleanly between terminal and chat in the same workspace', async () => {
+  // Chat-only workspace: no terminal panes, two chats (codex older, claude newer).
+  const chatOnly = world({
+    panes: [],
+    tails: {},
+    chats: [
+      { sessionId: 'c-other', agent: 'antigravity', state: 'working', updatedAt: 999, workspaceId: 'ws-other' },
+      { sessionId: 'c1', agent: 'codex', state: 'done', updatedAt: 100, workspaceId: 'w1' },
+      { sessionId: 'c2', agent: 'claude', state: 'done', updatedAt: 200, workspaceId: 'w1' }
+    ]
+  })
+  const w1 = await chatOnly.mount()
+  assert.deepEqual(await w1.request('rotator.focus', {}), { focused: 'claude' })
+  await w1.deactivate()
+
+  // Mixed workspace: an active working terminal wins over an idle chat; an active or newer chat
+  // wins over an idle terminal.
+  const mixedOpts: Parameters<typeof world>[0] = {
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'working', stateStartedAt: 200 }],
+    tails: {},
+    activeTerminals: ['t1'],
+    chats: [{ sessionId: 'c1', agent: 'claude', state: 'done', updatedAt: 150, workspaceId: 'w1' }]
+  }
+  const mixed = world(mixedOpts)
+  const w2 = await mixed.mount()
+  assert.deepEqual(await w2.request('rotator.focus', {}), { focused: 'codex' })
+
+  // Terminal goes idle and the user starts a turn in the Claude chat (advance past FOCUS_CHAT_LIST_MS).
+  mixedOpts.panes![0]!.state = 'done'
+  mixedOpts.panes![0]!.stateStartedAt = 200
+  mixedOpts.chats = [{ sessionId: 'c1', agent: 'claude', state: 'working', updatedAt: 300, workspaceId: 'w1' }]
+  mixed.advance(3_000)
+  assert.deepEqual(await w2.request('rotator.focus', {}), { focused: 'claude' })
+  await w2.deactivate()
+})
+
+test('focus: a terminal Orca shows in the focused workspace is not displaced by a newer chat', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', stateStartedAt: 100 }],
+    tails: {},
+    activeTerminals: ['t1'],
+    focusedTerminals: ['t1'],
+    chats: [{ sessionId: 'c1', agent: 'codex', state: 'done', updatedAt: 150, workspaceId: 'w1' }]
+  })
+  const worker = await w.mount()
+  assert.deepEqual(await worker.request('rotator.focus', {}), { focused: 'claude' })
+  await worker.deactivate()
+})
+
+test('a Claude agent team pane is shown as Claude in the panel, but is never handed off', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude-agent-teams', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  await worker.deactivate()
+})
+
+test('focus supports all Orca providers and clears when switching to an unsupported agent, plain shell, or non-terminal tab', async () => {
+  const options: Parameters<typeof world>[0] = {
+    panes: [
+      { terminalId: 't-claude', agent: 'claude', state: 'done', stateStartedAt: 10 },
+      { terminalId: 't-teams', agent: 'claude-agent-teams', state: 'done', stateStartedAt: 11 },
+      { terminalId: 't-codex', agent: 'codex', state: 'done', stateStartedAt: 12 },
+      { terminalId: 't-agy', agent: 'antigravity', state: 'done', stateStartedAt: 13 },
+      { terminalId: 't-oc', agent: 'opencode', state: 'done', stateStartedAt: 14 },
+      { terminalId: 't-oc2', agent: 'opencode2', state: 'done', stateStartedAt: 15 },
+      { terminalId: 't-devin', agent: 'devin', state: 'done', stateStartedAt: 16 },
+      { terminalId: 't-hermes', agent: 'hermes', state: 'working', stateStartedAt: 20 }
+    ],
+    tails: {},
+    focusedTerminals: ['t-claude', 't-teams', 't-codex', 't-agy', 't-oc', 't-oc2', 't-devin', 't-hermes', 't-shell'],
+    activeTerminals: ['t-claude']
+  }
+  const w = world(options)
+  const worker = await w.mount()
+  assert.deepEqual(await worker.request('rotator.focus', {}), { focused: 'claude' })
+  // Supported Orca agents (including aliases) update focused when tabs switch.
+  for (const [term, expected] of [
+    ['t-teams', 'claude'],
+    ['t-codex', 'codex'],
+    ['t-agy', 'antigravity'],
+    ['t-oc', 'opencode'],
+    ['t-oc2', 'opencode'],
+    ['t-devin', 'devin']
+  ] as const) {
+    options.activeTerminals = [term]
+    assert.deepEqual(await worker.request('rotator.focus', {}), { focused: expected }, term)
+  }
+  // Switching to an unsupported agent tab (hermes) clears focused instead of falling back to another tab.
+  options.activeTerminals = ['t-hermes']
+  assert.deepEqual(await worker.request('rotator.focus', {}), {})
+  assert.equal((await worker.request('rotator.snapshot', {})).focused, undefined)
+  // Switching to a plain shell terminal tab clears focused.
+  options.activeTerminals = ['t-claude']
+  assert.deepEqual(await worker.request('rotator.focus', {}), { focused: 'claude' })
+  options.activeTerminals = ['t-shell']
+  assert.deepEqual(await worker.request('rotator.focus', {}), {})
+  // Switching to a non-terminal tab (browser/editor: none of the workspace's terminals active) clears focused.
+  options.activeTerminals = ['t-codex']
+  assert.deepEqual(await worker.request('rotator.focus', {}), { focused: 'codex' })
+  options.activeTerminals = []
+  assert.deepEqual(await worker.request('rotator.focus', {}), {})
+  await worker.deactivate()
+
+  // In chat mode, an active/newer unsupported chat (hermes) clears focused instead of highlighting an older supported chat.
+  const chatOpts: Parameters<typeof world>[0] = {
+    panes: [],
+    tails: {},
+    chats: [
+      { sessionId: 'c1', agent: 'claude', state: 'done', updatedAt: 100, workspaceId: 'w1' },
+      { sessionId: 'c2', agent: 'hermes', state: 'working', updatedAt: 200, workspaceId: 'w1' }
+    ]
+  }
+  const cw = world(chatOpts)
+  const worker2 = await cw.mount()
+  assert.deepEqual(await worker2.request('rotator.focus', {}), {})
+  // Switching to a supported chat updates promptly on the next focus poll.
+  chatOpts.chats = [
+    { sessionId: 'c1', agent: 'claude', state: 'done', updatedAt: 100, workspaceId: 'w1' },
+    { sessionId: 'c2', agent: 'hermes', state: 'done', updatedAt: 200, workspaceId: 'w1' },
+    { sessionId: 'c3', agent: 'antigravity', state: 'working', updatedAt: 300, workspaceId: 'w1' }
+  ]
+  cw.advance(3_000)
+  assert.deepEqual(await worker2.request('rotator.focus', {}), { focused: 'antigravity' })
+  await worker2.deactivate()
+})
+
 test('the session on screen marks the account it runs on as in use, apart from where new sessions start', async () => {
   const options: Parameters<typeof world>[0] = {
     panes: [

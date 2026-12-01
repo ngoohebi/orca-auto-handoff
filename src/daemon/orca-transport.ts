@@ -65,10 +65,33 @@ export class OrcaTransport implements HostLike {
     const cli = resolveOrcaCli(this.getCliPath())
     switch (method) {
       case 'agents.list': {
-        const args = ['agent', 'list']
-        if (params?.workspaceId) args.push('--worktree', `id:${params.workspaceId}`)
-        const res = await runOrcaJson(cli, args)
-        const agents = Array.isArray(res?.agents) ? res.agents : Array.isArray(res) ? res : []
+        // Orca's host `agents.list` lists terminal agents in the focused workspace (or `workspaceId`)
+        // with `terminalId` and `stateStartedAt`. `orca agent list` spans every workspace unless
+        // scoped with `--worktree`, includes chats (`kind: "chat"`), and reports `paneKey` / `updatedAt`.
+        // (Without a workspace every one is listed: `--worktree active` goes by the current folder,
+        // which for the daemon is the home folder, and would never match.)
+        const scope = params?.workspaceId ? ['--worktree', `id:${params.workspaceId}`] : []
+        const [res, tRes] = await Promise.all([
+          runOrcaJson(cli, ['agent', 'list', ...scope]),
+          runOrcaJson(cli, ['terminal', 'list', ...scope]).catch(() => ({ terminals: [] }))
+        ])
+        const raw = Array.isArray(res?.agents) ? res.agents : Array.isArray(res) ? res : []
+        const terminals = Array.isArray(tRes?.terminals) ? tRes.terminals : []
+        const byPane = new Map<string, string>()
+        for (const t of terminals) {
+          const handle = typeof t?.handle === 'string' ? t.handle : typeof t?.id === 'string' ? t.id : ''
+          if (handle && typeof t?.tabId === 'string' && typeof t?.leafId === 'string') {
+            byPane.set(`${t.tabId}:${t.leafId}`, handle)
+          }
+        }
+        const agents = raw
+          .filter((a: any) => a?.kind !== 'chat')
+          .map((a: any) => ({
+            ...a,
+            terminalId: a?.terminalId ?? (typeof a?.paneKey === 'string' ? byPane.get(a.paneKey) ?? null : null),
+            // (Without a time the state is taken to have started now, never "idle since 1970".)
+            stateStartedAt: typeof a?.stateStartedAt === 'number' ? a.stateStartedAt : typeof a?.updatedAt === 'number' ? a.updatedAt : Date.now()
+          }))
         return { agents }
       }
       case 'workspace.list': {

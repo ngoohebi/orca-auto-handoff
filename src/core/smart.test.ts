@@ -161,14 +161,14 @@ test('rank 4: weekly quota that would expire unused is spent first', () => {
   assert.equal(expiring(seat('a', { s: 10, w: 40, wReset: T0 - 1 }), undefined, T0), false)
 })
 
-test('rank 5 and 6: the sooner weekly reset, then more headroom, then the next account in turn', () => {
-  const sooner = candidate(seat('sooner', { s: 50, w: 90, wReset: T0 + 3 * DAY }))
-  const later = candidate(seat('later', { s: 5, w: 5, wReset: T0 + 6 * DAY }))
-  assert.equal(sooner.expiring || later.expiring, false)
-  assert.deepEqual(order([later, sooner]), ['sooner', 'later'])
+test('rank 5 and 6: more headroom (most available account), then sooner weekly reset, then the next account in turn', () => {
   const roomy = candidate(seat('roomy', { s: 10, w: 20 }))
   const tight = candidate(seat('tight', { s: 70, w: 20 }))
   assert.deepEqual(order([tight, roomy]), ['roomy', 'tight'])
+  // With equal headroom, the sooner weekly reset wins.
+  const sooner = candidate(seat('sooner', { s: 20, w: 20, wReset: T0 + 3 * DAY }))
+  const later = candidate(seat('later', { s: 20, w: 20, wReset: T0 + 6 * DAY }))
+  assert.deepEqual(order([later, sooner]), ['sooner', 'later'])
   // Equal in everything: the one that comes next after the current account.
   const one = candidate(seat('one', { s: 10, w: 20 }), { turn: 1 })
   const two = candidate(seat('two', { s: 10, w: 20 }), { turn: 0 })

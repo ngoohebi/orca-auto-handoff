@@ -197,7 +197,7 @@ test('services keep Orca’s order, except the one the user is working with come
   assert.equal(view.findAll({ text: /on screen/ }).length, 1)
 })
 
-test('accounts in a service block: in use first, then by headroom, drained and limited last', async () => {
+test('accounts in a service block: most available account at front, then by headroom, drained and limited last', async () => {
   const host = mockHost({
     requests: {
       'rotator.snapshot': () =>
@@ -217,7 +217,7 @@ test('accounts in a service block: in use first, then by headroom, drained and l
   const view = await mount(panel, { host })
   assert.deepEqual(
     view.findAll({ text: /@example\.test$/ }).map((n) => n.text),
-    ['active@example.test', 'fresh@example.test', 'half@example.test', 'idle@example.test', 'limited@example.test', 'drained@example.test']
+    ['fresh@example.test', 'half@example.test', 'active@example.test', 'idle@example.test', 'limited@example.test', 'drained@example.test']
   )
 })
 
@@ -703,6 +703,76 @@ test('the focus poll asks every second, and again only after its answer; it foll
     await settle()
     assert.equal(held.length, 0)
     assert.equal(asked, 7)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    g.setTimeout = real
+  }
+})
+
+test('panel highlights all supported Orca providers and removes on-screen marker and accent border when tab is unsupported', async () => {
+  const g = globalThis as unknown as { setTimeout: (fn: () => void, ms?: number) => unknown }
+  const real = g.setTimeout
+  const held: { fn: () => void; ms: number }[] = []
+  g.setTimeout = (fn, ms) => {
+    if (typeof ms === 'number' && ms >= 1_000 && /[\\/]panel\.tsx/.test(new Error().stack ?? '')) {
+      held.push({ fn, ms })
+      return { unref() {} }
+    }
+    return real(fn, ms)
+  }
+  const allSeats: Snapshot['seats'] = [
+    { key: 'claude:c1', provider: 'claude', accountId: 'c1', label: 'c1@example.test', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: null } } },
+    { key: 'codex:x1', provider: 'codex', accountId: 'x1', label: 'x1@example.test', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: null } } },
+    { key: 'antigravity:a1', provider: 'antigravity', accountId: 'a1', label: 'a1@example.test', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: null } } },
+    { key: 'opencode:o1', provider: 'opencode', accountId: 'o1', label: 'o1@example.test', active: true, usage: { known: false, reason: 'no-usage-api' } },
+    { key: 'devin:d1', provider: 'devin', accountId: 'd1', label: 'd1@example.test', active: true, usage: { known: false, reason: 'no-usage-api' } }
+  ]
+  const accentBoxes = (view: Awaited<ReturnType<typeof mount>>) =>
+    drawn(view.tree()).filter((n) => n.type === 'Box' && n.props.border === 'accent')
+  try {
+    let nextFocus: { focused?: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'devin' } = { focused: 'claude' }
+    const host = mockHost({
+      requests: {
+        'rotator.snapshot': () => snapshot({ focused: 'claude', seats: allSeats }),
+        'rotator.consoleLine': () => ({ installed: false }),
+        'rotator.focus': () => nextFocus
+      }
+    })
+    const view = await mount(panel, { host })
+    const settle = () => new Promise<void>((resolve) => real(resolve, 5))
+    const pollOnce = async () => {
+      assert.equal(held.length, 1)
+      const { fn } = held.shift()!
+      fn()
+      await settle()
+      await view.settled()
+    }
+    // Initial: Claude is on screen and outlined in accent.
+    assert.equal(view.findAll({ text: /on screen/ }).length, 1)
+    assert.equal(accentBoxes(view).length, 1)
+    assert.equal(view.findAll({ text: /^(CLAUDE|CODEX|ANTIGRAVITY|OPENCODE|DEVIN)$/ })[0]?.text, 'CLAUDE')
+
+    // Switch to unsupported tab: no "on screen" and no accent outer line.
+    nextFocus = {}
+    await pollOnce()
+    assert.equal(view.findAll({ text: /on screen/ }).length, 0)
+    assert.equal(accentBoxes(view).length, 0)
+
+    // Switch through remaining supported Orca providers.
+    for (const [provider, heading] of [
+      ['antigravity', 'ANTIGRAVITY'],
+      ['opencode', 'OPENCODE'],
+      ['devin', 'DEVIN'],
+      ['codex', 'CODEX']
+    ] as const) {
+      nextFocus = { focused: provider }
+      await pollOnce()
+      assert.equal(view.findAll({ text: /on screen/ }).length, 1, provider)
+      assert.equal(accentBoxes(view).length, 1, provider)
+      assert.equal(view.findAll({ text: /^(CLAUDE|CODEX|ANTIGRAVITY|OPENCODE|DEVIN)$/ })[0]?.text, heading, provider)
+    }
+
+    await view.unmount()
     assert.deepEqual(view.errors, [])
   } finally {
     g.setTimeout = real

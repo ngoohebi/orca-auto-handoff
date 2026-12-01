@@ -348,7 +348,10 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
  *  that no terminal is shown: it is no answer, so this throws, and the engine takes a session
  *  for the one on screen rather than for one in another tab. */
 export function shownTerminalsIn(result: any, everyPane = false): string[] {
-  if (!Array.isArray(result?.visualLayouts)) throw new Error('orca terminal list gave no layouts')
+  if (!Array.isArray(result?.visualLayouts)) {
+    if (Array.isArray(result?.terminals) && result.terminals.length === 0) return []
+    throw new Error('orca terminal list gave no layouts')
+  }
   return activeTerminalsIn(result, everyPane)
 }
 
@@ -380,7 +383,9 @@ export function activeTerminalsIn(result: any, everyPane = false): string[] {
   }
   for (const layout of layouts) {
     for (const group of groups(layout.root)) {
-      const tab = group.tabs.find((t: any) => t?.tabId === group.activeTabId) ?? group.tabs[0]
+      const tab = group.activeTabId
+        ? group.tabs.find((t: any) => t?.tabId === group.activeTabId)
+        : group.tabs[0]
       if (!tab) continue
       const panes = terminals(tab.panes)
       if (everyPane) {

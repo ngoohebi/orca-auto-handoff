@@ -93,33 +93,51 @@ export function percentLeft(usedPercent: number | undefined): number | undefined
 
 /** The least headroom across an account's windows. */
 export function minLeft(seat: Pick<SeatRow, 'usage'>): number | undefined {
-  const lefts = [seat.usage.session, seat.usage.weekly, seat.usage.monthly, seat.usage.model]
+  const lefts = [seat.usage.session, seat.usage.weekly, seat.usage.monthly]
     .map((w) => percentLeft(w?.usedPercent))
     .filter((n): n is number => n !== undefined)
   return lefts.length ? Math.min(...lefts) : undefined
 }
 
-/** Accounts of a service as the panel and the console status line list them: the one in use
- *  first, then the usable ones with the most headroom first (unknown usage last among them),
- *  then the limited (cooling down) and drained (10 % or less left) ones, also by headroom. */
-function seatOrder(now: number) {
+/** The sum of headroom across an account's windows. */
+export function totalLeft(seat: Pick<SeatRow, 'usage'>): number {
+  const lefts = [seat.usage.session, seat.usage.weekly, seat.usage.monthly]
+    .map((w) => percentLeft(w?.usedPercent))
+    .filter((n): n is number => n !== undefined)
+  return lefts.reduce((sum, n) => sum + n, 0)
+}
+
+/** Accounts of a service as the panel and the console status line list them: the most available
+ *  accounts at front (highest headroom first), then unknown usage, then drained (10 % or less left)
+ *  and cooling down ones. When availability is equal, the account in use comes first, then active. */
+export function seatOrder(now: number) {
+  const isCooling = (seat: Pick<SeatRow, 'cooldownUntil'>) =>
+    Boolean(seat.cooldownUntil && seat.cooldownUntil > now)
+
   const rank = (seat: Pick<SeatRow, 'active' | 'inUse' | 'usage' | 'cooldownUntil'>) => {
-    // The account the session on screen runs on first, then the one new sessions start on.
-    if (seat.inUse) return -1
-    if (seat.active) return 0
-    if (seat.cooldownUntil && seat.cooldownUntil > now) return 2
+    if (isCooling(seat)) return 3
     const left = minLeft(seat)
-    return left !== undefined && left <= 10 ? 2 : 1
+    if (left !== undefined && left <= 10) return 4
+    if (left === undefined) return 2
+    return 1
   }
   return (a: Pick<SeatRow, 'active' | 'inUse' | 'usage' | 'cooldownUntil'>, b: Pick<SeatRow, 'active' | 'inUse' | 'usage' | 'cooldownUntil'>) => {
     const byRank = rank(a) - rank(b)
     if (byRank !== 0) return byRank
     const la = minLeft(a)
     const lb = minLeft(b)
-    if (la === lb) return 0
-    if (la === undefined) return 1
-    if (lb === undefined) return -1
-    return lb - la
+    if (la !== lb) {
+      if (la === undefined) return 1
+      if (lb === undefined) return -1
+      return lb - la
+    }
+    const ta = totalLeft(a)
+    const tb = totalLeft(b)
+    if (ta !== tb) return tb - ta
+    // When availability is equal: in-use account first, then active
+    if (a.inUse !== b.inUse) return a.inUse ? -1 : 1
+    if (a.active !== b.active) return a.active ? -1 : 1
+    return 0
   }
 }
 
