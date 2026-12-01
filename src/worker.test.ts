@@ -735,6 +735,36 @@ test('Who restarts terminal sessions: Orca. A used-up account with a chat in use
   assert.equal(held(again).length, 2, bodies(again).join(' | '))
   assert.deepEqual(selects(again), [])
   await aw.deactivate()
+  // Orca also lists a chat as an agent without a terminal: a chat in the middle of its own turn
+  // is no terminal session, and does not hold the change that hands it off.
+  const chatRow = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [{ terminalId: null as never, agent: 'claude', state: 'working', sessionId: 'chat-1' }],
+    tails: {},
+    claudeUsage: { session: 100, weekly: 40 },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    chats: () => [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
+  })
+  const cw = await chatRow.mount()
+  await chatRow.rotator.tick()
+  assert.deepEqual(selects(chatRow), ['select claude c2'])
+  assert.equal(held(chatRow).length, 0)
+  await cw.deactivate()
+  // Custom order, where the plan is the way back to an earlier account: the hold is said too.
+  const ordered = world({
+    settings: { terminal_handoff: 'orca', pick: 'my-order', chain: 'claude:c2, claude:c1' },
+    panes: [{ terminalId: 't2', agent: 'claude', state: 'blocked', sessionId: 's2' }],
+    tails: { t2: ['⏺ Allow this command?'] },
+    claudeUsage: { session: 100, weekly: 40 },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    state: { paneSeat: { t2: 'claude:c2' } },
+    chats
+  })
+  const ow = await ordered.mount()
+  await ordered.rotator.tick()
+  assert.deepEqual(selects(ordered), [])
+  assert.equal(held(ordered).length, 1, bodies(ordered).join(' | '))
+  await ow.deactivate()
   // Orca cannot list the sessions: one may be working, so nothing is changed until it can.
   let down = true
   const blind = world({

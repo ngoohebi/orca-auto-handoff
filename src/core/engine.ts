@@ -4503,10 +4503,10 @@ export class Rotator {
         const { agents } = await this.deps.host.call('agents.list', { workspaceId: ws.id })
         if (!Array.isArray(agents)) return null
         for (const row of agents) {
-          // (A pane Orca lists without its terminal is a session all the same; the pane this is
-          // asked for is left out by its terminal, or by its session when listed without one.)
-          if (!row || providerOf(row.agent) !== provider) continue
-          if (except && (row.terminalId === except.terminalId || (!row.terminalId && !!except.sessionId && row.sessionId === except.sessionId))) continue
+          // Only rows with a terminal: Orca's `agents.list` also gives chats, and entries it could
+          // not match to a terminal, as rows without one. A chat is not restarted by a change of
+          // the selection, and counting those rows would hold the selection for a chat's own turn.
+          if (!row?.terminalId || row.terminalId === except?.terminalId || providerOf(row.agent) !== provider) continue
           if (row.state !== 'waiting' && row.state !== 'done') return true
         }
       }
@@ -4540,8 +4540,15 @@ export class Rotator {
       return plan
     }
     const selected = view.seats.find((s) => s.key === view.active[provider])
-    // (A plan for a used-up account: `threshold` without an account left as Low.)
-    if (working && selected && plan.reason === 'threshold' && !plan.leftLow && this.heldTold.get(key) !== selected.key && (await this.chatsInUse(provider, server, now, true))) {
+    // Whatever the plan's reason (in Custom order it may be the way back to an earlier account):
+    // said when the selected account cannot be used and a chat is in use.
+    if (
+      working &&
+      selected &&
+      this.heldTold.get(key) !== selected.key &&
+      assess(selected, this.healthOf(selected.key, server), this.recentOf(selected, server), config, now).state === 'out' &&
+      (await this.chatsInUse(provider, server, now, true))
+    ) {
       this.heldTold.set(key, selected.key)
       const label = displayLabels(view.seats, provider).get(selected.key) ?? selected.label
       await this.deps.notify(
