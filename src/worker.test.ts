@@ -580,6 +580,36 @@ test('Who restarts terminal sessions: Orca. A reading for the new account from b
   await worker.deactivate()
 })
 
+test('Who restarts terminal sessions: Orca. A window of the new account that has reset since its reading does not count as nearly used up', async () => {
+  const w = world({
+    settings: { terminal_handoff: 'orca' },
+    panes: [
+      { terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' },
+      { terminalId: 't3', agent: 'claude', state: 'done', sessionId: 's3' }
+    ],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT, t3: fx.CLAUDE_SESSION_LIMIT },
+    inactiveClaude: { c2: { session: 5, weekly: 5 }, c3: { session: 6, weekly: 6 } },
+    // Orca's live reading for c2 once it is selected: 100 % of a window that resets in 2 minutes.
+    accounts: (list) => {
+      if (list.claude.activeAccountId === 'c2') list.rateLimits.claude.session = { usedPercent: 100, windowMinutes: 300, resetsAt: 1_000_000 + 2 * MIN }
+      return list
+    },
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  // Three minutes on, c2's window has reset (Orca still gives the reading from before). t3, which
+  // stayed on c1, shows its limit: it is read as on c1, so c2 is not the account set aside.
+  // (Where the selection goes next is the ranking's choice, which still sees c2's old 100 %.)
+  w.advance(3 * MIN)
+  await worker.emit('agent.status.changed', statusEvent('t3'))
+  const state = stored(w)
+  assert.equal(state.health['claude:c2']?.cooldownUntil, undefined, JSON.stringify(state.health))
+  assert.equal(state.history.some((h) => h.from === 'claude:c2'), false, JSON.stringify(state.history))
+  await worker.deactivate()
+})
+
 test('Who restarts terminal sessions: Orca. Codex, which Orca does not restart, is still handed off by OAH', async () => {
   const w = world({
     settings: { terminal_handoff: 'orca', exact_resume: false },

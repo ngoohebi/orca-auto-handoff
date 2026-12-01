@@ -2245,7 +2245,10 @@ export class Rotator {
   private nearlyUsedUpLive(seat: Seat): boolean {
     const u = seat.usage
     if (!u.known || (u.source !== undefined && u.source !== 'live') || u.origin === 'pane') return false
-    return Math.max(u.session?.usedPercent ?? 0, u.weekly?.usedPercent ?? 0, u.monthly?.usedPercent ?? 0, u.model?.usedPercent ?? 0) >= 90
+    // A window past its reset is free again, whatever its last reading says (selector.ts `full`).
+    const now = this.deps.now()
+    const used = (w: { usedPercent: number; resetsAt?: number | null } | undefined) => (!w || (typeof w.resetsAt === 'number' && w.resetsAt <= now) ? 0 : w.usedPercent)
+    return Math.max(used(u.session), used(u.weekly), used(u.monthly), used(u.model)) >= 90
   }
 
   private plausiblyLimited(seat: Seat): boolean {
