@@ -13,7 +13,7 @@ function snapshot(over: Partial<Snapshot> = {}): Snapshot {
     updatedAt: NOW,
     // The focused terminal runs Claude: its block offers "Hand off to this account".
     focused: 'claude',
-    services: { claude: true, codex: true, antigravity: true, opencode: true, devin: true },
+    services: { claude: true, codex: true, antigravity: true },
     waiting: [],
     history: [
       { at: NOW - 60_000, provider: 'claude', reason: 'rate_limit', result: 'resumed', from: 'claude:c1', to: 'claude:c2', terminalId: 't2' }
@@ -166,7 +166,7 @@ test('each service with more than one account has its own auto hand-off toggle',
       'rotator.snapshot': () => twoCodex,
       'rotator.setService': ({ provider, enabled }) => {
         calls.push({ provider, enabled })
-        return { services: { claude: true, codex: enabled, antigravity: true, opencode: true, devin: true } }
+        return { services: { claude: true, codex: enabled, antigravity: true } }
       }
     }
   })
@@ -421,7 +421,7 @@ test('a standby offers "Early hand off", asks first in plain words; automatic ha
   ]
   const host = mockHost({
     requests: {
-      'rotator.snapshot': () => snapshot({ seats, services: { claude: auto, codex: true, antigravity: true, opencode: true, devin: true } }),
+      'rotator.snapshot': () => snapshot({ seats, services: { claude: auto, codex: true, antigravity: true } }),
       'rotator.consoleLine': () => ({ installed: false }),
       'rotator.switchTo': ({ seatKey }) => {
         calls.push(`switch ${seatKey}`)
@@ -463,7 +463,7 @@ test('"Yes, hand off" on a session with unsent text asks once more, with the tex
   ]
   const host = mockHost({
     requests: {
-      'rotator.snapshot': () => snapshot({ seats, services: { claude: auto, codex: true, antigravity: true, opencode: true, devin: true } }),
+      'rotator.snapshot': () => snapshot({ seats, services: { claude: auto, codex: true, antigravity: true } }),
       'rotator.consoleLine': () => ({ installed: false }),
       'rotator.switchTo': (input) => {
         calls.push(input)
@@ -724,13 +724,11 @@ test('panel highlights all supported Orca providers and removes on-screen marker
     { key: 'claude:c1', provider: 'claude', accountId: 'c1', label: 'c1@example.test', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: null } } },
     { key: 'codex:x1', provider: 'codex', accountId: 'x1', label: 'x1@example.test', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: null } } },
     { key: 'antigravity:a1', provider: 'antigravity', accountId: 'a1', label: 'a1@example.test', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: null } } },
-    { key: 'opencode:o1', provider: 'opencode', accountId: 'o1', label: 'o1@example.test', active: true, usage: { known: false, reason: 'no-usage-api' } },
-    { key: 'devin:d1', provider: 'devin', accountId: 'd1', label: 'd1@example.test', active: true, usage: { known: false, reason: 'no-usage-api' } }
   ]
   const accentBoxes = (view: Awaited<ReturnType<typeof mount>>) =>
     drawn(view.tree()).filter((n) => n.type === 'Box' && n.props.border === 'accent')
   try {
-    let nextFocus: { focused?: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'devin' } = { focused: 'claude' }
+    let nextFocus: { focused?: 'claude' | 'codex' | 'antigravity' } = { focused: 'claude' }
     const host = mockHost({
       requests: {
         'rotator.snapshot': () => snapshot({ focused: 'claude', seats: allSeats }),
@@ -750,7 +748,7 @@ test('panel highlights all supported Orca providers and removes on-screen marker
     // Initial: Claude is on screen and outlined in accent.
     assert.equal(view.findAll({ text: /on screen/ }).length, 1)
     assert.equal(accentBoxes(view).length, 1)
-    assert.equal(view.findAll({ text: /^(CLAUDE|CODEX|ANTIGRAVITY|OPENCODE|DEVIN)$/ })[0]?.text, 'CLAUDE')
+    assert.equal(view.findAll({ text: /^(CLAUDE|CODEX|ANTIGRAVITY)$/ })[0]?.text, 'CLAUDE')
 
     // Switch to unsupported tab: no "on screen" and no accent outer line.
     nextFocus = {}
@@ -761,15 +759,13 @@ test('panel highlights all supported Orca providers and removes on-screen marker
     // Switch through remaining supported Orca providers.
     for (const [provider, heading] of [
       ['antigravity', 'ANTIGRAVITY'],
-      ['opencode', 'OPENCODE'],
-      ['devin', 'DEVIN'],
       ['codex', 'CODEX']
     ] as const) {
       nextFocus = { focused: provider }
       await pollOnce()
       assert.equal(view.findAll({ text: /on screen/ }).length, 1, provider)
       assert.equal(accentBoxes(view).length, 1, provider)
-      assert.equal(view.findAll({ text: /^(CLAUDE|CODEX|ANTIGRAVITY|OPENCODE|DEVIN)$/ })[0]?.text, heading, provider)
+      assert.equal(view.findAll({ text: /^(CLAUDE|CODEX|ANTIGRAVITY)$/ })[0]?.text, heading, provider)
     }
 
     await view.unmount()
@@ -831,7 +827,7 @@ test('Hand off now that could not hand off shows why; paused, the question shows
   await view.post('rotator.changed', snapshot({ paused: true, waiting: [asked] }))
   assert.equal(view.findAll({ text: /If you do not answer, it hands off/ }).length, 0)
   assert.ok(view.find({ text: /Automatic hand-off is paused, so it waits until you turn it on/ }))
-  await view.post('rotator.changed', snapshot({ services: { claude: false, codex: true, antigravity: true, opencode: true, devin: true }, waiting: [asked] }))
+  await view.post('rotator.changed', snapshot({ services: { claude: false, codex: true, antigravity: true }, waiting: [asked] }))
   assert.ok(view.find({ text: /Automatic hand-off is off for Claude/ }))
   assert.deepEqual(view.errors, [])
   await view.unmount()
@@ -888,7 +884,7 @@ test('a question asked under "Ask me first" is not shown as one once Session on 
 test('a service with a single account whose automatic hand-off was turned off elsewhere shows the switch, so it can be turned on again', async () => {
   const host = mockHost({
     requests: {
-      'rotator.snapshot': () => snapshot({ services: { claude: true, codex: false, antigravity: true, opencode: true, devin: true } }),
+      'rotator.snapshot': () => snapshot({ services: { claude: true, codex: false, antigravity: true } }),
       'rotator.consoleLine': () => ({ installed: false })
     }
   })
@@ -922,7 +918,7 @@ test('History: a session that went on where it was, on its own account, is not s
 })
 
 test('while the settings are held (not read yet, or the upgrade not finished) the panel says why nothing is handed off, and shows no service as turned off; the Settings tab fills once Orca answers', async () => {
-  const off = { claude: false, codex: false, antigravity: false, opencode: false, devin: false }
+  const off = { claude: false, codex: false, antigravity: false }
   let readable = false
   const host = mockHost({
     requests: {
@@ -1124,7 +1120,7 @@ function updateState(over: Partial<UpdateState> = {}): UpdateState {
     available: true,
     checkedAt: NOW - 60_000,
     notes: '## Fixes\n- the status line',
-    notesUrl: 'https://github.com/ngoohebi/orca-auto-handoff/releases/tag/v0.9.1',
+    notesUrl: 'https://github.com/oah8-leh/oah/releases/tag/v0.9.1',
     install: { kind: 'git', pluginKey: 'ngoohebi.oah', reference: 'v0.9.1' },
     command: 'orca plugin update ngoohebi.oah',
     autoUpdate: false,
@@ -1228,7 +1224,7 @@ test('update: approval shows the command to run; up to date, folder, dev and unl
   delete (state as { command?: string }).command
   const none = await mount(panel, { host: updateHost(() => state) })
   await none.select({ role: 'tablist' }, 'update')
-  assert.ok(none.find({ text: 'orca plugin install ngoohebi/orca-auto-handoff' }))
+  assert.ok(none.find({ text: 'orca plugin install oah8-leh/oah' }))
   assert.deepEqual(none.errors, [])
   await none.unmount()
 })
@@ -1424,19 +1420,19 @@ test('the heads-up for the session on screen: Hand off is the early hand-off to 
 
 test('Chats: those that follow the selected account are counted; one that keeps its account can be opened in a terminal', async () => {
   const calls: unknown[] = []
-  const opencode: Snapshot['seats'] = [
-    { key: 'opencode:o1', provider: 'opencode', accountId: 'o1', label: 'o1@example.test', active: true, usage: { known: false } },
-    { key: 'opencode:o2', provider: 'opencode', accountId: 'o2', label: 'o2@example.test', active: false, usage: { known: false } }
+  const keepers: Snapshot['seats'] = [
+    { key: 'antigravity:o1', provider: 'antigravity', accountId: 'o1', label: 'o1@example.test', active: true, usage: { known: false } },
+    { key: 'antigravity:o2', provider: 'antigravity', accountId: 'o2', label: 'o2@example.test', active: false, usage: { known: false } }
   ]
   const chats: NonNullable<Snapshot['chats']> = [
     { sessionId: 'a', provider: 'claude', state: 'working', follows: true },
     { sessionId: 'b', provider: 'claude', state: 'done', follows: true },
-    { sessionId: 'c', provider: 'opencode', state: 'done', follows: false, title: 'Refactor the parser' },
-    { sessionId: 'd', provider: 'opencode', state: 'working', follows: false }
+    { sessionId: 'c', provider: 'antigravity', state: 'done', follows: false, title: 'Refactor the parser' },
+    { sessionId: 'd', provider: 'antigravity', state: 'working', follows: false }
   ]
   const host = mockHost({
     requests: {
-      'rotator.snapshot': () => snapshot({ seats: [...snapshot().seats, ...opencode], chats }),
+      'rotator.snapshot': () => snapshot({ seats: [...snapshot().seats, ...keepers], chats }),
       'rotator.consoleLine': () => ({ installed: false }),
       'rotator.chatToTerminal': (input) => {
         calls.push(input)
@@ -1456,13 +1452,13 @@ test('Chats: those that follow the selected account are counted; one that keeps 
   assert.deepEqual(calls, [{ sessionId: 'c' }])
   assert.ok(view.find({ text: /Opened in a terminal on o2@example\.test/ }))
   // A chat that is working cannot be opened: with only that one, the button does nothing.
-  await view.post('rotator.changed', snapshot({ seats: [...snapshot().seats, ...opencode], chats: chats.filter((c) => c.sessionId === 'd') }))
+  await view.post('rotator.changed', snapshot({ seats: [...snapshot().seats, ...keepers], chats: chats.filter((c) => c.sessionId === 'd') }))
   assert.ok(view.find({ text: /^1 chat keeps the account it started on, and waits for its reset at a limit\.$/ }))
   assert.ok(view.find({ text: 'Open in terminal on next account' }))
   await view.press({ text: 'Open in terminal on next account' }).catch(() => undefined)
   assert.deepEqual(calls, [{ sessionId: 'c' }])
   // With one account there is nowhere to go: the chat is counted, and no button is offered.
-  await view.post('rotator.changed', snapshot({ seats: [...snapshot().seats, opencode[0]!], chats: chats.filter((c) => c.sessionId === 'c') }))
+  await view.post('rotator.changed', snapshot({ seats: [...snapshot().seats, keepers[0]!], chats: chats.filter((c) => c.sessionId === 'c') }))
   assert.equal(view.find({ text: 'Open in terminal on next account' }), null)
   // Without chats in the snapshot (an Orca whose CLI cannot list them) nothing is shown.
   await view.post('rotator.changed', snapshot())

@@ -2,7 +2,7 @@
 // Every side effect goes through Deps so tests run it with a fake host, CLI and clock.
 import { ADAPTERS, CHROME, CLAUDE_LIMIT_WARNING, classify, classifyClaudeScreenLimit, countCopies, draftOf, exitedSessionId, isClaudeHint, parseModelFallback } from './adapters.ts'
 import { parseAccounts, type AccountView } from './accounts.ts'
-import { HELD_WORDS, PROVIDER_NAME, clockWords, displayLabels, whyMove } from './labels.ts'
+import { HELD_WORDS, PROVIDER_NAME, clockWords, displayLabels, notice, whyMove } from './labels.ts'
 import { parseLive } from './live-usage.ts'
 import type { ResumeHint } from './session-lookup.ts'
 import { emptyUsageCache, loadedUsageCache, observe, observeLive, resolve, type UsageCache } from './usage-cache.ts'
@@ -128,7 +128,7 @@ export type ChatInfo = {
  *  For these, selecting another account is the whole hand-off: the turn that is running ends on
  *  the old account, the next message uses the new one, and Orca itself continues a chat that
  *  stopped at a limit ("Continue where you left off.", its auto-continue setting, on by default).
- *  OpenCode and Devin chats keep the account they started on. */
+ *  Every service OAH hands off does this today. */
 export const CHAT_FOLLOWS_SELECTION: ReadonlySet<Provider> = new Set<Provider>(['claude', 'codex', 'antigravity'])
 /** The services whose running terminal sessions Orca restarts itself on the newly selected
  *  account (its setting "When you switch accounts while … is running in terminals": Ask, Always
@@ -187,7 +187,7 @@ export type PaneInfo = {
   terminalId: string
   workspaceId: string
   agent: Provider
-  /** Orca's own agent id when it differs from the provider (e.g. `opencode2`). */
+  /** Orca's own agent id when it differs from the provider (none today). */
   agentId?: string
   sessionId?: string
   title?: string
@@ -213,7 +213,6 @@ export type StatusEvent = {
 /** Orca agent ids that share a provider's accounts. */
 export function providerOf(agent: string | null | undefined): Provider | null {
   if (!agent) return null
-  if (agent === 'opencode2') return 'opencode'
   return isProvider(agent) ? agent : null
 }
 
@@ -463,7 +462,7 @@ export function scopedKey(server: string | undefined, key: string): string {
  *  (the rest arrive in the background). */
 const DIRECT_WAIT_MS = 10_000
 
-export const DIRECT_GAP_MS: Record<Provider, number> = { claude: 15 * 60_000, codex: 10 * 60_000, antigravity: 10 * 60_000, opencode: 10 * 60_000, devin: 10 * 60_000 }
+export const DIRECT_GAP_MS: Record<Provider, number> = { claude: 15 * 60_000, codex: 10 * 60_000, antigravity: 10 * 60_000 }
 
 /** Whether Orca's own reading of the account is recent enough that no direct check is needed. */
 export function orcaReadingFresh(seat: Seat, now: number): boolean {
@@ -582,7 +581,12 @@ export class Rotator {
     this.deps = {
       ...deps,
       // Orca refuses a notification over its size whole, and nothing would be said at all.
-      notify: (title: string, body: string) => deps.notify(title, cut(body, ORCA_NOTE_MAX)),
+      // Every notice goes out under the service it is about (`notice`); the title a caller gives
+      // is not shown.
+      notify: (_title: string, body: string) => {
+        const shown = notice(body)
+        return deps.notify(shown.title, cut(shown.body, ORCA_NOTE_MAX))
+      },
       cli: {
         ...deps.cli,
         select: async (provider: Provider, accountId: string, server?: string) => {
@@ -748,7 +752,7 @@ export class Rotator {
   private why(reason: SwapReason, from: Seat | undefined, to: Seat, view: AccountView, options: { selectionOnly?: boolean; model?: string } = {}): string {
     const labels = displayLabels(view.seats, to.provider)
     const named = (seat: Seat) => ({ label: labels.get(seat.key) ?? seat.label, usage: seat.usage })
-    return whyMove(reason, from ? named(from) : undefined, named(to), options).slice(0, 240)
+    return whyMove(reason, from ? named(from) : undefined, named(to), { ...options, now: this.deps.now() }).slice(0, 240)
   }
 
   /** The one-line reason for a Smart move (smart.ts `explain`), with the same names. */
@@ -876,7 +880,7 @@ export class Rotator {
   }
 
   /** Read on the tick, for the panel (`Snapshot.chats`) and for the chats that keep their
-   *  account: when the selected account of such a service (OpenCode, Devin) is used up while one
+   *  account: when the selected account of such a service (none today: see `CHAT_FOLLOWS_SELECTION`) is used up while one
    *  of its chats is in use, the user is told once, until the account has room again, that the
    *  chat waits for the reset and can be opened in a terminal on the next account. */
   private async lookAtChats(config: Config, view: AccountView): Promise<void> {
@@ -955,7 +959,7 @@ export class Rotator {
       // a guess from the selected account:
       // - used up or set aside: the chat is taken to be on it, and the next account is picked;
       // - known to have room: the selection moved on since the chat started, so it starts there;
-      // - no numbers (OpenCode and Devin report none): it starts there when OAH itself moved
+      // - no numbers (a service that reports none): it starts there when OAH itself moved
       //   the selection onto it within the last day (the chat's account was left then, and a
       //   second press does not go round the accounts); otherwise the next account is picked,
       //   as the button says, or this one when no other has room.
@@ -1305,7 +1309,7 @@ export class Rotator {
         raw = server ? await this.deps.cli.listAccounts(server) : await this.deps.cli.listAccounts(undefined, { refreshStaleUsage: true })
         parsed = parseAccounts(raw)
         if (preferDirect) {
-          quotaProfiles = { claude: raw.claude, codex: raw.codex, antigravity: raw.antigravity, opencode: raw.opencode, devin: raw.devin }
+          quotaProfiles = { claude: raw.claude, codex: raw.codex, antigravity: raw.antigravity }
         }
       } catch (error) {
         if (!quotaProfiles || !current?.rawSeats) throw error
@@ -2472,9 +2476,10 @@ export class Rotator {
         await this.park(pane, from, chain, config, reason)
         return
       }
-      if (ahead && from && config.waitForReset) {
-        // The short-wait rule: a move re-reads the whole conversation without cache, so when the
-        // account being left is back in a few minutes, waiting is cheaper.
+      if (ahead && advisory && from && config.waitForReset) {
+        // The short-wait rule: for advisory (early/idle) moves, a move re-reads the whole
+        // conversation without cache, so when the account being left is back in a few minutes,
+        // waiting is cheaper. At a real limit, hand off to the available healthy account right away.
         const resumeAt = shortWait(
           this.sourceReset(from, leave?.assessment, advisory, now, pane.server),
           projectedRunwayMs(this.recentOf(target, pane.server), context?.panes[target.key] ?? 0, now),
@@ -2735,7 +2740,7 @@ export class Rotator {
 
   /** Can this pane go on as the same session, with its context, on another account? Only then is
    *  it moved as advice (early, idle, expiring quota, switch-back). A service that hands off
-   *  (Codex, Antigravity, OpenCode, Devin), or a pane Orca gives no session id for, would start a
+   *  (Codex, Antigravity), or a pane Orca gives no session id for, would start a
    *  new session from a summary: that is done only at a real limit, or when the user asks. */
   private resumes(pane: Pick<PaneInfo, 'agent' | 'sessionId'>): boolean {
     return !!pane.sessionId && ADAPTERS[pane.agent].resume === 'by-session-id'
@@ -3701,6 +3706,17 @@ export class Rotator {
   private async exactResume(pane: PaneInfo, agentId: string): Promise<{ terminalId?: string; sessionId?: string; ended: boolean }> {
     const exit = ADAPTERS[pane.agent].exit
     let sessionId = pane.sessionId
+    if (!sessionId && pane.workspaceId) {
+      // Orca's Agent Session History names no pane, so its id is taken only when it cannot be
+      // another pane's: exactly one session of this agent runs in the workspace.
+      const listed = await this.deps.host.call('agent.listSessions', { workspaceId: pane.workspaceId, limit: 50 }).catch(() => null)
+      const sessions = Array.isArray(listed?.sessions) ? (listed.sessions as { sessionId?: unknown; agent?: unknown; running?: unknown }[]) : []
+      const running = sessions.filter((s) => (s.agent === agentId || s.agent === pane.agent) && s.running === true && typeof s.sessionId === 'string' && s.sessionId.length > 0)
+      if (running.length === 1 && listed?.truncated !== true) {
+        sessionId = running[0]!.sessionId as string
+        this.deps.log(`${pane.agent} ${pane.terminalId}: Orca's session history gives session ${sessionId}`)
+      }
+    }
     if (!sessionId) {
       if (!exit) return { ended: false }
       try {
@@ -4075,7 +4091,7 @@ export class Rotator {
     }
   }
 
-  /** For summary hand-offs (Antigravity, Codex, OpenCode, Devin), Orca's plugin `agent.launch`
+  /** For summary hand-offs (Antigravity, Codex), Orca's plugin `agent.launch`
    *  starts the CLI and delivers `prompt` once the composer appears. When an account switch triggers
    *  re-authentication ("Signing in...") or a slow boot, Orca's post-launch prompt delivery can
    *  time out and leave an empty terminal. Wait until the new session is ready, verify whether the
@@ -4094,7 +4110,7 @@ export class Rotator {
     const endMarker = HANDOFF_END
     let settled = false
     let blocked = false
-    for (let i = 0; i < 45; i++) {
+    for (let i = 0; i < 25; i++) {
       await this.deps.sleep(1000)
       const [{ agents }, screen] = await Promise.all([
         this.deps.host.call('agents.list', { workspaceId }).catch(() => ({ agents: [] })),
@@ -4125,14 +4141,15 @@ export class Rotator {
       // If Orca's own post-launch prompt delivery started a turn (even when bracketed paste hid the
       // raw prompt lines), the new session is already working on the hand-off.
       if (row?.state === 'working') return 'ready'
-      // If a background pane still has no agent row and no terminal output after several seconds,
-      // adopt it into a real tab so headless PTYs attach cleanly.
-      if (!row && lines.length === 0 && i === 5) {
+      // If a background pane still has no agent row after a couple seconds, adopt it into a real
+      // tab so headless PTYs attach and render cleanly.
+      if (!row && i === 2) {
         await onSilentBoot?.()
       }
       const readyByRow = !!row && (row.state === 'waiting' || row.state === 'done')
       const readyByComposer = !row && i >= 3 && hasPromptGlyph
-      if (!readyByRow && !readyByComposer) {
+      const readyByOutput = !row && i >= 8 && lines.length > 0
+      if (!readyByRow && !readyByComposer && !readyByOutput) {
         settled = false
         continue
       }

@@ -4,7 +4,7 @@ import { existsSync, watch, type FSWatcher } from 'node:fs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { nodeCli } from './core/cli.ts'
 import { Rotator, type Deps, type StatusEvent } from './core/engine.ts'
-import { PROVIDER_NAME } from './core/labels.ts'
+import { NOTICE_TITLE, PROVIDER_NAME } from './core/labels.ts'
 import { ALL_SETTINGS, checked, LEGACY_KEYS, settingValues, upgradedValues, wasManual, type SettingValues } from './core/settings.ts'
 import { LIVE_KEY, liveFileName } from './core/live-usage.ts'
 import { DATA_DIR, LIVE_DIR } from './core/statusline.ts'
@@ -364,7 +364,7 @@ export async function activateWith(
           await rotator.setPaused(true)
           await orca.storage.set(MANUAL_KEY, true as never)
           await orca.host
-            .call('notifications.show', { title: 'Auto Hand-off', body: 'Your earlier settings kept Auto Hand-off from handing sessions off by itself. Those settings are gone, so automatic hand-off is paused instead; turn Automatic hand-off on in the panel when you want it.' })
+            .call('notifications.show', { title: NOTICE_TITLE, body: 'Your earlier settings kept Auto Hand-off from handing sessions off by itself. Those settings are gone, so automatic hand-off is paused instead; turn Automatic hand-off on in the panel when you want it.' })
             .catch(() => undefined)
         }
         for (const [key, value] of Object.entries(upgradedValues(stored))) {

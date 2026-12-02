@@ -33,6 +33,11 @@ type Act = {
   serviceOn: boolean
 }
 
+/** A notification as it reads on screen: the service it is sent under (its title), then its body.
+ *  Other titles are not part of the sentence. */
+const SERVICES = ['Claude', 'Codex', 'Antigravity']
+const shownNote = (n: any): string => (SERVICES.includes(String(n?.title)) ? `${n.title}: ${String(n.body)}` : String(n?.body))
+
 function world(options: {
   panes: Pane[]
   tails: Record<string, string[]>
@@ -151,7 +156,7 @@ function world(options: {
   const act = (kind: Act['kind'], extra: Partial<Act> = {}) => {
     const pane = panes.find((p) => p.terminalId === extra.terminalId)
     const agent = extra.agent ?? pane?.agent
-    const service = agent === 'opencode2' ? 'opencode' : agent
+    const service = agent
     acts.push({
       kind,
       ...(agent ? { agent } : {}),
@@ -432,7 +437,7 @@ test('a Claude limit Orca has no session for is left open with the command that 
   assert.deepEqual(asked, ['t1'])
   assert.equal(w.host.callsOf('agent.resume').length, 0)
   assert.equal(w.host.callsOf('terminal.close').length, 0)
-  const notes = w.host.callsOf('notifications.show').map((n: any) => String(n.body))
+  const notes = w.host.callsOf('notifications.show').map(shownNote)
   assert.equal(notes.filter((n) => n.includes('claude --resume 3400f9d3-f91d-459a-9903-00f6d8ef5782')).length, 1, notes.join('\n'))
   const entry = stored(w).history.find((h) => h.terminalId === 't1')
   assert.equal(entry?.result, 'failed')
@@ -453,7 +458,7 @@ test('a session whose transcript could not be made ready gets no bare resume com
   })
   const worker = await w.mount()
   await w.rotator.tick()
-  const note = w.host.callsOf('notifications.show').map((n: any) => String(n.body)).find((n) => n.includes('3400f9d3')) ?? ''
+  const note = w.host.callsOf('notifications.show').map(shownNote).find((n) => n.includes('3400f9d3')) ?? ''
   assert.ok(!note.includes('claude --resume'), note)
   assert.match(note, /could not be made ready on the active account: see History/)
   const entry = stored(w).history.find((h) => h.terminalId === 't1')
@@ -1294,7 +1299,7 @@ test('Codex: when the resume and the summary both fail, the notice says how to c
   const worker = await w.mount()
   w.host.respond('agent.launch', () => { throw Object.assign(new Error('launch refused'), { code: 'action_failed' }) })
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  const notes = w.host.callsOf('notifications.show').map((n: any) => String(n.body))
+  const notes = w.host.callsOf('notifications.show').map(shownNote)
   assert.ok(notes.some((n) => n.includes(`codex resume ${CODEX_ID}`)), notes.join('\n'))
   assert.equal(stored(w).history.at(-1)?.resume, `codex resume ${CODEX_ID}`)
   assert.equal(stored(w).history.at(-1)?.sessionId, CODEX_ID)
@@ -2221,12 +2226,10 @@ test('focus supports all Orca providers and clears when switching to an unsuppor
       { terminalId: 't-codex', agent: 'codex', state: 'done', stateStartedAt: 12 },
       { terminalId: 't-agy', agent: 'antigravity', state: 'done', stateStartedAt: 13 },
       { terminalId: 't-oc', agent: 'opencode', state: 'done', stateStartedAt: 14 },
-      { terminalId: 't-oc2', agent: 'opencode2', state: 'done', stateStartedAt: 15 },
-      { terminalId: 't-devin', agent: 'devin', state: 'done', stateStartedAt: 16 },
       { terminalId: 't-hermes', agent: 'hermes', state: 'working', stateStartedAt: 20 }
     ],
     tails: {},
-    focusedTerminals: ['t-claude', 't-teams', 't-codex', 't-agy', 't-oc', 't-oc2', 't-devin', 't-hermes', 't-shell'],
+    focusedTerminals: ['t-claude', 't-teams', 't-codex', 't-agy', 't-oc', 't-hermes', 't-shell'],
     activeTerminals: ['t-claude']
   }
   const w = world(options)
@@ -2236,10 +2239,7 @@ test('focus supports all Orca providers and clears when switching to an unsuppor
   for (const [term, expected] of [
     ['t-teams', 'claude'],
     ['t-codex', 'codex'],
-    ['t-agy', 'antigravity'],
-    ['t-oc', 'opencode'],
-    ['t-oc2', 'opencode'],
-    ['t-devin', 'devin']
+    ['t-agy', 'antigravity']
   ] as const) {
     options.activeTerminals = [term]
     assert.deepEqual(await worker.request('rotator.focus', {}), { focused: expected }, term)
@@ -2247,6 +2247,8 @@ test('focus supports all Orca providers and clears when switching to an unsuppor
   // Switching to an unsupported agent tab (hermes) clears focused instead of falling back to another tab.
   options.activeTerminals = ['t-hermes']
   assert.deepEqual(await worker.request('rotator.focus', {}), {})
+  options.activeTerminals = ['t-oc']
+  assert.deepEqual(await worker.request('rotator.focus', {}), {}, 'OpenCode is not handed off, so it is not a service here')
   assert.equal((await worker.request('rotator.snapshot', {})).focused, undefined)
   // Switching to a plain shell terminal tab clears focused.
   options.activeTerminals = ['t-claude']
@@ -3180,7 +3182,7 @@ test('settings: every setting the panel shows is in orca-plugin.json, with the s
   }
   // Nothing in the manifest the panel leaves out but the services (Accounts tab) and the account order (arrows).
   const shown = new Set(ALL_SETTINGS.map((x) => x.key))
-  assert.deepEqual([...listed.keys()].filter((k) => !shown.has(k)).sort(), ['chain', 'service_antigravity', 'service_claude', 'service_codex', 'service_devin', 'service_opencode'])
+  assert.deepEqual([...listed.keys()].filter((k) => !shown.has(k)).sort(), ['chain', 'service_antigravity', 'service_claude', 'service_codex'])
 })
 
 test('the panel is told the mode and when sessions hand off', async () => {
@@ -3319,7 +3321,7 @@ test('model cap, Auto: with no known room and no fallback model the next account
 
 // ---- Smart at work: leaving early, selection-only changes, short waits -------------------------
 
-const lastNote = (w: { host: { callsOf(method: string): any[] } }): string => w.host.callsOf('notifications.show').at(-1)?.body ?? ''
+const lastNote = (w: { host: { callsOf(method: string): any[] } }): string => w.host.callsOf('notifications.show').map(shownNote).at(-1) ?? ''
 
 /** A Claude pane on c1 between turns, with ordinary output; c2 is known to have room. */
 const calm = (claudeUsage: { session: number; weekly: number; sessionReset?: number; weeklyReset?: number }, extra: Partial<Parameters<typeof world>[0]> = {}) =>
@@ -3792,47 +3794,18 @@ test('Auto: an account left as Low is not gone back to within its 5-hour window,
   await worker.deactivate()
 })
 
-test('Auto: short wait. An account that resets within 5 minutes is waited for, not left', async () => {
-  // A limit, c1's 5-hour window resets in 4 minutes, and c2 would be free to take the session.
+test('Auto: at a limit, when another healthy account is available, hand off immediately even if the current account resets soon', async () => {
+  // A limit, c1's 5-hour window resets in 4 minutes, and c2 is free to take the session.
   const usage = { session: 100, weekly: 40, sessionReset: 1_000_000 + 4 * MIN }
   const w = calm(usage, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] } })
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.deepEqual(selects(w), [])
-  assert.equal(w.host.callsOf('terminal.close').length, 0)
-  let state = stored(w)
-  assert.deepEqual(state.waiting.map((x) => [x.terminalId, x.hold, x.wakeAt]), [['t1', 'short', 1_000_000 + 4 * MIN]])
-  assert.equal(state.history.at(-1)?.result, 'waiting')
-  assert.equal(state.history.at(-1)?.why, 'one resets in 4 min; waiting is cheaper than handing off, which re-reads the whole conversation')
-  assert.match(lastNote(w), /^Claude: one resets in 4 min\. The session waits and continues there/)
-  // Another account having room does not end a short wait early.
-  w.advance(2 * MIN)
-  await w.rotator.tick()
-  assert.deepEqual(selects(w), [])
-  assert.equal(stored(w).waiting.length, 1)
-  // The window has reset: the session continues where it is. Nothing is closed or resumed.
-  w.advance(2 * MIN + 1000)
-  usage.session = 0
-  usage.sessionReset = 1_000_000 + 5 * 3_600_000
-  await w.rotator.tick()
-  state = stored(w)
-  assert.equal(state.waiting.length, 0)
-  assert.deepEqual(w.typed, [{ terminalId: 't1', text: 'Continue.' }])
-  assert.equal(w.host.callsOf('terminal.close').length, 0)
-  assert.equal(w.host.callsOf('agent.resume').length, 0)
-  assert.deepEqual(selects(w), [])
-  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'reset', result: 'retried', from: 'claude:c1', to: 'claude:c1', why: 'one has reset; the session continues there' })
+  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.equal(w.host.callsOf('terminal.close').length, 1)
+  assert.equal(stored(w).waiting.length, 0)
   await worker.deactivate()
 
-  // 6 minutes away is not short: the session moves as usual.
-  const far = calm({ session: 100, weekly: 40, sessionReset: 1_000_000 + 6 * MIN }, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] } })
-  const fw = await far.mount()
-  await fw.emit('agent.status.changed', statusEvent('t1'))
-  assert.deepEqual(selects(far), ['select claude c2'])
-  assert.equal(stored(far).waiting.length, 0)
-  await fw.deactivate()
-
-  // Low (not at a limit) and resetting in 4 minutes: the session simply stays.
+  // Low (not at a limit) and resetting in 4 minutes: the session simply stays (shortWait applies to advisory moves).
   const low = calm({ session: 98, weekly: 40, sessionReset: 1_000_000 + 4 * MIN })
   const lw = await low.mount()
   await lw.emit('agent.status.changed', statusEvent('t1'))
@@ -3842,9 +3815,7 @@ test('Auto: short wait. An account that resets within 5 minutes is waited for, n
   await lw.deactivate()
 })
 
-test('Auto: short wait when the best target would run out before the source is back', async () => {
-  // c1 is at its limit and back in 12 minutes. c2, the only other account, has filled by 2 points
-  // a minute and has 45 left: about 22 minutes, under three horizons, and c1 is back before that.
+test('Auto: at a limit, hand off to the best available target even if it has shorter runway', async () => {
   const usage = { session: 40, weekly: 40, sessionReset: 1_000_000 + 30 * MIN }
   const inactiveClaude: Record<string, { session: number; weekly: number }> = { c2: { session: 19, weekly: 5 } }
   const w = calm(usage, { tails: { t1: [...fx.CLAUDE_TALKING_ABOUT_LIMITS] }, inactiveClaude })
@@ -3858,8 +3829,8 @@ test('Auto: short wait when the best target would run out before the source is b
   usage.session = 100
   w.tails.t1 = [...fx.CLAUDE_LIMIT_NO_RESET]
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.deepEqual(selects(w), [])
-  assert.deepEqual(stored(w).waiting.map((x) => [x.hold, x.wakeAt]), [['short', 1_000_000 + 30 * MIN]])
+  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.equal(stored(w).waiting.length, 0)
   await worker.deactivate()
 })
 
@@ -3987,15 +3958,16 @@ test('Auto: a session is not moved when the fresh reading shows its account is n
   await worker.deactivate()
 })
 
-test('Auto: a short wait never types into a pane that holds unsent text', async () => {
+test('Auto: a parked wait never types into a pane that holds unsent text', async () => {
   const usage = { session: 100, weekly: 40, sessionReset: 1_000_000 + 4 * MIN }
-  const w = calm(usage, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] } })
+  const w = calm(usage, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] }, state: { paneSeat: { t1: 'claude:c1' }, health: { 'claude:c2': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:c3': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:system': { cooldownUntil: 1_000_000 + 180 * MIN } } } })
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.equal(stored(w).waiting[0]?.hold, 'short')
+  assert.equal(stored(w).waiting.length, 1)
+  await worker.request('rotator.waitHere', { terminalId: 't1' })
   // While waiting, the user starts typing in the parked pane and has not sent it.
   w.tails.t1 = [...fx.CLAUDE_LIMIT_NO_RESET, '╭──────────────╮', '│ > also update the docs', '╰──────────────╯']
-  w.advance(4 * MIN + 1000)
+  w.advance(60 * MIN + 1000)
   usage.session = 0
   usage.sessionReset = 1_000_000 + 5 * 3_600_000
   await w.rotator.tick()
@@ -4006,6 +3978,28 @@ test('Auto: a short wait never types into a pane that holds unsent text', async 
   assert.equal(stored(w).waiting.length, 0)
   assert.match(lastNote(w), /has reset.*unsent text/)
   await worker.deactivate()
+})
+
+test('Codex limit, Orca has no session id for the pane: the one running session in Agent Session History is resumed, with no /exit', async () => {
+  const history = (sessions: object[]) => () => ({ sessions, truncated: false })
+  const row = (sessionId: string, running: boolean) => ({ sessionId, agent: 'codex', title: 'fix parser', workspaceId: 'w1', hostId: 'local', branch: 'feat/x', createdAt: 900_000, updatedAt: 1_000_000, messageCount: 4, totalTokens: 1200, running })
+  const w = world({ panes: [{ terminalId: 't1', agent: 'codex', state: 'done', title: 'fix parser' }], tails: { t1: [...fx.CODEX_USAGE_LIMIT] } })
+  const worker = await w.mount()
+  w.host.respond('agent.listSessions', history([row('codex-old', false), row('codex-hist-1', true)]))
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'codex', sessionId: 'codex-hist-1' }])
+  assert.equal(w.typed.some((t) => t.text === '/exit'), false)
+  assert.equal(stored(w).history.at(-1)?.result, 'resumed')
+  await worker.deactivate()
+
+  // Two running sessions: the history cannot say which is this pane's, so Codex is asked (/exit).
+  const two = world({ panes: [{ terminalId: 't1', agent: 'codex', state: 'done', title: 'fix parser' }], tails: { t1: [...fx.CODEX_USAGE_LIMIT] }, exits: { t1: CODEX_EXIT } })
+  const tw = await two.mount()
+  two.host.respond('agent.listSessions', history([row('codex-a', true), row('codex-b', true)]))
+  await tw.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(two.typed.filter((t) => t.terminalId === 't1').map((t) => t.text), ['/exit'])
+  assert.deepEqual(two.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'codex', sessionId: CODEX_ID }])
+  await tw.deactivate()
 })
 
 // ---- Unsent text: a limit, or the wake of a parked session, never closes such a pane ------------
@@ -4096,7 +4090,7 @@ test('unsent text Orca reports apart from the screen: no early move, no retry an
   await worker.deactivate()
 })
 
-const notes = (w: { host: { callsOf(method: string): any[] } }): string[] => w.host.callsOf('notifications.show').map((c: any) => c.body as string)
+const notes = (w: { host: { callsOf(method: string): any[] } }): string[] => w.host.callsOf('notifications.show').map(shownNote)
 
 /** A Claude pane known to run on c1 that stopped on a limit while the user was typing in it. */
 const limitedWithDraft = (extra: Partial<Parameters<typeof world>[0]> = {}) =>
@@ -4895,7 +4889,7 @@ test('per server: a Claude limit with no session id on a paired server is not lo
   const worker = await w.mount()
   await worker.emit('agent.status.changed', w.event('tr1', 'w-remote'))
   assert.deepEqual(asked, [])
-  const notes = w.host.callsOf('notifications.show').map((n: any) => String(n.body))
+  const notes = w.host.callsOf('notifications.show').map(shownNote)
   assert.ok(notes.some((n) => /session ID unavailable/.test(n)), notes.join('\n'))
   assert.ok(!notes.some((n) => n.includes('claude --resume')), notes.join('\n'))
   await worker.deactivate()
@@ -5164,12 +5158,13 @@ test('model cap: the fallback model is never typed into a turn the user started 
   }
 })
 
-test('Auto: a short wait never types into a turn the user started while the accounts were read', async () => {
+test('Auto: a parked wait never types into a turn the user started while the accounts were read', async () => {
   const usage = { session: 100, weekly: 40, sessionReset: 1_000_000 + 4 * MIN }
   let listings = 0
   let armed = false
   const w = calm(usage, {
     tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] },
+    state: { health: { 'claude:c2': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:c3': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:system': { cooldownUntil: 1_000_000 + 180 * MIN } } },
     // The wake has seen the pane between turns and reads the accounts afresh (live: seconds); the
     // tick's own read comes first.
     onListAccounts: async () => {
@@ -5178,8 +5173,8 @@ test('Auto: a short wait never types into a turn the user started while the acco
   })
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.equal(stored(w).waiting[0]?.hold, 'short')
-  w.advance(4 * MIN + 1000)
+  assert.equal(stored(w).waiting.length, 1)
+  w.advance(60 * MIN + 1000)
   usage.session = 0
   usage.sessionReset = 1_000_000 + 5 * 3_600_000
   armed = true
@@ -5401,14 +5396,14 @@ test('fail closed: after a move, the first message is not typed into a pane Orca
   await worker.deactivate()
 })
 
-test('fail closed: a short wait that is over keeps waiting while Orca cannot say whether typing is safe', async () => {
+test('fail closed: a parked wait that is over keeps waiting while Orca cannot say whether typing is safe', async () => {
   const usage = { session: 100, weekly: 40, sessionReset: 1_000_000 + 4 * MIN }
   const drafts: Record<string, string> = {}
-  const w = calm(usage, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] }, drafts })
+  const w = calm(usage, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] }, drafts, state: { health: { 'claude:c2': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:c3': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:system': { cooldownUntil: 1_000_000 + 180 * MIN } } } })
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.equal(stored(w).waiting[0]?.hold, 'short')
-  w.advance(4 * MIN + 1000)
+  assert.equal(stored(w).waiting.length, 1)
+  w.advance(60 * MIN + 1000)
   usage.session = 0
   usage.sessionReset = 1_000_000 + 5 * 3_600_000
   drafts.t1 = '!'
@@ -5645,26 +5640,26 @@ const onTab = (extra: Partial<Parameters<typeof world>[0]> = {}) => {
   }
   return { options, w: world(options) }
 }
-const bodies = (w: { host: { callsOf(m: string): unknown[] } }) => w.host.callsOf('notifications.show').map((n: any) => String(n.body))
+const bodies = (w: { host: { callsOf(m: string): unknown[] } }) => w.host.callsOf('notifications.show').map(shownNote)
 
 test('the terminal you are on: a limit there waits out a countdown with no sign of you, then hands off', async () => {
   const { w } = onTab()
   const worker = await w.mount()
-  // Past the start-up, when the user is taken to be here (5 minutes).
+  // Past the start-up, when the user is taken to be here (5 minutes in onTab).
   w.advance(301_000)
   await worker.emit('agent.status.changed', statusEvent('t1'))
   assert.equal(w.host.callsOf('agent.resume').length, 0)
   const held = w.rotator.snapshot().waiting.find((x) => x.terminalId === 't1')
   assert.ok(held?.activeSince !== undefined && held.countdownUntil !== undefined, JSON.stringify(held))
   // ("Ask me first" asks, and says the countdown in the same notice.)
-  assert.ok(bodies(w).some((b) => /Hand off the session on screen to .* now\?.* If you do not answer, it hands off in 60 s\./.test(b)), bodies(w).join(' | '))
+  assert.ok(bodies(w).some((b) => /Hand off the session on screen to .* now\?.* If you do not answer, it hands off in 20 s\./.test(b)), bodies(w).join(' | '))
   assert.equal(stored(w).history.at(-1)?.result, 'waiting')
   // Not yet: half the countdown.
-  w.advance(30_000)
+  w.advance(10_000)
   await w.rotator.tick()
   assert.equal(w.host.callsOf('agent.resume').length, 0)
   // Run out, no sign of the user: it moves, and the wait is over.
-  w.advance(31_000)
+  w.advance(11_000)
   await w.rotator.tick()
   assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'claude', sessionId: 's1' }])
   assert.deepEqual(w.rotator.snapshot().waiting, [])
@@ -5687,10 +5682,10 @@ test('the terminal you are on: a countdown that ran out while the computer slept
   const held = w.rotator.snapshot().waiting.find((x) => x.terminalId === 't1')
   assert.ok(held?.countdownUntil !== undefined && held.countdownUntil > 1_000_000 + 301_000 + 10_000 + 2 * 3_600_000, JSON.stringify(held))
   // With no sign of the user it runs out again, and then hands off.
-  w.advance(30_000)
+  w.advance(10_000)
   await w.rotator.tick()
   assert.equal(w.host.callsOf('agent.resume').length, 0)
-  w.advance(31_000)
+  w.advance(11_000)
   await w.rotator.tick()
   assert.equal(w.host.callsOf('agent.resume').length, 1)
   await worker.deactivate()
@@ -5720,13 +5715,12 @@ test('the terminal you are on: typing in its input box counts as you being there
   const drafts: Record<string, string> = {}
   const { w } = onTab({ drafts, settings: { restore_unsent_text: true } })
   const worker = await w.mount()
-  // Past the start-up, when the user is taken to be here (5 minutes).
-  w.advance(301_000)
+  w.advance(61_000)
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  w.advance(20_000)
+  w.advance(10_000)
   await w.rotator.tick()
   drafts.t1 = 'one more th'
-  w.advance(45_000)
+  w.advance(15_000)
   await w.rotator.tick()
   assert.equal(w.host.callsOf('agent.resume').length, 0, 'typing during the countdown keeps it')
   assert.equal(w.rotator.snapshot().waiting[0]?.countdownUntil, undefined)
@@ -5899,7 +5893,7 @@ test('session on screen, "Ask me first" (the default): the panel asks; Hand off 
   const held = w.rotator.snapshot().waiting[0]
   assert.equal(held?.asked, true)
   assert.ok(held?.countdownUntil !== undefined, 'no sign of you: the countdown runs while it asks')
-  assert.ok(bodies(w).some((b) => /Hand off the session on screen to .* now\? Open Auto Hand-off and press Hand off now or Not now\. If you do not answer, it hands off in 60 s\./.test(b)), bodies(w).join(' | '))
+  assert.ok(bodies(w).some((b) => /Hand off the session on screen to .* now\? Open Auto Hand-off and press Hand off now or Not now\. If you do not answer, it hands off in 20 s\./.test(b)), bodies(w).join(' | '))
   await worker.request('rotator.handoffNow', { terminalId: 't1' })
   assert.equal(w.host.callsOf('agent.resume').length, 1)
   await worker.deactivate()
@@ -6277,14 +6271,14 @@ test('the session on screen: one countdown notice and one "not handed off" notic
   for (let i = 0; i < 3; i++) {
     // You show up (the countdown stops), then leave again (it starts over).
     await worker.request('rotator.clearCooldown', { seatKey: 'claude:c9' })
-    w.advance(20_000)
+    w.advance(10_000)
     await w.rotator.tick()
     w.advance(301_000)
     await w.rotator.tick()
     await worker.request('rotator.clearCooldown', { seatKey: 'claude:c9' })
     await w.rotator.tick()
   }
-  assert.equal(bodies(w).filter((b) => /hands off (to .* )?in 60 s/.test(b)).length, 1, bodies(w).join(' | '))
+  assert.equal(bodies(w).filter((b) => /hands off (to .* )?in 20 s/.test(b)).length, 1, bodies(w).join(' | '))
   assert.equal(bodies(w).filter((b) => /was not handed off/.test(b)).length, 1, bodies(w).join(' | '))
   await worker.deactivate()
 })
@@ -6320,9 +6314,11 @@ test('notifications name the service and say times in local clock words', async 
   await worker.deactivate()
 })
 
-test('settings: "Keep the session on screen waiting" is 15 minutes in the engine’s defaults too', () => {
-  assert.equal(DEFAULT_CONFIG.presenceSeconds, 900)
-  assert.equal(configFrom({}).presenceSeconds, 900)
+test('settings: "Keep the session on screen waiting" is 1 minute in the engine’s defaults too', () => {
+  assert.equal(DEFAULT_CONFIG.presenceSeconds, 60)
+  assert.equal(configFrom({}).presenceSeconds, 60)
+  assert.equal(DEFAULT_CONFIG.countdownSeconds, 20)
+  assert.equal(configFrom({}).countdownSeconds, 20)
 })
 
 test('session on screen: an answer given while the hand-off is under way is kept (Not now, Don\u2019t hand off, pausing)', async () => {
@@ -6639,15 +6635,15 @@ test('session on screen: the tick comes when a countdown runs out, not up to a t
   assert.equal(w.rotator.countdownDueIn(), undefined)
   w.advance(301_000)
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.equal(w.rotator.countdownDueIn(), 60_000)
-  w.advance(45_000)
-  assert.equal(w.rotator.countdownDueIn(), 15_000)
-  assert.equal(nextTickMs(30_000, w.rotator.countdownDueIn()), 15_250)
+  assert.equal(w.rotator.countdownDueIn(), 20_000)
+  w.advance(10_000)
+  assert.equal(w.rotator.countdownDueIn(), 10_000)
+  assert.equal(nextTickMs(30_000, w.rotator.countdownDueIn()), 10_250)
   // Paused, nothing counts down; one that has run out is the ordinary tick's.
   await w.rotator.setPaused(true)
   assert.equal(w.rotator.countdownDueIn(), undefined)
   await w.rotator.setPaused(false)
-  w.advance(20_000)
+  w.advance(15_000)
   assert.equal(w.rotator.countdownDueIn(), undefined)
   assert.equal(nextTickMs(30_000, undefined), 30_000)
   assert.equal(nextTickMs(30_000, 60_000), 30_000)
@@ -6719,11 +6715,11 @@ test('Codex hand-off after a wait: the summary names the limit and never repeats
 test('a waiting session that goes on where it is: a first message that cannot be typed is said, and the tick goes on', async () => {
   const usage = { session: 100, weekly: 40, sessionReset: 1_000_000 + 4 * MIN }
   let fail = false
-  const w = calm(usage, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] }, refuseHostSend: true, failSend: () => fail })
+  const w = calm(usage, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] }, refuseHostSend: true, failSend: () => fail, state: { health: { 'claude:c2': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:c3': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:system': { cooldownUntil: 1_000_000 + 180 * MIN } } } })
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.equal(stored(w).waiting[0]?.hold, 'short')
-  w.advance(4 * MIN + 1000)
+  assert.equal(stored(w).waiting.length, 1)
+  w.advance(60 * MIN + 1000)
   usage.session = 0
   usage.sessionReset = 1_000_000 + 5 * 3_600_000
   fail = true
@@ -6743,14 +6739,15 @@ test('pause stops a waiting session from going on where it is, also when it come
   let w!: ReturnType<typeof calm>
   w = calm(usage, {
     tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] },
+    state: { health: { 'claude:c2': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:c3': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:system': { cooldownUntil: 1_000_000 + 180 * MIN } } },
     onListAccounts: async () => {
       if (pauseNow && ++reads === 2) await w.rotator.setPaused(true)
     }
   })
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.equal(stored(w).waiting[0]?.hold, 'short')
-  w.advance(4 * MIN + 1000)
+  assert.equal(stored(w).waiting.length, 1)
+  w.advance(60 * MIN + 1000)
   usage.session = 0
   usage.sessionReset = 1_000_000 + 5 * 3_600_000
   pauseNow = true
@@ -7059,12 +7056,12 @@ test('restart while the session on screen counts down: you are taken to be here,
   // Still asked in the panel, and nothing said twice.
   assert.equal(stored(w).waiting[0]!.asked, true)
   assert.equal(bodies(w).length, 0, bodies(w).join(' | '))
-  // No sign of you for 5 minutes: it counts down again, and the tick is set to its end.
+  // No sign of you for 5 minutes (onTab): it counts down again, and the tick is set to its end.
   w.advance(301_000)
   await w.rotator.tick()
   assert.equal(w.host.callsOf('terminal.close').length, 0)
-  assert.equal(w.rotator.countdownDueIn(), 60_000)
-  w.advance(61_000)
+  assert.equal(w.rotator.countdownDueIn(), 20_000)
+  w.advance(21_000)
   await w.rotator.tick()
   assert.equal(w.host.callsOf('agent.resume').length, 1)
   assert.equal(stored(w).waiting.length, 0)
@@ -7500,7 +7497,7 @@ test('pause, and a service’s Automatic hand-off off, stop every automatic path
     },
     { name: 'a waiting session whose time has come (handed off)', make: () => parkedWorld(), arm: turnEnds, fire: later(11 * MIN) },
     { name: 'a waiting session whose own account reset (goes on where it is)', make: () => claude(fx.CLAUDE_LIMIT_NO_RESET, { state: { health: othersCooling } }), arm: turnEnds, fire: later(61 * MIN) },
-    { name: 'a short wait for its own account', make: () => calm({ ...shortReset }, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] }, laterClaudeUsage: { session: 5, weekly: 5 }, state: { paneSeat: { t1: 'claude:c1' }, health: { 'claude:c1': { cooldownUntil: 1_000_000 + 4 * MIN, resetKnown: true } } } }), arm: turnEnds, fire: later(4 * MIN + 1000) },
+    { name: 'a parked wait for its own account', make: () => calm({ ...shortReset }, { tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] }, laterClaudeUsage: { session: 5, weekly: 5 }, state: { paneSeat: { t1: 'claude:c1' }, health: { ...othersCooling, 'claude:c1': { cooldownUntil: 1_000_000 + 4 * MIN, resetKnown: true } } } }), arm: turnEnds, fire: later(4 * MIN + 1000) },
     {
       name: 'a hand-off that waited for unsent text, once the text is gone',
       make: () => {
@@ -7669,10 +7666,10 @@ test('fail closed: settings that cannot be read stay as last read; a service tha
   assert.equal(logged.length, 1, 'said once')
   // What the worker itself stored meanwhile counts, though it cannot be read back.
   read.wrote('service_codex', false)
-  assert.deepEqual([(await read()).services.codex, (await read()).services.claude, (await read()).services.devin], [false, false, true])
+  assert.deepEqual([(await read()).services.codex, (await read()).services.claude, (await read()).services.antigravity], [false, false, true])
   // Never read at all: every service off, so no automatic action runs on defaults.
   const blind = await configReader({ settings: { get: async () => Promise.reject(new Error('no host')) } } as never)()
-  assert.deepEqual(Object.values(blind.services), [false, false, false, false, false])
+  assert.deepEqual(Object.values(blind.services), [false, false, false])
 })
 
 test('upgrade: "Wait for reset" off and an order followed in 0.2 custom mode carry over; leftovers under Smart do not', () => {
@@ -9064,270 +9061,6 @@ test('Antigravity early hand-off keeps the old pane open if the new agy session 
   await worker.deactivate()
 })
 
-test('OpenCode summary hand-off also verifies readiness and sends a dropped prompt before closing the old pane', async () => {
-  let active = 'oc-1'
-  let reads = 0
-  const events: string[] = []
-  const typed: { terminalId: string; text: string }[] = []
-  const panes: any[] = [{ terminalId: 't1', agent: 'opencode', state: 'waiting', title: 'refactor' }]
-  const opencodeAccounts = (activeId: string) => {
-    const base = fx.accountList() as Record<string, any>
-    base.opencode = {
-      accounts: [
-        { id: 'oc-1', email: 'oc1@example.test', label: 'oc1@example.test' },
-        { id: 'oc-2', email: 'oc2@example.test', label: 'oc2@example.test' }
-      ],
-      activeAccountId: activeId
-    }
-    return base
-  }
-  const cli: Cli = {
-    async listAccounts() { return opencodeAccounts(active) },
-    async select(_provider, id) { active = id; events.push(`select:${id}`) },
-    async closeTerminal(id) { events.push(`close-cli:${id}`) },
-    async sendText(id, text) { typed.push({ terminalId: id, text }); events.push(`type-cli:${id}`) },
-    async git() { return '' },
-    async activeTerminals() { return panes.map((p) => p.terminalId) },
-    async visibleTerminals() { return panes.map((p) => p.terminalId) },
-    async draft() { return '' }
-  }
-  const host = mockHost({
-    settings: {},
-    storage: {},
-    results: {
-      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
-      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
-      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
-      'terminal.read': ({ terminalId }: { terminalId: string }) => {
-        if (terminalId === 't1') return { lines: ['Refactored module.', '> '], truncated: false }
-        reads++
-        if (reads === 1) return { lines: ['Authenticating...'], truncated: false }
-        return { lines: ['OpenCode ready', '❯ '], truncated: false }
-      },
-      'agent.launch': ({ agent }: { agent: string }) => {
-        events.push(`launch:${agent}`)
-        panes.push({ terminalId: 't2', agent: 'opencode', state: 'waiting' })
-        return { terminalId: 't2' }
-      },
-      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => {
-        typed.push({ terminalId, text })
-        events.push(`type:${terminalId}`)
-        return { accepted: true }
-      },
-      'terminal.close': ({ terminalId }: { terminalId: string }) => {
-        events.push(`close:${terminalId}`)
-        const idx = panes.findIndex((p) => p.terminalId === terminalId)
-        if (idx >= 0) panes.splice(idx, 1)
-        return { closed: true }
-      },
-      'notifications.show': { delivered: true },
-      'statusBar.update': { ok: true }
-    }
-  })
-  const worker = await mountWorker(
-    { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
-    { host }
-  )
-  const res = await worker.request('rotator.switchTo', { seatKey: 'opencode:oc-2' })
-  assert.match(res.message, /handed off/i)
-  // Multi-line summary: pasted bracketed, then Enter on its own.
-  assert.equal(typed.length, 2)
-  assert.match(typed[0]!.text, /^\u001b\[200~Continue work from a coding session that OpenCode was running in this workspace on another account\./)
-  assert.equal(typed[1]!.text, '\r')
-  assert.deepEqual(events, ['select:oc-2', 'launch:opencode', 'type:t2', 'type:t2', 'close:t1'])
-  await worker.deactivate()
-})
-
-/** OpenCode with two accounts, no panes, and the chats `orca agent list` reports. */
-function openCodeChats(options: { chats: () => ChatInfo[]; /** oc-1 is set aside (a limit) until then. */ coolingUntil?: number; conversation?: Record<string, { prompts: string[]; reply: string | null }>; launchFails?: boolean | (() => boolean) }) {
-  let active = 'oc-1'
-  let clock = 1_000_000
-  const events: string[] = []
-  const typed: { terminalId: string; text: string }[] = []
-  const panes: any[] = []
-  const accounts = () => {
-    const base = fx.accountList() as Record<string, any>
-    base.opencode = {
-      accounts: [
-        { id: 'oc-1', email: 'oc1@example.test', label: 'oc1@example.test' },
-        { id: 'oc-2', email: 'oc2@example.test', label: 'oc2@example.test' }
-      ],
-      activeAccountId: active
-    }
-    return base
-  }
-  const cli: Cli = {
-    async listAccounts() { return accounts() },
-    async select(_provider, id) { active = id; events.push(`select:${id}`) },
-    async closeTerminal(id) { events.push(`close-cli:${id}`) },
-    async sendText(id, text) { typed.push({ terminalId: id, text }) },
-    async git() { return '' },
-    async activeTerminals() { return panes.map((p) => p.terminalId) },
-    async visibleTerminals() { return panes.map((p) => p.terminalId) },
-    async draft() { return '' },
-    async chats() { return options.chats() },
-    async chatConversation(sessionId) { events.push(`read:${sessionId}`); return options.conversation?.[sessionId] ?? null }
-  }
-  let launchedPrompt = ''
-  const health = options.coolingUntil ? { 'opencode:oc-1': { cooldownUntil: options.coolingUntil, reason: 'usage limit', resetKnown: true } } : {}
-  const host = mockHost({
-    settings: {},
-    storage: { 'migrated-manual': true as never, state: { paused: false, health, paneSeat: {}, seen: {}, apiRetries: {}, modelStep: {}, waiting: [], history: [] } as never },
-    results: {
-      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'w1', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false },
-      'workspace.readContext': () => ({ workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: panes.map((p) => ({ id: p.terminalId })) }),
-      'agents.list': () => ({ agents: panes.map((p) => ({ title: null, task: null, stateStartedAt: 1, sessionId: null, ...p })) }),
-      'terminal.read': () => ({ lines: [launchedPrompt.split('\n')[0]!, '❯ '], truncated: false }),
-      'agent.launch': ({ agent, workspaceId, prompt }: { agent: string; workspaceId: string; prompt: string }) => {
-        if (typeof options.launchFails === 'function' ? options.launchFails() : options.launchFails) throw new Error('agent_not_installed')
-        events.push(`launch:${agent}:${workspaceId}`)
-        launchedPrompt = prompt
-        panes.push({ terminalId: 't9', agent: 'opencode', state: 'working' })
-        return { terminalId: 't9' }
-      },
-      'terminal.sendText': ({ terminalId, text }: { terminalId: string; text: string }) => { typed.push({ terminalId, text }); return { accepted: true } },
-      'terminal.close': ({ terminalId }: { terminalId: string }) => { events.push(`close:${terminalId}`); return { closed: true } },
-      'terminal.focus': { ok: true },
-      'notifications.show': { delivered: true },
-      'statusBar.update': { ok: true }
-    }
-  })
-  let rotator!: Rotator
-  const mount = () =>
-    mountWorker(
-      { default: async (orca: OrcaWorkerApi) => { rotator = await activateWith(likeOrca(orca), { cli, now: () => clock, sleep: async () => undefined }, { tick: false }) } },
-      { host }
-    )
-  return { host, events, typed, mount, prompt: () => launchedPrompt, get rotator() { return rotator }, advance(ms: number) { clock += ms } }
-}
-
-test('Chats that keep their account: shown in the panel, and said once when the account is used up', async () => {
-  const chats = (): ChatInfo[] => [
-    { sessionId: 'oc-chat', agent: 'opencode', state: 'done', updatedAt: 1_000_000 - 5 * MIN, title: 'Refactor the parser', workspaceId: 'w1' },
-    { sessionId: 'cl-chat', agent: 'claude', state: 'working', updatedAt: 1_000_000, workspaceId: 'w1' },
-    { sessionId: 'old', agent: 'opencode', state: 'done', updatedAt: 1_000_000 - 48 * 60 * MIN, workspaceId: 'w1' }
-  ]
-  const said = (w: { host: { callsOf(m: string): unknown[] } }) => bodies(w).filter((b) => /^OpenCode: oc1 cannot be used for now \(used up, or set aside after a limit\)\. A OpenCode chat keeps the account it started on/.test(b))
-  // With room: the chats are shown, and nothing is said.
-  const calmWorld = openCodeChats({ chats })
-  const cw = await calmWorld.mount()
-  await calmWorld.rotator.tick()
-  assert.deepEqual(calmWorld.rotator.snapshot().chats, [
-    { sessionId: 'cl-chat', provider: 'claude', state: 'working', follows: true, updatedAt: 1_000_000 },
-    { sessionId: 'oc-chat', provider: 'opencode', state: 'done', follows: false, title: 'Refactor the parser', updatedAt: 1_000_000 - 5 * MIN }
-  ])
-  assert.equal(said(calmWorld).length, 0)
-  await cw.deactivate()
-  // The account is set aside at a limit: said once, however many ticks follow, and the selection
-  // is not changed for the chat (it would not follow).
-  const w = openCodeChats({ chats, coolingUntil: 1_000_000 + 30 * MIN })
-  const worker = await w.mount()
-  await w.rotator.tick()
-  w.advance(2 * MIN)
-  await w.rotator.tick()
-  w.advance(2 * MIN)
-  await w.rotator.tick()
-  assert.equal(said(w).length, 1, bodies(w).join(' | '))
-  assert.match(said(w)[0]!, /To go on now, use Open in terminal on next account in the OAH panel\./)
-  assert.deepEqual(w.events.filter((e: string) => e.startsWith('select')), [])
-  await worker.deactivate()
-  // No chat of that service in use: nothing to say.
-  const none = openCodeChats({ chats: () => chats().filter((c) => c.agent !== 'opencode' || c.sessionId === 'old'), coolingUntil: 1_000_000 + 30 * MIN })
-  const nw = await none.mount()
-  await none.rotator.tick()
-  assert.equal(said(none).length, 0)
-  await nw.deactivate()
-})
-
-test('Open in terminal on next account: the next account is selected and a new session starts from a summary of the chat', async () => {
-  const chats: ChatInfo[] = [
-    { sessionId: 'oc-chat', agent: 'opencode', state: 'done', updatedAt: 1_000_000, title: 'Refactor the parser', workspaceId: 'w1' },
-    { sessionId: 'busy', agent: 'opencode', state: 'working', updatedAt: 1_000_000, workspaceId: 'w1' },
-    { sessionId: 'nowhere', agent: 'opencode', state: 'done', updatedAt: 1_000_000 },
-    { sessionId: 'cl-chat', agent: 'claude', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' }
-  ]
-  const w = openCodeChats({ chats: () => chats, coolingUntil: 1_000_000 + 30 * MIN, conversation: { 'oc-chat': { prompts: ['Split the parser into two files'], reply: 'Moved the lexer out; tests next.' } } })
-  const worker = await w.mount()
-  // Refused, each with its reason, and nothing started.
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'gone' })).message, /no longer open/)
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'busy' })).message, /is working/)
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'nowhere' })).message, /which workspace/)
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'cl-chat' })).message, /uses the selected account by itself/)
-  assert.deepEqual(w.events, [])
-  const res = await worker.request('rotator.chatToTerminal', { sessionId: 'oc-chat' })
-  assert.match(res.message, /^Opened in a terminal on oc2\. The chat is still open, and Orca may continue it when its account resets/)
-  assert.deepEqual(w.events, ['read:oc-chat', 'select:oc-2', 'launch:opencode:w1'])
-  assert.match(w.prompt(), /^Continue work from a coding session that OpenCode was running in this workspace on another account\./)
-  assert.match(w.prompt(), /Session: Refactor the parser\nBranch: main/)
-  assert.match(w.prompt(), /Last user prompt:\n```text\nSplit the parser into two files/)
-  assert.match(w.prompt(), /Last assistant update:\n```text\nMoved the lexer out; tests next\./)
-  const state = w.host.data().storage.state as RotatorState
-  assert.equal(state.paneSeat.t9, 'opencode:oc-2')
-  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), provider: 'opencode', reason: 'manual', result: 'handoff', terminalId: 't9', from: 'opencode:oc-1', to: 'opencode:oc-2', detail: 'from the chat "Refactor the parser"' })
-  // The chat itself is never closed or typed into.
-  assert.equal(w.events.some((e: string) => e.startsWith('close')), false)
-  await worker.deactivate()
-})
-
-test('Open in terminal on next account: a launch that fails is said with the account that is now selected, and kept in History', async () => {
-  const w = openCodeChats({ launchFails: true, coolingUntil: 1_000_000 + 30 * MIN, chats: () => [{ sessionId: 'oc-chat', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' }] })
-  const worker = await w.mount()
-  const res = await worker.request('rotator.chatToTerminal', { sessionId: 'oc-chat' })
-  assert.match(res.message, /^Could not open the chat in a terminal: .*agent_not_installed.*\. New sessions now start on oc2\.$/)
-  const state = w.host.data().storage.state as RotatorState
-  assert.equal(state.history.some((h) => h.result === 'handoff'), false)
-  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), provider: 'opencode', reason: 'manual', result: 'failed', from: 'opencode:oc-1', to: 'opencode:oc-2' })
-  assert.match(state.history.at(-1)?.detail ?? '', /the chat could not be opened in a terminal/)
-  await worker.deactivate()
-})
-
-test('Open in terminal on next account: an account without numbers counts as the used-up one; a chat on a permission question is left', async () => {
-  const chats: ChatInfo[] = [
-    { sessionId: 'oc-chat', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'id-of-w1::/repo' },
-    { sessionId: 'asking', agent: 'opencode', state: 'blocked', updatedAt: 1_000_000, workspaceId: 'w1' }
-  ]
-  const w = openCodeChats({ chats: () => chats })
-  const worker = await w.mount()
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'asking' })).message, /is working/)
-  const res = await worker.request('rotator.chatToTerminal', { sessionId: 'oc-chat' })
-  // Orca reports no usage for OpenCode, and nothing is set aside: the selected account is not
-  // known to have room, so the session starts on the next one, as the button says.
-  assert.match(res.message, /^Opened in a terminal on oc2\./)
-  // The workspace Orca lists under another id is found by its path.
-  assert.deepEqual(w.events, ['read:oc-chat', 'select:oc-2', 'launch:opencode:id-of-w1::/repo'])
-  assert.match(w.prompt(), /Branch: main/)
-  const state = w.host.data().storage.state as RotatorState
-  assert.equal(state.paneSeat.t9, 'opencode:oc-2')
-  assert.equal(state.history.at(-1)?.from, 'opencode:oc-1')
-  await worker.deactivate()
-})
-
-test('Open in terminal on next account: a second press stays on the account the first one moved to; with no other account free it starts on the selected one', async () => {
-  const chats: ChatInfo[] = [
-    { sessionId: 'a', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' },
-    { sessionId: 'b', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' }
-  ]
-  // oc-1 is set aside: the first press moves on to oc-2, the second starts there too (it does
-  // not go round to the next account, nor back to oc-1).
-  const w = openCodeChats({ chats: () => chats, coolingUntil: 1_000_000 + 30 * MIN })
-  const worker = await w.mount()
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'a' })).message, /^Opened in a terminal on oc2\./)
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'b' })).message, /^Opened in a terminal on oc2\./)
-  assert.deepEqual(w.events.filter((e: string) => e.startsWith('select')), ['select:oc-2'])
-  await worker.deactivate()
-})
-
-test('Open in terminal on next account: after a launch that failed on the next account, a second press starts there, not on a third', async () => {
-  let fails = true
-  const w = openCodeChats({ launchFails: () => fails, chats: () => [{ sessionId: 'a', agent: 'opencode', state: 'done', updatedAt: 1_000_000, workspaceId: 'w1' }] })
-  const worker = await w.mount()
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'a' })).message, /New sessions now start on oc2\.$/)
-  fails = false
-  assert.match((await worker.request('rotator.chatToTerminal', { sessionId: 'a' })).message, /^Opened in a terminal on oc2\./)
-  assert.deepEqual(w.events.filter((e: string) => e.startsWith('select')), ['select:oc-2'])
-  await worker.deactivate()
-})
-
 test('summary hand-off blocked by an input choice surfaces the new terminal, waits for the answer, then delivers the prompt', async () => {
   let active = 'agy-1'
   let polls = 0
@@ -9772,13 +9505,13 @@ test('Move back: the newest hand-off goes back to the account it left, unless th
   await w2.deactivate()
 })
 
-test('settings: a stored "Wait, then count down" reads as Ask me first; the summary size is no setting; presence is 15 minutes', () => {
+test('settings: a stored "Wait, then count down" reads as Ask me first; the summary size is no setting; presence is 1 minute', () => {
   assert.equal(settingValues({ active_terminal: 'careful' }).active_terminal, 'ask')
   assert.equal(configFrom({ active_terminal: 'careful' }).activeTerminal, 'ask')
   assert.equal(configFrom({ active_terminal: 'wait' }).activeTerminal, 'wait')
   assert.equal('handoff_max_chars' in settingValues({ handoff_max_chars: 9000 }), false)
   assert.equal('handoffMaxChars' in configFrom({ handoff_max_chars: 9000 }), false)
-  assert.equal(settingValues({}).active_presence_seconds, 900)
+  assert.equal(settingValues({}).active_presence_seconds, 60)
   assert.equal(settingValues({}).protect_background_jobs, true)
   assert.equal(configFrom({ protect_background_jobs: false }).protectBackgroundJobs, false)
 })
@@ -9915,4 +9648,15 @@ test('Auto: sessions just moved onto an account count as sessions there, so the 
   const pick = (moves: number) => pickNext(chain, 'claude:from', {}, SMART_CONFIG, T0, { smart: { samples, panes: { [busy.key]: 1 + moves }, avoid: new Set() } })?.accountId
   assert.equal(pick(0), 'busy')
   assert.equal(pick(4), 'quiet')
+})
+
+test('notifications: the service a notice is about is its title, and the rest its body; no service, the plain title', async () => {
+  const { notice, NOTICE_TITLE } = await import('./core/labels.ts')
+  assert.deepEqual(notice('Claude: one hit a usage limit; handed off to two.'), { title: 'Claude', body: 'one hit a usage limit; handed off to two.' })
+  assert.deepEqual(notice('Antigravity: every account is used up.'), { title: 'Antigravity', body: 'every account is used up.' })
+  // A service OAH does not hand off is not one.
+  assert.deepEqual(notice('OpenCode: every account is used up.'), { title: NOTICE_TITLE, body: 'OpenCode: every account is used up.' })
+  // Not a service's name, or no sentence after it: nothing is cut off.
+  assert.deepEqual(notice('Note: nothing to do.'), { title: NOTICE_TITLE, body: 'Note: nothing to do.' })
+  assert.deepEqual(notice('Limit detected · session ID unavailable'), { title: NOTICE_TITLE, body: 'Limit detected · session ID unavailable' })
 })

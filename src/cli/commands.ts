@@ -141,7 +141,7 @@ export async function runCli(
       }
       case 'service': {
         const provider = String(words[1] ?? '').toLowerCase()
-        if (!provider) throw new Error('Usage: oah service <claude|codex|antigravity|opencode|devin> on|off')
+        if (!provider) throw new Error('Usage: oah service <claude|codex|antigravity> on|off')
         const enabled = parseOnOff(words[2])
         const res = await client.call('setService', { provider, enabled })
         return ok(`${provider}: automatic hand-off ${enabled ? 'on' : 'off'}`, res)

@@ -1,6 +1,6 @@
 // Shared domain types. Plain JSON so everything here can live in orca.storage.
 
-export const PROVIDERS = ['claude', 'codex', 'antigravity', 'opencode', 'devin'] as const
+export const PROVIDERS = ['claude', 'codex', 'antigravity'] as const
 export type Provider = (typeof PROVIDERS)[number]
 
 export function isProvider(value: unknown): value is Provider {
@@ -27,7 +27,7 @@ export type SeatUsage = {
   /** When the numbers were taken. */
   asOf?: number
   /** Readings supplied by a pane or an independently verified provider profile. */
-  origin?: 'pane' | 'claude-profile' | 'codex-profile' | 'antigravity-profile' | 'opencode-profile' | 'devin-profile'
+  origin?: 'pane' | 'claude-profile' | 'codex-profile' | 'antigravity-profile'
   reason?: UsageReason
   /** Orca's own message for the reason, shortened. */
   detail?: string
@@ -35,7 +35,7 @@ export type SeatUsage = {
   retryAt?: number
   session?: UsageWindow
   weekly?: UsageWindow
-  /** Provider monthly cap, currently exposed by OpenCode Go. */
+  /** Provider monthly cap, for a service that reports one. */
   monthly?: UsageWindow
   /** A model-specific weekly bucket (Claude `fableWeekly`, ...). */
   model?: UsageWindow & { name: string }
@@ -170,7 +170,7 @@ export type WaitingEntry = {
   terminalId: string
   workspaceId: string
   agent: Provider
-  /** Orca's own agent id when it differs from the provider (e.g. `opencode2`). */
+  /** Orca's own agent id when it differs from the provider (none today). */
   agentId?: string
   sessionId?: string
   fromSeat?: string
@@ -320,7 +320,7 @@ export type Config = {
 export type Held = 'settings' | 'upgrade'
 
 export function allServices(on: boolean): Record<Provider, boolean> {
-  return { claude: on, codex: on, antigravity: on, opencode: on, devin: on }
+  return { claude: on, codex: on, antigravity: on }
 }
 
 /** The base every config is built on (worker.ts `configFrom` sets every field the settings
@@ -351,8 +351,8 @@ export const DEFAULT_CONFIG: Config = {
   orcaCliPath: '',
   services: allServices(true),
   activeTerminal: 'ask',
-  countdownSeconds: 60,
-  presenceSeconds: 900,
+  countdownSeconds: 20,
+  presenceSeconds: 60,
   reminderMinutes: 10,
   restoreUnsent: true,
   protectBackgroundJobs: true,

@@ -2,7 +2,6 @@
 // 1. Codex: `codex app-server` JSON-RPC `account/rateLimits/read` per CODEX_HOME
 //    (carries backend accountId, ordinaryUsageAllowed, and avoids the `codex_bengalfox` trap).
 // 2. Claude: `claude -p "/usage" --output-format json` (live, $0 cost, 0 turns, active account).
-// 3. OpenCode Go: `GET https://opencode.ai/zen/go/v1/usage` (rolling, weekly, monthly windows).
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
@@ -266,99 +265,6 @@ function antigravityNativeQuota(now: () => number, backoff: QuotaBackoff) {
   }
 }
 
-function managedDataHome(provider: 'opencode' | 'devin', id: string): string | undefined {
-  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return undefined
-  const configured = process.env.ORCA_USER_DATA
-  const root = configured && isAbsolute(configured)
-    ? configured
-    : process.platform === 'darwin'
-      ? join(homedir(), 'Library', 'Application Support', 'Orca')
-      : undefined
-  return root ? join(root, 'managed-data-accounts', provider, id.toLowerCase(), 'data', provider) : undefined
-}
-
-async function probeOpenCodeProfile(database: string, now: () => number): Promise<SeatUsage> {
-  let rows: { value?: unknown }[]
-  try {
-    const { DatabaseSync } = await import('node:sqlite')
-    const db = new DatabaseSync(database, { readOnly: true })
-    try {
-      db.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=250')
-      rows = db.prepare("SELECT value FROM credential WHERE integration_id = 'opencode-go' LIMIT 2").all()
-    } finally {
-      db.close()
-    }
-  } catch {
-    return { known: false, reason: 'error' }
-  }
-  try {
-    if (rows.length !== 1 || typeof rows[0]?.value !== 'string') return { known: false, reason: 'sign-in' }
-    const entry = JSON.parse(rows[0].value)
-    if ((entry.type === 'key' || entry.type === 'api') && typeof entry.key === 'string' && entry.key.trim()) {
-      return probeOpenCodeGo(undefined, { authHeader: `Bearer ${entry.key}`, now })
-    }
-  } catch {
-    // A missing or ambiguous stored key can't be used for this profile.
-  }
-  return { known: false, reason: 'sign-in' }
-}
-
-export function parseDevinQuota(payload: Json, now: number): SeatUsage {
-  const status = payload?.userStatus?.planStatus
-  const window = (name: 'daily' | 'weekly'): UsageWindow | undefined => {
-    const rawReset: unknown = status?.[`${name}QuotaResetAtUnix`]
-    const timestamp = typeof rawReset === 'string' && /^\d+$/.test(rawReset) ? Number(rawReset) : rawReset
-    const resetsAt = typeof timestamp === 'number' && timestamp > 0 ? toMs(timestamp) : null
-    const rawRemaining: unknown = status?.[`${name}QuotaRemainingPercent`]
-    const remaining = rawRemaining === undefined && resetsAt !== null ? 0 : rawRemaining
-    if (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || remaining > 100) return undefined
-    return { usedPercent: 100 - remaining, resetsAt }
-  }
-  const session = window('daily')
-  const weekly = window('weekly')
-  return { known: !!(session || weekly), updatedAt: now, session, weekly }
-}
-
-/** Read only the two top-level strings written by the managed Devin login. */
-function devinCredentials(file: string): { apiKey: string } | undefined {
-  const values = new Map<string, string>()
-  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
-    if (/^\s*\[/.test(line)) break
-    const match = /^\s*(windsurf_api_key|api_server_url)\s*=\s*(?:"([^"\\\r\n]+)"|'([^'\r\n]+)')\s*(?:#.*)?$/.exec(line)
-    if (!match) continue
-    const [, field, basic, literal] = match
-    if (!field || values.has(field)) return undefined
-    values.set(field, basic ?? literal ?? '')
-  }
-  const apiKey = values.get('windsurf_api_key')
-  const server = values.get('api_server_url')
-  if (!apiKey || (server && !/^https:\/\/server\.codeium\.com\/?$/.test(server))) return undefined
-  return { apiKey }
-}
-
-async function probeDevinProfile(file: string, now: () => number): Promise<SeatUsage> {
-  try {
-    const credentials = devinCredentials(file)
-    if (!credentials) return { known: false, reason: 'sign-in' }
-    const version = await new Promise<string>((resolve) => {
-      execFile('devin', ['version'], { cwd: tmpdir(), timeout: 2000, maxBuffer: 16 * 1024 },
-        (error, stdout) => resolve((!error && stdout.match(/\b\d+(?:\.\d+){2,}\b/)?.[0]) || '3000.11.205'))
-    })
-    const response = await fetch('https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' },
-      body: JSON.stringify({ metadata: { apiKey: credentials.apiKey, ideName: 'devin', ideVersion: version, extensionVersion: version, locale: 'en' } }),
-      signal: AbortSignal.timeout(6000),
-      redirect: 'error'
-    })
-    if (response.status === 429) return { known: false, reason: 'rate-limited', retryAt: retryAfter(response, now()) }
-    if (!response.ok) return { known: false, reason: response.status === 401 || response.status === 403 ? 'sign-in' : 'error' }
-    return parseDevinQuota(await response.json() as Json, now())
-  } catch {
-    return { known: false, reason: 'error' }
-  }
-}
-
 /** Parses ChatGPT's `GET /backend-api/wham/usage` (what Codex itself shows) into a `SeatUsage`:
  *  `rate_limit.primary_window` and `secondary_window`, each with `used_percent`, `reset_at`
  *  (epoch seconds) or `reset_after_seconds`, and `limit_window_seconds`; a window of a week or
@@ -425,38 +331,32 @@ async function probeCodexProfile(home: string, now: () => number): Promise<{ acc
 }
 
 /** Services whose saved Orca profiles can be asked for usage with the profile's own sign-in. */
-const PROFILE_PROVIDERS = new Set<Seat['provider']>(['claude', 'codex', 'opencode', 'devin'])
+const PROFILE_PROVIDERS = new Set<Seat['provider']>(['claude', 'codex'])
 
-type ProfileTarget = { profile: Json; expectedId: string; home: string; claude: boolean; opencode: boolean; devin: boolean; dataProfile: boolean }
+type ProfileTarget = { profile: Json; expectedId: string; home: string; claude: boolean }
 
-const SERVICE_NAME: Record<Seat['provider'], string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', devin: 'Devin' }
+const SERVICE_NAME: Record<Seat['provider'], string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }
 
 /** What a direct check of one saved profile needs (its Orca profile, the account id it must answer
  *  for, and its home on disk), or why this profile cannot be checked directly, in a few words. */
 function profileTarget(accounts: Json, seat: Seat): ProfileTarget | { why: string } {
   const claude = seat.provider === 'claude'
-  const opencode = seat.provider === 'opencode'
-  const devin = seat.provider === 'devin'
-  const dataProfile = opencode || devin
   if (!PROFILE_PROVIDERS.has(seat.provider)) return { why: `${SERVICE_NAME[seat.provider]} offers no direct check` }
   if (seat.accountId === 'system') return { why: "the agent's own login" }
   const profiles = accounts?.[seat.provider]?.accounts
   const profile = Array.isArray(profiles) ? profiles.find((row: Json | null) => row?.id === seat.accountId) : undefined
   if (!profile) return { why: 'not saved in Orca' }
-  if (!dataProfile && (claude ? profile.managedAuthRuntime : profile.managedHomeRuntime) !== 'host') return { why: 'its sign-in is not kept on this computer' }
+  if ((claude ? profile.managedAuthRuntime : profile.managedHomeRuntime) !== 'host') return { why: 'its sign-in is not kept on this computer' }
   if (claude && (typeof profile.email !== 'string' || !profile.email)) return { why: 'Orca has no email for it' }
-  if (opencode && (!Array.isArray(profile.integrations) || !profile.integrations.includes('opencode-go'))) return { why: 'OpenCode Go not set up' }
-  const expectedId = claude ? profile.organizationUuid : dataProfile ? seat.accountId : profile.workspaceAccountId || profile.providerAccountId
+  const expectedId = claude ? profile.organizationUuid : profile.workspaceAccountId || profile.providerAccountId
   if (typeof expectedId !== 'string' || !expectedId.trim()) return { why: 'Orca has no account ID for it' }
-  const dataHome = dataProfile ? managedDataHome(opencode ? 'opencode' : 'devin', seat.accountId) : undefined
-  const home = dataProfile ? (dataHome ? join(dataHome, opencode ? 'opencode.db' : 'credentials.toml') : undefined)
-    : typeof profile.home === 'string' && isAbsolute(profile.home)
+  const home = typeof profile.home === 'string' && isAbsolute(profile.home)
     ? profile.home
     : !claude && process.platform === 'darwin' && /^[a-z0-9_-]+$/i.test(seat.accountId)
       ? join(homedir(), 'Library', 'Application Support', 'Orca', 'codex-accounts', seat.accountId, 'home')
       : undefined
   if (!home || !existsSync(home)) return { why: 'no saved sign-in on this computer' }
-  return { profile, expectedId, home, claude, opencode, devin, dataProfile }
+  return { profile, expectedId, home, claude }
 }
 
 /** Why a direct check cannot work for this saved account right now, or undefined when it can: the
@@ -509,7 +409,7 @@ export function managedProfileQuota(now: () => number, persisted: {
       seat.directQuotaIssue = { reason: 'no-usage-api', retryAt: 0 }
       const target = profileTarget(accounts, seat)
       if ('why' in target) continue
-      const { profile, expectedId, home, claude, opencode, devin, dataProfile } = target
+      const { profile, expectedId, home, claude } = target
       delete seat.directQuotaIssue
       const key = JSON.stringify([seat.key, expectedId, home, claude ? profile.email : null])
       managedIds.add(key)
@@ -540,16 +440,12 @@ export function managedProfileQuota(now: () => number, persisted: {
       pending.push(async () => {
         const result = claude
           ? { accountId: expectedId, usage: await probeClaudeProfile(home, profile.email, expectedId, now, renewClaude(home)) }
-          : opencode
-            ? { accountId: expectedId, usage: await probeOpenCodeProfile(home, now) }
-            : devin
-              ? { accountId: expectedId, usage: await probeDevinProfile(home, now) }
-              : await probeCodexProfile(home, now)
+          : await probeCodexProfile(home, now)
         // What went wrong, if anything, decided first: a sign-in for another account is a sign-in
         // problem (it does not go away in a minute), whatever the numbers said.
         const mismatch = result.accountId !== undefined && result.accountId !== expectedId
         const reason = mismatch ? (result.usage.known ? 'sign-in' : (result.usage.reason ?? 'sign-in')) : result.usage.known ? undefined : (result.usage.reason ?? 'not-reported')
-        const delay = claude || dataProfile || reason === 'rate-limited' || reason === 'sign-in' || reason === 'stale-token'
+        const delay = claude || reason === 'rate-limited' || reason === 'sign-in' || reason === 'stale-token'
           ? interval
           : PROFILE_QUOTA_RETRY
         const checkedAt = now()
@@ -561,7 +457,7 @@ export function managedProfileQuota(now: () => number, persisted: {
           seat.directQuotaIssue = issue
           return
         }
-        const origin = claude ? 'claude-profile' : opencode ? 'opencode-profile' : devin ? 'devin-profile' : 'codex-profile'
+        const origin = claude ? 'claude-profile' : 'codex-profile'
         const verified: SeatUsage = { ...result.usage, source: 'live', origin }
         readings.set(key, { retryAt, checkedAt, usage: verified })
         delete seat.directQuotaIssue
@@ -630,59 +526,4 @@ export function probeClaudeUsage(opts: { claudeBin?: string; timeoutMs?: number;
       resolve(parseClaudeUsageJson(stdout.toString(), now()))
     })
   })
-}
-
-/** Parses `GET https://opencode.ai/zen/go/v1/usage` JSON into a `SeatUsage`. */
-export function parseOpenCodeUsage(payload: Json, now = Date.now()): SeatUsage {
-  const usage = payload?.usage ?? payload
-  const window = (value: Json | undefined) => {
-    if (!value) return undefined
-    const parsed = parseWindow({ ...value, percent: value.usagePercent ?? value.percent })
-    if (parsed && parsed.resetsAt === null && typeof value.resetInSec === 'number' && Number.isFinite(value.resetInSec)) {
-      parsed.resetsAt = now + Math.max(0, value.resetInSec) * 1000
-    }
-    return parsed
-  }
-  const session = window(usage?.rolling ?? usage?.session)
-  const weekly = window(usage?.weekly)
-  const monthly = window(usage?.monthly)
-  const known = !!(session || weekly || monthly)
-  return {
-    known,
-    source: known ? 'live' : 'unknown',
-    asOf: now,
-    updatedAt: now,
-    ...(session ? { session } : {}),
-    ...(weekly ? { weekly } : {}),
-    ...(monthly ? { monthly } : {}),
-    ...(!known ? { reason: 'not-reported' as const } : {})
-  }
-}
-
-/** Probes OpenCode Go usage endpoint via built-in `fetch`. */
-export async function probeOpenCodeGo(
-  url = 'https://opencode.ai/zen/go/v1/usage',
-  opts: { authHeader?: string; timeoutMs?: number; now?: () => number } = {}
-): Promise<SeatUsage> {
-  const now = opts.now ?? (() => Date.now())
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 5000)
-  try {
-    const headers: Record<string, string> = { accept: 'application/json' }
-    if (opts.authHeader) headers.authorization = opts.authHeader
-    const res = await fetch(url, { headers, signal: controller.signal, redirect: 'error' })
-    if (res.status === 429) return { known: false, reason: 'rate-limited', retryAt: retryAfter(res, now()) }
-    if (res.status === 401 || res.status === 403) {
-      return { known: false, source: 'unknown', reason: 'sign-in', detail: `HTTP ${res.status}` }
-    }
-    if (!res.ok) {
-      return { known: false, source: 'unknown', reason: 'error', detail: `HTTP ${res.status}` }
-    }
-    const data = (await res.json()) as Json
-    return parseOpenCodeUsage(data, now())
-  } catch (err) {
-    return { known: false, source: 'unknown', reason: 'error', detail: String((err as Error)?.message ?? err).slice(0, 120) }
-  } finally {
-    clearTimeout(timer)
-  }
 }

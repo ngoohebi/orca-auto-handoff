@@ -46,9 +46,9 @@ test('a monthly provider window is remembered and projected with its own duratio
     updatedAt: T0,
     monthly: { usedPercent: 63, resetsAt: T0 + 30 * 24 * HOUR }
   }
-  const openCode: Seat = { key: 'opencode:go', provider: 'opencode', accountId: 'go', label: 'Go', active: false, usage }
-  assert.equal(observe(cache, [openCode], T0, {}), true)
-  const remembered: Seat = { ...openCode, usage: { known: false, source: 'unknown' } }
+  const seat: Seat = { key: 'codex:go', provider: 'codex', accountId: 'go', label: 'Go', active: false, usage }
+  assert.equal(observe(cache, [seat], T0, {}), true)
+  const remembered: Seat = { ...seat, usage: { known: false, source: 'unknown' } }
   const quota = resolve(remembered, cache, T0 + 2 * 24 * HOUR, 31 * 24 * HOUR, {})
   assert.equal(quota.monthly?.usedPercent, 63)
   assert.equal(quota.monthly?.resetsAt, T0 + 30 * 24 * HOUR)

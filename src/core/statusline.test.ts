@@ -52,7 +52,7 @@ const snapshot = (now = NOW): Snapshot => ({
   ],
   waiting: [],
   history: [],
-  services: { claude: true, codex: true, antigravity: true, opencode: true, devin: true }
+  services: { claude: true, codex: true, antigravity: true }
 })
 
 test('status file: one seat row per account, short labels, cooldowns as epoch seconds', () => {

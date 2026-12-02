@@ -9,9 +9,7 @@ type SeatRow = Snapshot['seats'][number]
 export const PROVIDER_NAME: Record<Provider, string> = {
   claude: 'Claude',
   codex: 'Codex',
-  antigravity: 'Antigravity',
-  opencode: 'OpenCode',
-  devin: 'Devin'
+  antigravity: 'Antigravity'
 }
 
 /** Why nothing is handed off automatically although no service was turned off (`Config.held`), as
@@ -141,14 +139,20 @@ export function accountGroups(snapshot: Snapshot, now: number): { provider: Prov
   })
 }
 
-/** An account's level in a few words: `used 94 % of 5h, 30 % of the week`; '' when unknown. */
-export function levelWords(seat: Pick<Seat, 'usage'> | undefined): string {
+/** An account's level in a few words: `used 94 % of 5h, 30 % of the week`; '' when unknown.
+ *  When `now` is given, a window whose `resetsAt` has already passed is shown as reset (0 %). */
+export function levelWords(seat: Pick<Seat, 'usage'> | undefined, now?: number): string {
   if (!seat?.usage.known) return ''
   const parts: string[] = []
-  const s = seat.usage.session?.usedPercent
-  const w = seat.usage.weekly?.usedPercent
-  if (typeof s === 'number') parts.push(`${Math.round(s)} % of 5h`)
-  if (typeof w === 'number') parts.push(`${Math.round(w)} % of the week`)
+  const pct = (w: Seat['usage']['session']) => {
+    if (typeof w?.usedPercent !== 'number') return undefined
+    if (now !== undefined && typeof w.resetsAt === 'number' && w.resetsAt <= now) return 0
+    return Math.round(w.usedPercent)
+  }
+  const s = pct(seat.usage.session)
+  const w = pct(seat.usage.weekly)
+  if (s !== undefined) parts.push(`${s} % of 5h`)
+  if (w !== undefined) parts.push(`${w} % of the week`)
   return parts.length ? `used ${parts.join(', ')}` : ''
 }
 
@@ -170,9 +174,9 @@ export function whyMove(
   reason: SwapReason,
   from: Named | undefined,
   to: Named,
-  options: { selectionOnly?: boolean; model?: string } = {}
+  options: { selectionOnly?: boolean; model?: string; now?: number } = {}
 ): string {
-  const level = (seat: Named | undefined) => (levelWords(seat) ? ` (${levelWords(seat)})` : '')
+  const level = (seat: Named | undefined) => (levelWords(seat, options.now) ? ` (${levelWords(seat, options.now)})` : '')
   const arrived = `${options.selectionOnly ? 'new sessions start on' : 'handed off to'} ${to.label}${level(to)}`
   const source = from?.label ?? 'another account'
   switch (reason) {
@@ -195,4 +199,17 @@ export function whyMove(
     case 'manual':
       return `chosen by hand; ${arrived}`
   }
+}
+
+/** The title every notification is sent with. Orca shows it after the plugin key
+ *  (`oah8-leh.oah: <title>`), so it does not repeat the product name. */
+export const NOTICE_TITLE = 'Notice'
+
+/** A notification as it is shown: a body that starts with a service (`Claude: …`) gives the
+ *  service as the title and the rest as the body; any other keeps `NOTICE_TITLE`. */
+export function notice(body: string): { title: string; body: string } {
+  const m = /^([A-Z][A-Za-z]+): (\S[\s\S]*)$/.exec(body)
+  if (!m || !(Object.values(PROVIDER_NAME) as string[]).includes(m[1]!)) return { title: NOTICE_TITLE, body }
+  // The rest often starts with an account's name, so its first letter is left as it is.
+  return { title: m[1]!, body: m[2]! }
 }

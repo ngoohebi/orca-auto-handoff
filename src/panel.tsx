@@ -310,8 +310,7 @@ export function setup(ctx: PanelContext): void {
 /** Brand colours cannot be given to Orca's components (only theme tones), so each service's
  *  colour ships as a small image in assets/brand: a rounded tile before its name, like an app
  *  icon, so nothing in the block but the usage bars is a bar. Claude is Anthropic's terracotta,
- *  Codex OpenAI's green, Antigravity Google's blue, Devin Cognition's blue; OpenCode's mark is
- *  near-black, so a light neutral stands in. */
+ *  Codex OpenAI's green, Antigravity Google's blue. */
 const brandMark = (p: Provider) => `assets/brand/${p}-mark.png`
 /** What automatic hand-off is doing right now, beside its switch: the state only, in words that
  *  need no legend (how accounts are picked is on the Settings tab). Colour backs the words:
@@ -635,7 +634,7 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
       </Box>
       {seat.usage.known ? (
         <Stack gap="xs">
-          <UsageBar name={seat.provider === 'devin' ? 'Day' : '5h'} window={seat.usage.session} />
+          <UsageBar name="5h" window={seat.usage.session} />
           <UsageBar name="Week" window={seat.usage.weekly} />
           {seat.usage.monthly ? <UsageBar name="Month" window={seat.usage.monthly} /> : null}
           {seat.usage.model ? <UsageBar name={capital(seat.usage.model.name)} window={seat.usage.model} /> : null}
@@ -1202,7 +1201,7 @@ function chatToTerminal(sessionId: string): Promise<void> {
 }
 
 /** The chats of a service in Orca's chat view (`Snapshot.chats`). One that follows the selected
- *  account needs nothing: they are only counted. One that keeps its account (OpenCode, Devin)
+ *  account needs nothing: they are only counted. One that keeps its account (an Antigravity chat signed in with an API key)
  *  waits for that account's reset, and can be opened in a terminal on the next account. */
 function ChatLines({ provider, snap }: { provider: Provider; snap: Snapshot }) {
   const chats = (snap.chats ?? []).filter((c) => c.provider === provider)

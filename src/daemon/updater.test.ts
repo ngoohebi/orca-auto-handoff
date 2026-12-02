@@ -6,7 +6,7 @@ import { AUTO_AWAY, AUTO_SOAK, HOUR, PENDING_TIMEOUT, type UpdateState, type Upd
 import { Updater, type ExecLike, type FetchLike, type UpdaterDeps } from './updater.ts'
 
 const LIST = (kind = 'git', key = 'ngoohebi.oah', reference = 'v0.8.1') =>
-  JSON.stringify({ ok: true, result: { plugins: [{ pluginKey: key, version: '0.8.1', repository: 'https://github.com/ngoohebi/orca-auto-handoff', source: { kind, reference } }] } })
+  JSON.stringify({ ok: true, result: { plugins: [{ pluginKey: key, version: '0.8.1', repository: 'https://github.com/oah8-leh/oah', source: { kind, reference } }] } })
 
 type World = {
   updater: Updater
@@ -94,7 +94,7 @@ function world(opts: {
 const settle = () => new Promise((r) => setTimeout(r, 5))
 
 test('check: the newest tag, its release notes, and an ETag so an unchanged answer costs nothing', async () => {
-  const w = world({ release: { body: '## Fixes\n- one', html_url: 'https://github.com/ngoohebi/orca-auto-handoff/releases/tag/v0.9.0' } })
+  const w = world({ release: { body: '## Fixes\n- one', html_url: 'https://github.com/oah8-leh/oah/releases/tag/v0.9.0' } })
   const state = await w.updater.check()
   assert.equal(state.latest, '0.9.0')
   assert.equal(state.available, true)
@@ -115,7 +115,7 @@ test('check: the newest tag, its release notes, and an ETag so an unchanged answ
 
 test('check: no release notes links to what changed; GitHub refusing falls back to git; offline keeps the last answer', async () => {
   const plain = world()
-  assert.equal((await plain.updater.check()).notesUrl, 'https://github.com/ngoohebi/orca-auto-handoff/compare/v0.8.1...v0.9.0')
+  assert.equal((await plain.updater.check()).notesUrl, 'https://github.com/oah8-leh/oah/compare/v0.8.1...v0.9.0')
 
   const limited = world({ tags: 403 })
   assert.equal((await limited.updater.check()).latest, '0.9.1')

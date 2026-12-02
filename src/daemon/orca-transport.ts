@@ -195,6 +195,9 @@ export class OrcaTransport implements HostLike {
           'Resuming a session by ID requires the thin OAH Orca plugin to be enabled in Orca (orca agent launch does not yet expose --resume).'
         )
       }
+      case 'agent.listSessions': {
+        return { sessions: [], truncated: false }
+      }
       case 'notifications.show': {
         this.log(`[notify] ${String(params?.title ?? 'OAH')}: ${String(params?.body ?? '')}`)
         return { ok: true }

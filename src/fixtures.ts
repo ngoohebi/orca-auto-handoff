@@ -103,8 +103,6 @@ export function accountList(options: {
       systemDefault: { hasAuth: true, email: 'free@example.test', workspaceLabel: 'Personal (Free)' }
     },
     antigravity: { accounts: [], activeAccountId: null, selectedAccountId: null },
-    opencode: { accounts: [], activeAccountId: null },
-    devin: { accounts: [], activeAccountId: null },
     rateLimits: {
       claude: {
         provider: 'claude',

@@ -23,7 +23,7 @@ test('both terminal footers use Claude-style account rows in OAH custom order', 
   }
   const source = renderStatusFile({
     paused: false, updatedAt: now, seats, waiting: [], history: [],
-    services: { claude: true, codex: true, antigravity: true, opencode: true, devin: true },
+    services: { claude: true, codex: true, antigravity: true },
     order: { codex: ['codex:b', 'codex:a'], antigravity: ['antigravity:b', 'antigravity:a'] }
   }, '', now, 4)
   const expected = [

@@ -57,7 +57,7 @@ const base = (path: string) => path.split('/').pop() ?? ''
 const scriptName = (path: string) => base(path).replace(/\.(m|c)?js$/, '')
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash'])
-const AGENTS = new Set(['codex', 'agy', 'antigravity', 'opencode', 'devin'])
+const AGENTS = new Set(['codex', 'agy', 'antigravity'])
 
 /** The pane's interactive shell: a shell program (`zsh`, or the login form `-zsh`) with no script
  *  to run, only flags. `bash build.sh` or `sh -c "npm run dev"` runs something, so it is a job. */
@@ -67,7 +67,7 @@ export function isInteractiveShell(command: string): boolean {
   return rest.every((a) => a.startsWith('-'))
 }
 
-/** An agent: Claude Code (`isClaudeCommand`), or Codex, Antigravity, OpenCode or Devin by the
+/** An agent: Claude Code (`isClaudeCommand`), or Codex or Antigravity by the
  *  name of the program or of the script a runtime runs (`node …/codex.js`). */
 export function isAgentCommand(command: string): boolean {
   if (isClaudeCommand(command)) return true

@@ -215,7 +215,7 @@ export function resolve(
   if (!cached || (!upToDate && (maxAgeMs <= 0 || now - cached.asOf > maxAgeMs))) {
     return { ...keep, known: false, source: 'unknown' }
   }
-  const session = project(cached.session, cached.asOf, seat.provider === 'devin' ? 24 * HOUR : WINDOW_MS.session, now)
+  const session = project(cached.session, cached.asOf, WINDOW_MS.session, now)
   const weekly = project(cached.weekly, cached.asOf, WINDOW_MS.weekly, now)
   const monthly = project(cached.monthly, cached.asOf, WINDOW_MS.monthly, now)
   const modelWin = project(cached.model, cached.asOf, WINDOW_MS.model, now)

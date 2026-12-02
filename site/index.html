@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OAH (Orca Auto Hand-off) v0.11.0</title>
-<meta name="description" content="Automatic account switching for Orca agents. When a Claude, Codex, Antigravity, OpenCode or Devin account hits a limit or runs low while you are away, OAH hands the session off to your next account and keeps working.">
+<meta name="description" content="Automatic account switching for Orca agents. When a Claude, Codex or Antigravity account hits a limit or runs low while you are away, OAH hands the session off to your next account and keeps working.">
 <meta property="og:title" content="OAH (Orca Auto Hand-off) v0.11.0">
 <meta property="og:description" content="Hit a rate limit? Auto-switch to your next account and keep working. Exact resume for Claude, Codex and Antigravity, direct live quota, quiet 4-tab Orca panel with built-in updates, fail-closed session safety, and optional CLI.">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://ngoohebi.github.io/orca-auto-handoff/">
+<meta property="og:url" content="https://oah8-leh.github.io/oah/">
 <meta name="theme-color" content="#0f1115">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%2322c1b4'/%3E%3Cpath d='M9 19a7 7 0 1 1 14 0' stroke='%230f1115' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3Cpath d='M16 19l5-6' stroke='%230f1115' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -184,7 +184,7 @@ footer a{color:var(--fg-2)}
     <button class="iconbtn" id="theme" title="Toggle light and dark" aria-label="Toggle light and dark">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9c0-.5 0-1-.1-1.4A7 7 0 0 1 12 3z"/></svg>
     </button>
-    <a class="gh" href="https://github.com/ngoohebi/orca-auto-handoff">
+    <a class="gh" href="https://github.com/oah8-leh/oah">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
       GitHub
     </a>
@@ -196,9 +196,9 @@ footer a{color:var(--fg-2)}
 <section class="hero">
   <div class="wrap">
     <div>
-      <div class="eyebrow">Orca Plugin · Claude, Codex, Antigravity, OpenCode, Devin</div>
+      <div class="eyebrow">Orca Plugin · Claude, Codex, Antigravity</div>
       <h1>Hit a rate limit? <span>Auto-switch to your next account.</span></h1>
-      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> pools your Orca-managed accounts per service and hands off sessions automatically when an account hits a limit or runs low while you are away. Claude resumes as the exact same session with your unsent text intact; Codex and Antigravity resume the same session by its ID, with a structured summary as fallback; OpenCode and Devin continue from that summary.</p>
+      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> pools your Orca-managed accounts per service and hands off sessions automatically when an account hits a limit or runs low while you are away. Claude resumes as the exact same session with your unsent text intact; Codex and Antigravity resume the same session by its ID, with a structured summary as fallback.</p>
       <div class="badges">
         <span class="badge">v<b>0.11.0</b></span>
         <span class="badge">Orca <b>≥ 1.4.261</b></span>
@@ -210,7 +210,7 @@ footer a{color:var(--fg-2)}
         <a class="btn primary" href="#install">Install in Orca</a>
         <a class="btn" href="#how">How it works</a>
       </div>
-      <div class="cmd"><span class="dollar">$</span><span class="c">orca plugin install ngoohebi/orca-auto-handoff</span><button class="copy" data-copy="orca plugin install ngoohebi/orca-auto-handoff">Copy</button></div>
+      <div class="cmd"><span class="dollar">$</span><span class="c">orca plugin install oah8-leh/oah</span><button class="copy" data-copy="orca plugin install oah8-leh/oah">Copy</button></div>
     </div>
 
     <div class="panel" aria-label="The quiet 4-tab OAH panel">
@@ -259,7 +259,7 @@ footer a{color:var(--fg-2)}
     <div class="sec-head">
       <div class="eyebrow">How it works</div>
       <h2>Smart forecasting, zero babysitting</h2>
-      <p class="lede">Out of the box OAH runs <b>Auto · Early when away</b>. While you are at Orca, sessions move only at a real limit; once you step away for 10 minutes, Claude sessions hand off shortly before running out so work never stalls mid-turn.</p>
+      <p class="lede">Out of the box OAH runs <b>Auto · Early when away</b>. While you are at Orca, sessions move only at a real limit, and then at once: a session at a limit is handed off right away whenever another account has room, also when its own account resets in a few minutes; once you step away for 10 minutes, Claude sessions hand off shortly before running out so work never stalls mid-turn.</p>
     </div>
     <div class="grid g3">
       <div class="tile">
@@ -267,8 +267,8 @@ footer a{color:var(--fg-2)}
         <p>Selects the next healthy Claude account, safely closes the old pane, resumes the exact conversation (<code>agent.resume</code>), restores plain unsent text, and types <code>Continue.</code> after an interruption. A session Orca has no record of (started with another launcher's login, such as ClaudeBar) is left open: OAH finds its ID from the Claude status line or the <code>claude</code> process, copies its transcript to the active account, and shows the one command that resumes it there.</p>
       </div>
       <div class="tile">
-        <h3>Codex, Antigravity, OpenCode, Devin <span class="tag">ID or summary</span></h3>
-        <p><b>Codex and Antigravity</b> resume the same session on the next account by its ID: Orca's, or the one the agent prints when OAH ends it with <code>/exit</code> (<code>codex resume &lt;id&gt;</code>, <code>agy --conversation=&lt;id&gt;</code>). If that fails, or for <b>OpenCode and Devin</b>, OAH hands off at real limits (or via <b>Early hand off</b>) into a fresh session with a ≤4,096-character summary laid out like Orca's own <b>Hand off to agent</b> prompt: stop reason, task, branch, the last user prompt and assistant update, <code>git status</code>, <code>git diff --stat</code>, and the newest output. Quoted context is marked as reference data, never instructions. The old pane closes only once the new session has the summary; a trust or sign-in prompt keeps it open until you answer.</p>
+        <h3>Codex, Antigravity <span class="tag">ID or summary</span></h3>
+        <p><b>Codex and Antigravity</b> resume the same session on the next account by its ID: Orca's for the tab, the one in Orca's Agent Session History when only one session of that agent runs in the workspace, or the one the agent prints when OAH ends it with <code>/exit</code> (<code>codex resume &lt;id&gt;</code>, <code>agy --conversation=&lt;id&gt;</code>). If that fails, OAH hands off into a fresh session with a ≤4,096-character summary laid out like Orca's own <b>Hand off to agent</b> prompt: stop reason, task, branch, the last user prompt and assistant update, <code>git status</code>, <code>git diff --stat</code>, and the newest output. Quoted context is marked as reference data, never instructions. The old pane closes only once the new session has the summary; a trust or sign-in prompt keeps it open until you answer.</p>
       </div>
       <div class="tile">
         <h3>3-State Circuit Breaker</h3>
@@ -304,8 +304,6 @@ footer a{color:var(--fg-2)}
           <tr><td>Claude</td><td>OAuth profile verification → Anthropic usage API</td><td>At most every 15 min. Expired sign-ins run Claude Code's own <code>claude -p /usage</code> so Claude Code renews them cleanly.</td></tr>
           <tr><td>Codex</td><td>Direct Codex usage API per managed profile</td><td>Verified by account ID; gates on <code>ordinaryUsageAllowed</code> (ignoring the <code>codex_bengalfox</code> Spark bucket).</td></tr>
           <tr><td>Antigravity</td><td>Google identity verification → Cloud Code quota API</td><td>Direct check for the account signed in on this Mac; falls back to Orca's cached readings for other saved profiles. The Gemini 5h bucket is the session window; the Claude/GPT pool is the model window.</td></tr>
-          <tr><td>OpenCode Go</td><td>OpenCode Go usage API</td><td>Reports rolling, weekly, and monthly windows (shown as a <b>Month</b> bar).</td></tr>
-          <tr><td>Devin</td><td>Devin status API</td><td>Reports daily (<code>day</code>) and weekly (<code>week</code>) windows.</td></tr>
         </tbody>
       </table>
     </div>
@@ -351,10 +349,11 @@ footer a{color:var(--fg-2)}
         <h3>Session Protection</h3>
         <ul class="check">
           <li><b>Never interrupts a running turn:</b> hands off only between turns, when idle, or at a limit.</li>
-          <li><b>On-screen care:</b> <code>ask</code> (default: asks, waits while you are here, then counts down), <code>wait</code>, or <code>now</code>.</li>
+          <li><b>On-screen care:</b> <code>ask</code> (default: asks, waits while you are here, then counts down for 20 s; you count as here for 60 s after your last activity), <code>wait</code>, or <code>now</code>.</li>
           <li><b>Jobs in the tab are safe:</b> a dev server or build you started in the session's tab holds the hand-off until you press <b>Hand off anyway</b> or the job ends.</li>
           <li><b>Your call on waiting sessions:</b> <b>Keep text in History and hand off</b>, <b>Wait here for reset</b>, and <b>Move back</b> for 10 minutes after a hand-off.</li>
           <li><b>Unsent draft preservation:</b> reads the input box twice before closing; restores plain text (≤4,000 chars) unsent via bracketed paste on Claude; parks panes with queued messages or pasted images.</li>
+          <li><b>Notifications name the service:</b> each one is titled with the service it is about (<code>Claude</code>, <code>Codex</code>), after the plugin key Orca adds itself.</li>
           <li><b>Same-service invariant:</b> Claude only hands off to Claude, Codex only to Codex.</li>
           <li><b>Always a way back:</b> a session OAH cannot move itself is left open, and an agent it ended to read its ID is named in the notification with the command that resumes it (<code>codex resume &lt;id&gt;</code>, <code>claude --resume &lt;id&gt;</code>).</li>
         </ul>
@@ -364,6 +363,7 @@ footer a{color:var(--fg-2)}
         <ul class="check">
           <li><b>Credentials stay with Orca:</b> never writes the Keychain, never copies subscription tokens, delegates account switches to <code>orca account select</code>.</li>
           <li><b>Owner-only local storage:</b> <code>~/.orca/oah/</code> is mode <code>0700</code>, files mode <code>0600</code>.</li>
+          <li><b>Session history, titles only:</b> the list of past agent sessions is read from Orca to find the ID of a Codex or Antigravity session to resume; never the conversation.</li>
           <li><b>No shell interpolation:</b> runs external CLIs via argument arrays only.</li>
           <li><b>Zero npm dependencies:</b> pure TypeScript running natively on Node.js.</li>
         </ul>
@@ -388,8 +388,8 @@ footer a{color:var(--fg-2)}
       <li>
         <div>
           <p><b>Install &amp; approve OAH:</b> Run the install command, then re-run with the approval fingerprint Orca prints:</p>
-          <pre><code>orca plugin install ngoohebi/orca-auto-handoff
-orca plugin install ngoohebi/orca-auto-handoff --approve ap1-…</code></pre>
+          <pre><code>orca plugin install oah8-leh/oah
+orca plugin install oah8-leh/oah --approve ap1-…</code></pre>
         </div>
       </li>
       <li>
@@ -400,9 +400,11 @@ orca plugin install ngoohebi/orca-auto-handoff --approve ap1-…</code></pre>
     </ol>
     <details>
       <summary>Updating or installing from a local checkout</summary>
-      <p style="margin-top:12px">From 0.9.0 the panel's <b>Update</b> tab does this for you. On 0.8.1 or earlier, update once by hand (0.9 adds two settings, so Orca asks you to approve it with the <code>--approve</code> command it prints):</p>
-      <pre style="margin-top:12px"><code>orca plugin update ngoohebi.oah          # update an existing install
-orca plugin install . --json             # install from a local git checkout (approve with printed fingerprint)</code></pre>
+      <p style="margin-top:12px">The panel's <b>Update</b> tab updates OAH for you. Orca lists the plugin as <code>oah8-leh.oah</code>. An install made from the old address keeps its key <code>ngoohebi.oah</code> and keeps updating; to get the new key, remove it once and install again. Your accounts, settings and history are kept.</p>
+      <pre style="margin-top:12px"><code>orca plugin install oah8-leh/oah        # install from GitHub
+orca plugin update oah8-leh.oah         # update by hand
+orca plugin uninstall ngoohebi.oah      # only to leave an install made from the old address
+orca plugin install . --json            # install from a local checkout (approve with the printed fingerprint)</code></pre>
     </details>
   </div>
 </section>
@@ -439,8 +441,8 @@ orca plugin install . --json             # install from a local git checkout (ap
 <footer>
   <div class="wrap">
     <span>OAH v0.11.0 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
-    <a href="https://github.com/ngoohebi/orca-auto-handoff">Source on GitHub</a>
-    <a href="https://github.com/ngoohebi/orca-auto-handoff/issues">Issues</a>
+    <a href="https://github.com/oah8-leh/oah">Source on GitHub</a>
+    <a href="https://github.com/oah8-leh/oah/issues">Issues</a>
   </div>
 </footer>
 

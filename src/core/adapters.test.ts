@@ -217,6 +217,6 @@ test('the session id an agent prints when it ends: Codex, Antigravity, Claude', 
   // Nothing printed, another agent's line, a service with no exit line, or no real id.
   assert.equal(exitedSessionId('codex', ['■ You hit your usage limit.']), undefined)
   assert.equal(exitedSessionId('codex', [`claude --resume ${id}`]), undefined)
-  assert.equal(exitedSessionId('opencode', [`codex resume ${id}`]), undefined)
+  assert.equal(exitedSessionId('claude', [`codex resume ${id}`]), undefined)
   assert.equal(exitedSessionId('codex', ['codex resume $(rm -rf ~)']), undefined)
 })

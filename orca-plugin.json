@@ -1,6 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "oah",
+  "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
   "version": "0.11.0",
   "description": "OAH (Orca Auto Hand-off): CLI-first automatic account hand-off daemon (`oah` / `oahd`) with a thin Orca panel and event bridge.",
@@ -8,7 +9,7 @@
     "name": "ngoohebi",
     "url": "https://github.com/ngoohebi"
   },
-  "repository": "https://github.com/ngoohebi/orca-auto-handoff",
+  "repository": "https://github.com/oah8-leh/oah",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.261"
@@ -93,20 +94,6 @@
         "description": "Off: Antigravity sessions are never handed off or resumed automatically (Hand off to this account still works)."
       },
       {
-        "key": "service_opencode",
-        "title": "Automatic hand-off: OpenCode",
-        "type": "boolean",
-        "default": true,
-        "description": "Off: OpenCode sessions are never handed off or resumed automatically (Hand off to this account still works)."
-      },
-      {
-        "key": "service_devin",
-        "title": "Automatic hand-off: Devin",
-        "type": "boolean",
-        "default": true,
-        "description": "Off: Devin sessions are never handed off or resumed automatically (Hand off to this account still works)."
-      },
-      {
         "key": "pick",
         "title": "Pick the next account",
         "type": "string",
@@ -156,7 +143,7 @@
         "title": "Live quota",
         "type": "boolean",
         "default": true,
-        "description": "Fills the gaps in Orca's usage readings. Orca reads only the account in use, and only while you are using Orca; when its reading of an account is missing or old, OAH asks the provider directly, with the sign-in Orca saved for it (Claude at most every 15 minutes, the others every 10), so accounts not in use and the time you are away stay current too. Off: usage comes only from Orca. Not every service can: Antigravity only for the account signed in to Antigravity on this Mac, OpenCode only with OpenCode Go, and never for an agent's own login."
+        "description": "Fills the gaps in Orca's usage readings. Orca reads only the account in use, and only while you are using Orca; when its reading of an account is missing or old, OAH asks the provider directly, with the sign-in Orca saved for it (Claude at most every 15 minutes, the others every 10), so accounts not in use and the time you are away stay current too. Off: usage comes only from Orca. Not every service can: Antigravity only for the account signed in to Antigravity on this Mac, and never for an agent's own login."
       },
       {
         "key": "console_statusline",
@@ -204,14 +191,14 @@
         "key": "active_countdown_seconds",
         "title": "Advanced: Countdown for the session on screen",
         "type": "number",
-        "default": 60,
+        "default": 20,
         "description": "How long the countdown lasts before the session on screen hands off anyway. 10 to 3600 s."
       },
       {
         "key": "active_presence_seconds",
         "title": "Advanced: Keep the session on screen waiting after your last activity",
         "type": "number",
-        "default": 900,
+        "default": 60,
         "description": "You count as using Orca for this long after your last activity (sending or answering a prompt, typing in a waiting session, switching tabs, using the Auto Hand-off panel or one of its commands). 10 to 3600 s."
       },
       {
@@ -368,6 +355,9 @@
     },
     {
       "kind": "settings:own"
+    },
+    {
+      "kind": "history:read"
     }
   ]
 }

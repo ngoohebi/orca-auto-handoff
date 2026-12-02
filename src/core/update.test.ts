@@ -78,8 +78,8 @@ test('install source: from the plugin key this code runs under, or this reposito
     result: {
       plugins: [
         { pluginKey: 'stablyai.theme', source: { kind: 'bundled' }, bundled: true },
-        { pluginKey: 'local.oah', version: '0.8.0', isDev: false, repository: 'https://github.com/ngoohebi/orca-auto-handoff', source: { kind: 'local-path', reference: '/repo' } },
-        { pluginKey: 'ngoohebi.oah', version: '0.8.1', repository: 'https://github.com/ngoohebi/orca-auto-handoff.git', source: { kind: 'git', reference: 'v0.8.1' } }
+        { pluginKey: 'local.oah', version: '0.8.0', isDev: false, repository: 'https://github.com/oah8-leh/oah', source: { kind: 'local-path', reference: '/repo' } },
+        { pluginKey: 'ngoohebi.oah', version: '0.8.1', repository: 'https://github.com/oah8-leh/oah.git', source: { kind: 'git', reference: 'v0.8.1' } }
       ]
     }
   }

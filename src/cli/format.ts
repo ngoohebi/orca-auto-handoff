@@ -42,7 +42,7 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
       const cooling = s.cooldownUntil && s.cooldownUntil > now
       const inUse = s.inUse || (s.active && !elsewhere)
       const usage = s.usage?.known
-        ? `${s.provider === 'devin' ? 'day' : '5h'} ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}`
+        ? `5h ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}`
         : 'no usage yet'
       const state = cooling ? `limited ${span(s.cooldownUntil! - now)}` : inUse ? 'active' : s.active ? 'new sessions' : 'ready'
       const circuit = s.circuit && s.circuit !== 'closed' ? `  [${s.circuit.replace('_', '-')}]` : ''

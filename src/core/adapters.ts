@@ -97,28 +97,10 @@ const ANTIGRAVITY: Adapter = {
   ]
 }
 
-function generic(provider: Provider): Adapter {
-  return {
-    provider,
-    resume: 'handoff-only',
-    banner: ERROR_MARK,
-    rules: [
-      { kind: 'auth', re: /(401 Unauthorized|authentication (failed|required)|please (log|sign) ?in)/i },
-      {
-        kind: 'rate_limit',
-        re: /(rate limit (reached|exceeded)|usage limit (reached|exceeded)|quota (reached|exceeded)|429 Too Many Requests|insufficient_quota)/i
-      },
-      { kind: 'api_error', re: /(5\d\d (Bad Gateway|Service Unavailable|Internal Server Error)|overloaded)/i }
-    ]
-  }
-}
-
 export const ADAPTERS: Record<Provider, Adapter> = {
   claude: CLAUDE,
   codex: CODEX,
-  antigravity: ANTIGRAVITY,
-  opencode: generic('opencode'),
-  devin: generic('devin')
+  antigravity: ANTIGRAVITY
 }
 
 /** A row of the plugin's own console status line (statusline.ts): `▶ work  5h ███████░  78%  7d …`.
@@ -189,7 +171,7 @@ export function classifyClaudeScreenLimit(lines: readonly string[], now: number)
 }
 
 /** Input-box placeholders the CLIs show when nothing is typed. */
-const PLACEHOLDER = /^(ask (codex|claude|antigravity|opencode|devin) (to do )?anything|try ["“]|type (a|your) (message|prompt)|what (can|should) i|send a message)/i
+const PLACEHOLDER = /^(ask (codex|claude|antigravity) (to do )?anything|try ["“]|type (a|your) (message|prompt)|what (can|should) i|send a message)/i
 /** What may follow the input box: its frame and the CLI footer, never a reply. */
 const FOOTER = new RegExp(`^\\s*(╰|─{3,}|│\\s*$|←|⏵|\\? for shortcuts|\\S[^\\n]*·|${STATUS_ROW})`)
 

@@ -12,8 +12,8 @@ test('skipShellWrappers: puts command before each agent’s usual program', () =
   )
   assert.equal(skipShellWrappers('codex', 'codex --yolo', mac), 'command codex --yolo')
   assert.equal(skipShellWrappers('antigravity', 'agy', mac), 'command agy')
-  assert.equal(skipShellWrappers('opencode', 'opencode', mac), 'command opencode')
-  assert.equal(skipShellWrappers('devin', 'devin', mac), 'command devin')
+  // An agent OAH does not hand off is left as Orca wrote it.
+  assert.equal(skipShellWrappers('opencode', 'opencode', mac), undefined)
 })
 
 test('skipShellWrappers: keeps leading spaces and NAME=value before the program', () => {

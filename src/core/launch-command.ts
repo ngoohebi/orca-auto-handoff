@@ -7,9 +7,7 @@
 const AGENT_PROGRAMS: Record<string, readonly string[]> = {
   claude: ['claude'],
   codex: ['codex'],
-  antigravity: ['agy', 'antigravity'],
-  opencode: ['opencode'],
-  devin: ['devin']
+  antigravity: ['agy', 'antigravity']
 }
 
 /** Shells where `command` is a builtin that skips functions and aliases. */

@@ -125,10 +125,6 @@ export async function remoteSelectAccount(cliPath: string, provider: Provider, a
     case 'codex':
       await client.call('accounts.selectCodex', { accountId: id })
       return
-    case 'opencode':
-    case 'devin':
-      await client.call('accounts.selectData', { provider, accountId: id })
-      return
     case 'antigravity':
       if (id === null) throw new Error('Antigravity has no system default.')
       await client.call('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: id })

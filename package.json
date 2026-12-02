@@ -4,7 +4,7 @@
   "description": "OAH (Orca Auto Hand-off): CLI-first automatic account hand-off daemon and thin Orca panel plugin",
   "type": "module",
   "license": "MIT",
-  "repository": "https://github.com/ngoohebi/orca-auto-handoff",
+  "repository": "https://github.com/oah8-leh/oah",
   "bin": {
     "oah": "./bin/oah",
     "oahd": "./bin/oahd"

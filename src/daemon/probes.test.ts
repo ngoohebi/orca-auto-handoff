@@ -1,4 +1,4 @@
-// Tests for live quota probe parsers (`codex app-server`, `claude -p /usage`, OpenCode Go).
+// Tests for live quota probe parsers (`codex app-server`, `claude -p /usage`).
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -6,59 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import type { Seat } from '../core/types.ts'
-import { directQuotaUnavailable, managedProfileQuota, parseCodexUsage, probeClaudeUsage, parseAntigravityQuota, parseClaudeOAuthQuota, parseClaudeUsageJson, parseDevinQuota, parseOpenCodeUsage } from './probes.ts'
-
-test('linked OpenCode Go and Devin checks use the credentials of their own saved profiles', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'oah-data-profile-quota-'))
-  const oldRoot = process.env.ORCA_USER_DATA
-  const originalFetch = globalThis.fetch
-  const openCodeId = '30f24a64-d93e-445c-8d62-03f701633343'
-  const devinId = 'e88eef90-9258-4965-98ca-5232311aa918'
-  try {
-    const profilePath = (provider: 'opencode' | 'devin', id: string) =>
-      join(root, 'managed-data-accounts', provider, id, 'data', provider)
-    const openCodeHome = profilePath('opencode', openCodeId)
-    const devinHome = profilePath('devin', devinId)
-    mkdirSync(openCodeHome, { recursive: true })
-    mkdirSync(devinHome, { recursive: true })
-    const db = new DatabaseSync(join(openCodeHome, 'opencode.db'))
-    try {
-      db.exec(`CREATE TABLE credential(integration_id TEXT, value TEXT);
-        INSERT INTO credential VALUES ('opencode-go', '{"type":"key","key":"fixture-opencode"}');`)
-    } finally {
-      db.close()
-    }
-    writeFileSync(join(devinHome, 'credentials.toml'), 'api_server_url = "https://server.codeium.com"\nwindsurf_api_key = "fixture-devin"\n')
-    process.env.ORCA_USER_DATA = root
-    const requests: string[] = []
-    globalThis.fetch = async (url, init) => {
-      requests.push(String(url))
-      if (url === 'https://opencode.ai/zen/go/v1/usage') {
-        assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture-opencode')
-        return Response.json({ usage: { rolling: { usagePercent: 1 }, weekly: { usagePercent: 20 } } })
-      }
-      assert.equal(url, 'https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus')
-      assert.equal(JSON.parse(String(init?.body)).metadata.apiKey, 'fixture-devin')
-      return Response.json({ userStatus: { planStatus: { dailyQuotaRemainingPercent: 76, weeklyQuotaRemainingPercent: 50 } } })
-    }
-    const seats: Seat[] = [
-      { key: `opencode:${openCodeId}`, provider: 'opencode', accountId: openCodeId, label: 'Go', active: true, usage: { known: false } },
-      { key: `devin:${devinId}`, provider: 'devin', accountId: devinId, label: 'Devin', active: false, usage: { known: false } }
-    ]
-    await managedProfileQuota(() => 1_790_000_000_000)({
-      opencode: { accounts: [{ id: openCodeId, integrations: ['opencode-go'] }] },
-      devin: { accounts: [{ id: devinId }] }
-    }, seats, true)
-    assert.equal(requests.length, 2)
-    assert.deepEqual(seats.map(({ usage }) => [usage.origin, usage.session?.usedPercent, usage.weekly?.usedPercent]),
-      [['opencode-profile', 1, 20], ['devin-profile', 24, 50]])
-  } finally {
-    globalThis.fetch = originalFetch
-    if (oldRoot === undefined) delete process.env.ORCA_USER_DATA
-    else process.env.ORCA_USER_DATA = oldRoot
-    rmSync(root, { recursive: true, force: true })
-  }
-})
+import { directQuotaUnavailable, managedProfileQuota, parseCodexUsage, probeClaudeUsage, parseAntigravityQuota, parseClaudeOAuthQuota, parseClaudeUsageJson } from './probes.ts'
 
 test('a saved quota retry blocks a manual check in a fresh quota reader', async () => {
   const home = mkdtempSync(join(tmpdir(), 'oah-quota-retry-'))
@@ -78,18 +26,6 @@ test('a saved quota retry blocks a manual check in a fresh quota reader', async 
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
-})
-
-test('parseDevinQuota reads daily and weekly windows, including an omitted exhausted percentage', () => {
-  const now = 1_790_000_000_000
-  const quota = parseDevinQuota({ userStatus: { planStatus: {
-    dailyQuotaRemainingPercent: 75,
-    dailyQuotaResetAtUnix: '1790010000',
-    weeklyQuotaResetAtUnix: '1790150000'
-  } } }, now)
-  assert.deepEqual(quota.session, { usedPercent: 25, resetsAt: 1_790_010_000_000 })
-  assert.deepEqual(quota.weekly, { usedPercent: 100, resetsAt: 1_790_150_000_000 })
-  assert.equal(parseDevinQuota({ userStatus: { planStatus: {} } }, now).known, false)
 })
 
 test('parseAntigravityQuota preserves quota windows and the separate third-party pool', () => {
@@ -137,46 +73,24 @@ test('parseClaudeUsageJson: parses free claude -p /usage JSON output including F
   assert.equal(usage.model?.usedPercent, 98)
 })
 
-test('parseOpenCodeUsage: parses rolling and weekly/monthly windows with ISO reset times', () => {
-  const usage = parseOpenCodeUsage(
-    {
-      rolling: { usedPercent: 17, resetsAt: '2026-11-23T05:00:00Z' },
-      weekly: { usedPercent: 77, resetsAt: '2026-11-28T00:00:00Z' },
-      monthly: { usagePercent: 63, resetInSec: 86_400 }
-    },
-    1_790_000_000_000
-  )
-  assert.equal(usage.known, true)
-  assert.equal(usage.session?.usedPercent, 17)
-  assert.equal(usage.weekly?.usedPercent, 77)
-  assert.equal(usage.monthly?.usedPercent, 63)
-  assert.equal(usage.monthly?.resetsAt, 1_790_086_400_000)
-  assert.ok((usage.session?.resetsAt ?? 0) > 0)
-})
-
 test('directQuotaUnavailable: a saved profile whose sign-in a check can use, else why not', () => {
   const root = mkdtempSync(join(tmpdir(), 'oah-quota-available-'))
   const oldRoot = process.env.ORCA_USER_DATA
-  const devinId = 'e88eef90-9258-4965-98ca-5232311aa918'
   try {
     process.env.ORCA_USER_DATA = root
     const seat = (provider: Seat['provider'], accountId: string): Seat => ({ key: `${provider}:${accountId}`, provider, accountId, label: accountId, active: false, usage: { known: false } })
     const accounts = {
-      devin: { accounts: [{ id: devinId }] },
-      opencode: { accounts: [{ id: 'oc1', integrations: [] }] },
       claude: { accounts: [{ id: 'a1', managedAuthRuntime: 'host' }] },
+      codex: { accounts: [{ id: 'k1', managedHomeRuntime: 'host', providerAccountId: 'acct-1', home: join(root, 'codex-home') }] },
       antigravity: { currentAccount: { subject: 's2' }, accounts: [{ id: 'g1', subject: 's1' }, { id: 'g2', subject: 's2' }] }
     }
-    // No credentials on disk yet: not available.
-    assert.equal(directQuotaUnavailable(accounts, seat('devin', devinId)), 'no saved sign-in on this computer')
-    const home = join(root, 'managed-data-accounts', 'devin', devinId, 'data', 'devin')
-    mkdirSync(home, { recursive: true })
-    writeFileSync(join(home, 'credentials.toml'), 'windsurf_api_key = "fixture"\n')
-    assert.equal(directQuotaUnavailable(accounts, seat('devin', devinId)), undefined)
-    assert.equal(directQuotaUnavailable(accounts, seat('devin', 'system')), "the agent's own login")
-    assert.equal(directQuotaUnavailable(accounts, seat('devin', 'gone')), 'not saved in Orca')
-    // OpenCode without the Go integration, Claude without an email: not available, and why.
-    assert.equal(directQuotaUnavailable(accounts, seat('opencode', 'oc1')), 'OpenCode Go not set up')
+    // No saved sign-in on disk yet: not available. Once its home is there, it is.
+    assert.equal(directQuotaUnavailable(accounts, seat('codex', 'k1')), 'no saved sign-in on this computer')
+    mkdirSync(join(root, 'codex-home'), { recursive: true })
+    assert.equal(directQuotaUnavailable(accounts, seat('codex', 'k1')), undefined)
+    assert.equal(directQuotaUnavailable(accounts, seat('codex', 'system')), "the agent's own login")
+    assert.equal(directQuotaUnavailable(accounts, seat('codex', 'gone')), 'not saved in Orca')
+    // Claude without an email: not available, and why.
     assert.equal(directQuotaUnavailable(accounts, seat('claude', 'a1')), 'Orca has no email for it')
     // Antigravity: only the account signed in to Antigravity on this Mac.
     if (process.platform === 'darwin') {

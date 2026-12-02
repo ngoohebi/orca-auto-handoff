@@ -89,7 +89,7 @@ export function parseAccounts(result: Json): AccountView {
   // An answer that names no service at all (empty, or not what `orca account list` gives) is no
   // answer: it must not pass for "there are no accounts", which would forget every account's
   // history and leave waiting sessions with nowhere to go. The caller keeps what it last read.
-  const answered = !!result && typeof result === 'object' && !Array.isArray(result) && (['claude', 'codex', 'antigravity', 'opencode', 'devin'] as const).some((p) => result[p] && typeof result[p] === 'object')
+  const answered = !!result && typeof result === 'object' && !Array.isArray(result) && (['claude', 'codex', 'antigravity'] as const).some((p) => result[p] && typeof result[p] === 'object')
   if (!answered) throw new Error('the answer lists no service')
   const seats: Seat[] = []
   const active: Partial<Record<Provider, string>> = {}
@@ -188,33 +188,6 @@ export function parseAccounts(result: Json): AccountView {
       })
       active.antigravity = 'antigravity:system'
     }
-  }
-
-  // Orca supplies profile metadata for OpenCode and Devin without quota windows.
-  for (const provider of ['opencode', 'devin'] as const) {
-    const block: Json = block_(result[provider])
-    const accounts: Json[] = rows(block.accounts)
-    if (accounts.length === 0) continue
-    const activeId: string | null = idOf(block.activeAccountId)
-    for (const a of accounts) {
-      seats.push({
-        key: `${provider}:${a.id}`,
-        provider,
-        accountId: a.id,
-        label: name(a.label) ?? name(a.email) ?? a.id,
-        active: activeId === a.id,
-        usage: { known: false, source: 'unknown', reason: 'no-usage-api' }
-      })
-    }
-    seats.push({
-      key: `${provider}:system`,
-      provider,
-      accountId: 'system',
-      label: 'system',
-      active: activeId === null,
-      usage: { known: false, source: 'unknown', reason: 'no-usage-api' }
-    })
-    active[provider] = activeId ? `${provider}:${activeId}` : `${provider}:system`
   }
 
   return { seats, active }
