@@ -3,8 +3,8 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.11.0",
-  "description": "OAH (Orca Auto Hand-off): CLI-first automatic account hand-off daemon (`oah` / `oahd`) with a thin Orca panel and event bridge.",
+  "version": "0.12.0",
+  "description": "Automatic account switching for Orca agents. When a Claude, Codex or Antigravity account hits a limit, or runs low while you are away, OAH hands the session off to your next account and continues the work.",
   "author": {
     "name": "ngoohebi",
     "url": "https://github.com/ngoohebi"
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.11.0",
+        "title": "OAH (Orca Auto Hand-off) v0.12.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
