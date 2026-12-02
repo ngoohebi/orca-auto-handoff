@@ -140,7 +140,7 @@ export type SwapResult =
   | 'closed'
 
 /** A chat as the panel shows it (`Snapshot.chats`). */
-export type ChatRow = { sessionId: string; provider: Provider; state: string; follows: boolean; title?: string; updatedAt?: number }
+export type ChatRow = { sessionId: string; provider: Provider; state: string; title?: string; updatedAt?: number }
 
 export type HistoryEntry = {
   at: number
@@ -461,9 +461,8 @@ export type Snapshot = {
   /** Custom order: each service's accounts in that order, by seat key. */
   order?: Partial<Record<Provider, string[]>>
   /** The chats in use in Orca's chat view (working, or changed within a day), newest first.
-   *  `follows`: the chat runs each turn on the selected account, so it needs nothing from the
-   *  user; one that does not keeps the account it started on, and the panel offers to open it in
-   *  a terminal on the next account. Absent when Orca's CLI cannot list chats. */
+   *  Each runs its next turn on the selected account, so it needs nothing from the user. Absent
+   *  when Orca's CLI cannot list chats. */
   chats?: ChatRow[]
   /** The service of the agent the user is working with: the most recently active agent in the
    *  focused workspace. The panel lists that service first. */

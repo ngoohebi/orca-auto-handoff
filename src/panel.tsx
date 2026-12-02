@@ -1194,55 +1194,15 @@ function waitHere(terminalId: string): Promise<void> {
   return act(`stay:${terminalId}`, async () => (await plugin.request('rotator.waitHere', { terminalId })).message)
 }
 
-/** *Open in terminal on next account*: a chat that keeps the account it started on is continued
- *  in a terminal on the next account, from a summary. The chat itself stays open. */
-function chatToTerminal(sessionId: string): Promise<void> {
-  return act(`chat:${sessionId}`, async () => (await plugin.request('rotator.chatToTerminal', { sessionId }, { timeoutMs: SWITCH_TIMEOUT_MS })).message)
-}
-
-/** The chats of a service in Orca's chat view (`Snapshot.chats`). One that follows the selected
- *  account needs nothing: they are only counted. One that keeps its account (an Antigravity chat signed in with an API key)
- *  waits for that account's reset, and can be opened in a terminal on the next account. */
+/** The chats of a service in Orca's chat view (`Snapshot.chats`): they follow the selected
+ *  account by themselves, so they are only counted. */
 function ChatLines({ provider, snap }: { provider: Provider; snap: Snapshot }) {
-  const chats = (snap.chats ?? []).filter((c) => c.provider === provider)
-  if (!chats.length) return null
-  const following = chats.filter((c) => c.follows).length
-  const fixed = chats.filter((c) => !c.follows)
-  const several = (snap.seats ?? []).filter((x) => x.provider === provider).length > 1
+  const chats = (snap.chats ?? []).filter((c) => c.provider === provider).length
+  if (!chats) return null
   return (
-    <Stack gap="xs">
-      {following ? (
-        <Text size="xs" muted>
-          {`${following === 1 ? '1 chat in use: it runs' : `${following} chats in use: they run`} on the selected account from the next message, and Orca continues one that stopped at a limit.`}
-        </Text>
-      ) : null}
-      {fixed.length ? (
-        <Text size="xs" muted>
-          {`${fixed.length === 1 ? '1 chat keeps' : `${fixed.length} chats keep`} the account ${fixed.length === 1 ? 'it' : 'they'} started on, and ${fixed.length === 1 ? 'waits' : 'wait'} for its reset at a limit.`}
-        </Text>
-      ) : null}
-      {several
-        ? fixed.map((c) => (
-            <SplitRow
-              key={c.sessionId}
-              actions={
-                <SmallAction
-                  label="Open in terminal on next account"
-                  tooltip={
-                    c.state === 'working' || c.state === 'blocked'
-                      ? 'This chat is working: wait until its turn ends.'
-                      : 'Starts a new session in a terminal on the next account, with a summary of this chat. The chat stays open: close it, or cancel its auto-continue, if you go on in the terminal.'
-                  }
-                  disabled={moving() || c.state === 'working' || c.state === 'blocked'}
-                  onPress={() => chatToTerminal(c.sessionId)}
-                />
-              }
-            >
-              <Text size="xs">{c.title ?? 'Untitled chat'}</Text>
-            </SplitRow>
-          ))
-        : null}
-    </Stack>
+    <Text size="xs" muted>
+      {`${chats === 1 ? '1 chat in use: it runs' : `${chats} chats in use: they run`} on the selected account from the next message, and Orca continues one that stopped at a limit.`}
+    </Text>
   )
 }
 

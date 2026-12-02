@@ -597,11 +597,6 @@ export async function activateWith(
     rotator.dismissLow(terminalId)
     return { ok: true as const }
   })
-  orca.panels.handle('rotator.chatToTerminal', async ({ sessionId }) => {
-    if (typeof sessionId !== 'string') throw invalid('sessionId is required')
-    rotator.notePresence()
-    return { ok: true as const, message: await rotator.chatToTerminal(sessionId) }
-  })
   orca.panels.handle('rotator.waitHere', async ({ terminalId }) => {
     if (typeof terminalId !== 'string') throw invalid('terminalId is required')
     rotator.notePresence()

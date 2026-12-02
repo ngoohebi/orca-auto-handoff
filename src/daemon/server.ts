@@ -628,11 +628,6 @@ export class OahDaemon {
         this.rotator.dismissLow(p.terminalId)
         return { ok: true }
       }
-      case 'chatToTerminal': {
-        if (typeof p.sessionId !== 'string') throw new Error('sessionId is required')
-        this.rotator.notePresence()
-        return { ok: true, message: await this.rotator.chatToTerminal(p.sessionId) }
-      }
       case 'waitHere': {
         if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
         this.rotator.notePresence()
