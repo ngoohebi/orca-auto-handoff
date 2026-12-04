@@ -125,6 +125,13 @@ test('thin Orca plugin worker bridges host calls, relays panel RPCs, and receive
     assert.ok(mock.posted.some((p) => p.event === 'rotator.update' && (p.payload as any)?.latest === '9.9.9'))
     assert.equal((await mock.request('rotator.update', { action: 'skip' })).skipped, '9.9.9')
 
+    // The Accounts tab's Hold out and Put back: relayed to oahd, and the snapshot pushed back says so.
+    const first = (snap.seats[0] as { key: string }).key
+    assert.deepEqual(await mock.request('rotator.hold', { seatKey: first, held: true }), { heldOut: [first] })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.ok(mock.posted.some((p) => p.event === 'rotator.changed' && (p.payload as any)?.seats?.[0]?.heldOut === true))
+    assert.deepEqual(await mock.request('rotator.hold', { seatKey: first, held: false }), { heldOut: [] })
+
     // oahd can invoke Orca host methods (like agent.resume) through the thin bridge
     const resumed = await daemon.transport.call('agent.resume', { sessionId: 's1' })
     assert.deepEqual(resumed, { terminalId: 't-resumed' })

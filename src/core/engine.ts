@@ -27,6 +27,7 @@ import {
   earliestReset,
   enoughGap,
   exhausted,
+  heldOut,
   isEligible,
   namesAny,
   pickNext,
@@ -2299,7 +2300,8 @@ export class Rotator {
       if (reason === 'threshold' && from) await this.coolOverThreshold(from, config, now, pane.server)
       const chain = buildChain(view.seats, pane.agent, config)
       const healthyActive =
-        preferActive && active && isEligible(active, this.healthOf(active.key, pane.server), now, config) ? active : null
+        // (Not when it is held out of rotation: selected by hand, it is still not one to pick.)
+        preferActive && active && !heldOut(active, config) && isEligible(active, this.healthOf(active.key, pane.server), now, config) ? active : null
       const context = ahead && config.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now) : undefined
       // The fresh reading may show the account is fine after all (its window reset since the
       // cached one): then there is nothing to leave.
@@ -2414,7 +2416,10 @@ export class Rotator {
     now: number
   ): Promise<Seat | null> {
     if (config.mode !== 'smart') return null
-    const chain = buildChain(view.seats, provider, config)
+    // Spending quota that would expire is rebalancing: a session, or the selection, on an account
+    // held out of rotation is not taken off it for that, and nothing goes to a held-out account.
+    if (heldOut(from, config)) return null
+    const chain = buildChain(view.seats, provider, config).filter((s) => s.key === from.key || !heldOut(s, config))
     const samples = this.samplesOn(server)
     // Cheap test first: pane counts cost host calls.
     const any = chain.some((s) => s.key !== from.key && expiring(s, samples[s.key], now))
@@ -2655,16 +2660,24 @@ export class Rotator {
     special: { wakeAt?: number; hold?: 'short'; model?: string; why: string; notify: string } | undefined = undefined
   ) {
     const now = this.deps.now()
+    // An account held out of rotation that has room is why nothing was free: said, so the wait
+    // is not a puzzle. (Only for the plain "every account is used up" wait.)
+    const names = displayLabels(chain, pane.agent)
+    const spare = chain
+      .filter((s) => s.key !== from?.key && heldOut(s, config) && isEligible(s, this.healthOf(s.key, pane.server), now, config))
+      .map((s) => names.get(s.key) ?? s.label)
+    const held = spare.length ? `${spare.join(', ')} ${spare.length === 1 ? 'is' : 'are'} held out` : ''
     if (!config.waitForReset) {
       // No other account has room, and waiting for one is off.
       const service = PROVIDER_NAME[pane.agent]
-      this.record({ provider: pane.agent, terminalId: pane.terminalId, reason, result: 'failed', ...(from ? { from: from.key } : {}), detail: 'no account with room', why: `no other ${service} account has room, and When everything is used up is set to Stop` })
+      const none = held ? `account in rotation has room (${held})` : 'account has room'
+      this.record({ provider: pane.agent, terminalId: pane.terminalId, reason, result: 'failed', ...(from ? { from: from.key } : {}), detail: 'no account with room', why: `no other ${service} ${none}, and When everything is used up is set to Stop` })
       await this.save()
-      await this.deps.notify('Auto Hand-off', `${service}: no other account has room, and When everything is used up is set to Stop. The session stays where it is.`)
+      await this.deps.notify('Auto Hand-off', `${service}: no other ${none}, and When everything is used up is set to Stop. The session stays where it is.`)
       this.publishNow()
       return
     }
-    const wakeAt = special?.wakeAt ?? earliestReset(chain, this.healthOn(pane.server), now) ?? now + config.defaultCooldownMinutes * 60_000
+    const wakeAt = special?.wakeAt ?? earliestReset(chain, this.healthOn(pane.server), now, config, from?.key) ?? now + config.defaultCooldownMinutes * 60_000
     const entry: WaitingEntry = { terminalId: pane.terminalId, workspaceId: pane.workspaceId, agent: pane.agent, wakeAt }
     if (special?.hold) entry.hold = special.hold
     if (special?.model) entry.model = special.model
@@ -2673,10 +2686,11 @@ export class Rotator {
     if (from) entry.fromSeat = from.key
     if (pane.server) entry.server = pane.server
     this.state.waiting = [...this.state.waiting.filter((w) => w.terminalId !== pane.terminalId), entry]
-    this.record({ provider: pane.agent, terminalId: pane.terminalId, reason, result: 'waiting', ...(from ? { from: from.key } : {}), detail: `until ${clockWords(wakeAt, now)}`, why: special?.why ?? `every ${PROVIDER_NAME[pane.agent]} account is used up or cooling down; waiting for the earliest reset` })
+    this.record({ provider: pane.agent, terminalId: pane.terminalId, reason, result: 'waiting', ...(from ? { from: from.key } : {}), detail: `until ${clockWords(wakeAt, now)}`, why: special?.why ?? (held ? `every ${PROVIDER_NAME[pane.agent]} account in rotation is used up or cooling down (${held}); waiting for the earliest reset` : `every ${PROVIDER_NAME[pane.agent]} account is used up or cooling down; waiting for the earliest reset`) })
     await this.save()
     const at = clockWords(wakeAt, now)
-    await this.deps.notify('Auto Hand-off', special ? `${special.notify} The session continues at ${at}.` : `${PROVIDER_NAME[pane.agent]}: every account is used up. The session continues at ${at}.`)
+    const all = held ? `${PROVIDER_NAME[pane.agent]}: every account in rotation is used up (${held}).` : `${PROVIDER_NAME[pane.agent]}: every account is used up.`
+    await this.deps.notify('Auto Hand-off', special ? `${special.notify} The session continues at ${at}.` : `${all} The session continues at ${at}.`)
     this.publishNow()
   }
 
@@ -4306,7 +4320,8 @@ export class Rotator {
           ? null
           : w.model
             ? pickNext(chain, w.fromSeat, this.healthOn(wServer), config, now, { only: this.modelRoom(chain, w.model, now, true) })
-            : pickNext(chain, undefined, this.healthOn(wServer), config, now)
+            : // (Its own account stays a place to go on, held out of rotation or not.)
+              pickNext(chain, undefined, this.healthOn(wServer), config, now, w.fromSeat ? { own: w.fromSeat } : {})
         const ready = w.wakeAt <= now || sooner
         // A pane held in the tab the user is on is only tried again when that may have changed.
         // (One held for jobs in its tab is looked at by `wake`, cheaply, whatever the tab shown.)
@@ -4603,7 +4618,7 @@ export class Rotator {
         (s) =>
           this.leaving(s, this.server, config, now).leave ||
           preferredOver(chain, s.key, this.healthOn(this.server), config, now, 'pane', avoid) ||
-          (config.mode === 'smart' && expiring(s, samples[s.key], now))
+          (config.mode === 'smart' && !heldOut(s, config) && expiring(s, samples[s.key], now))
       )
     })
     if (due.length === 0) return
@@ -4798,7 +4813,7 @@ export class Rotator {
         pickNext(chain, w.fromSeat, this.healthOn(server), config, now, { only: this.modelRoom(chain, w.model, now, unknownToo), ...context })
       const target = capped
         ? (room(false) ?? room(true))
-        : pickNext(chain, w.model && w.wakeAt > now ? w.fromSeat : undefined, this.healthOn(server), config, now, { ...early, ...context })
+        : pickNext(chain, w.model && w.wakeAt > now ? w.fromSeat : undefined, this.healthOn(server), config, now, { ...early, ...context, ...(w.fromSeat ? { own: w.fromSeat } : {}) })
       if (!target) {
         if (!config.waitForReset) {
           // "When everything is used up: Stop". The account this session was to go to has no room
@@ -4818,7 +4833,7 @@ export class Rotator {
         delete w.reason
         for (const k of ['activeSince', 'countdownFrom', 'countdownUntil', 'asked', 'declined', 'reminded', 'toldCountdown', 'toldHeld'] as const) delete w[k]
         this.boxes.delete(w.terminalId)
-        w.wakeAt = earliestReset(chain, this.healthOn(server), now) ?? now + config.defaultCooldownMinutes * 60_000
+        w.wakeAt = earliestReset(chain, this.healthOn(server), now, config, w.fromSeat) ?? now + config.defaultCooldownMinutes * 60_000
         await this.save()
         return `No other ${service} account has room.`
       }
@@ -5447,6 +5462,7 @@ export class Rotator {
         return {
           ...seat,
           ...(!this.server && this.chosenConfig?.directQuota && this.chosenConfig.quotaLinks.includes(s.key) ? { quotaLinked: true } : {}),
+          ...(this.chosenConfig && heldOut(s, this.chosenConfig) ? { heldOut: true as const } : {}),
           ...(runway !== null ? { runwayMs: Math.round(runway) } : {}),
           ...(s.key === inUse ? { inUse: true } : {}),
           ...(h?.cooldownUntil ? { cooldownUntil: h.cooldownUntil } : {}),

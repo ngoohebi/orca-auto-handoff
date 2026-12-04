@@ -585,6 +585,22 @@ export class OahDaemon {
         await this.rotator.clearCooldown(p.seatKey)
         return { ok: true }
       }
+      case 'hold': {
+        // Holds an account out of rotation, or puts it back (`heldOut` in config.json).
+        if (typeof p.seatKey !== 'string' || !p.seatKey.trim() || typeof p.held !== 'boolean') {
+          throw new Error('seatKey and held (boolean) are required')
+        }
+        const seatKey = p.seatKey.trim()
+        // Only an account that is listed can be held out; any key can be put back (one that is
+        // no longer listed too).
+        if (p.held && !this.rotator.snapshot().seats.some((s) => s.key === seatKey)) throw new Error(`Unknown account ${seatKey}`)
+        this.rotator.notePresence()
+        const heldOut = this.store.setHeldOut(seatKey, p.held)
+        await this.rotator.refreshServices()
+        // What waits for an account may have somewhere to go now, or nowhere.
+        this.scheduleTick()
+        return { heldOut }
+      }
       case 'switchTo': {
         if (typeof p.seatKey !== 'string') throw new Error('seatKey is required')
         this.rotator.notePresence()
@@ -718,6 +734,7 @@ export class OahDaemon {
             accountId: s.accountId,
             label: s.label,
             circuit: s.circuit ?? 'closed',
+            ...(s.heldOut ? { heldOut: true } : {}),
             ...(s.cooldownUntil ? { cooldownUntil: s.cooldownUntil } : {}),
             usage: s.usage
           }))

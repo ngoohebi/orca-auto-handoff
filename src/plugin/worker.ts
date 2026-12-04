@@ -357,6 +357,7 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
     return res
   })
   orca.panels.handle('rotator.clearCooldown', (input) => rpc('clearCooldown', (input ?? {}) as Record<string, unknown>))
+  orca.panels.handle('rotator.hold', (input) => rpc('hold', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.switchTo', (input) => rpc('switchTo', (input ?? {}) as Record<string, unknown>, 120_000))
   orca.panels.handle('rotator.focus', () => rpc('focus', {}))
   orca.panels.handle('rotator.cancelWaiting', (input) => rpc('cancelWaiting', (input ?? {}) as Record<string, unknown>))

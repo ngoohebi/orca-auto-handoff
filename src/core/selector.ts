@@ -41,6 +41,20 @@ export function buildChain(seats: readonly Seat[], provider: Provider, config: C
   return ordered.filter((s) => s.provider === provider)
 }
 
+/** Held out of rotation (`Config.heldOut`): the account keeps its place and its sign-in, and
+ *  nothing the plugin decides picks it. An account the user names (the panel's hand-off to it,
+ *  `oah use`) does not come through here. */
+export function heldOut(seat: Pick<Seat, 'key'>, config: Pick<Config, 'heldOut'> | undefined): boolean {
+  return !!config?.heldOut?.includes(seat.key)
+}
+
+/** The held-out accounts as stored (`heldOut` in config.json): seat keys, each once. Anything
+ *  else reads as none, so an account is held out only when it was said so. */
+export function heldOutList(stored: unknown): string[] {
+  if (!Array.isArray(stored)) return []
+  return [...new Set(stored.filter((key): key is string => typeof key === 'string' && key.trim() !== '').map((key) => key.trim()))]
+}
+
 function full(window: { usedPercent: number; resetsAt: number | null } | undefined, now: number) {
   if (!window) return false
   if (window.resetsAt !== null && window.resetsAt <= now) return false // already reset
@@ -159,6 +173,9 @@ export type PickOptions = {
   avoid?: ReadonlySet<string>
   /** Only these accounts may be picked (a model cap: the ones with room in that model's bucket). */
   only?: ReadonlySet<string>
+  /** The account the session runs on, when it may be the answer (a waiting session goes on where
+   *  it is once its own account has room): it stays a candidate although it is held out. */
+  own?: string
 }
 
 export function pickNext(
@@ -175,6 +192,8 @@ export function pickNext(
   const candidates = new Map<Seat, ReturnType<typeof candidateOf>>()
   for (const s of chain) {
     if (s.key === currentKey) continue
+    // Held out of rotation: never picked, whoever asks (the next-account command too).
+    if (heldOut(s, config) && s.key !== options.own) continue
     if (options.only && !options.only.has(s.key)) continue
     if (mode === 'advisory' && options.avoid?.has(s.key)) continue
     const t = tier(s, health[s.key], now, config)
@@ -247,7 +266,11 @@ export function preferredOver(
   if (!config.switchBack || config.strategy !== 'drain') return null
   const at = chain.findIndex((s) => s.key === currentKey)
   if (at <= 0) return null
+  // A session, or the selection, on an account held out of rotation was put there by hand: the
+  // order does not take it back. Nor does anything go back to a held-out account.
+  if (heldOut(chain[at]!, config)) return null
   for (const s of chain.slice(0, at)) {
+    if (heldOut(s, config)) continue
     if (avoid?.has(s.key)) continue
     const t = tier(s, health[s.key], now, config)
     if (t === 'A' || t === 'B+') return s
@@ -256,14 +279,18 @@ export function preferredOver(
   return null
 }
 
-/** When the first seat in the chain frees up; null when nothing says. */
+/** When the first seat in the chain frees up; null when nothing says. An account held out of
+ *  rotation is not waited for, except `own`, the account the waiting session runs on. */
 export function earliestReset(
   chain: readonly Seat[],
   health: Record<string, SeatHealth>,
-  now: number
+  now: number,
+  config?: Pick<Config, 'heldOut'>,
+  own?: string
 ): number | null {
   let best: number | null = null
   for (const s of chain) {
+    if (heldOut(s, config) && s.key !== own) continue
     const times = [
       health[s.key]?.cooldownUntil,
       s.usage.session && s.usage.session.usedPercent >= 100 ? s.usage.session.resetsAt : null,

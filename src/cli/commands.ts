@@ -151,6 +151,18 @@ export async function runCli(
         await client.call('clearCooldown', { seatKey: seat.key })
         return ok(`${seat.label}: cooldown cleared`, { seatKey: seat.key, cleared: true })
       }
+      case 'hold':
+      case 'unhold': {
+        // Out of rotation, or back in it: automatic hand-offs skip a held-out account.
+        const held = cmd === 'hold'
+        if (!words[1]) throw new Error(`Usage: oah ${cmd} <account>`)
+        const seat = resolveSeat(await snap(), words[1])
+        const res = await client.call<{ heldOut: string[] }>('hold', { seatKey: seat.key, held })
+        const text = held
+          ? `${seat.label}: held out. Automatic hand-offs skip it; \`oah use ${seat.label}\` still works.`
+          : `${seat.label}: back in rotation.`
+        return ok(text, { seatKey: seat.key, held, ...res })
+      }
       case 'order': {
         const dir = words[1]
         if (dir !== 'up' && dir !== 'down') throw new Error('Usage: oah order up|down <account>')
@@ -235,11 +247,11 @@ export async function runCli(
       }
       case 'active': {
         const provider = words[1]?.toLowerCase()
-        const res = await client.call<{ active: { key: string; provider: string; accountId: string; label: string; circuit: string }[] }>('active', provider ? { provider } : {})
+        const res = await client.call<{ active: { key: string; provider: string; accountId: string; label: string; circuit: string; heldOut?: boolean }[] }>('active', provider ? { provider } : {})
         const text =
           res.active.length === 0
             ? 'No active account reported.'
-            : res.active.map((a) => `${a.provider}: ${a.label} (${a.key}) [${a.circuit}]`).join('\n')
+            : res.active.map((a) => `${a.provider}: ${a.label} (${a.key}) [${a.circuit}]${a.heldOut ? ' held out' : ''}`).join('\n')
         return ok(text, res)
       }
       case 'pins': {

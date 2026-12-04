@@ -5,6 +5,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { nodeCli } from './core/cli.ts'
 import { Rotator, type Deps, type StatusEvent } from './core/engine.ts'
 import { NOTICE_TITLE, PROVIDER_NAME } from './core/labels.ts'
+import { heldOutList } from './core/selector.ts'
 import { ALL_SETTINGS, checked, LEGACY_KEYS, settingValues, upgradedValues, wasManual, type SettingValues } from './core/settings.ts'
 import { LIVE_KEY, liveFileName } from './core/live-usage.ts'
 import { DATA_DIR, LIVE_DIR } from './core/statusline.ts'
@@ -15,6 +16,8 @@ import './protocol'
 const STATE_KEY = 'state'
 const USAGE_KEY = 'usage'
 const SAMPLES_KEY = 'usage-samples'
+/** The accounts held out of rotation (the daemon keeps them in config.json, `heldOut`). */
+const HELD_OUT_KEY = 'heldOut'
 /** The one-time pause for an older "manual" setting was done. */
 const MANUAL_KEY = 'migrated-manual'
 /** The one-time upgrade of 0.2 settings was done. */
@@ -305,7 +308,9 @@ export async function activateWith(
     loadSamples: () => orca.storage.get(SAMPLES_KEY),
     saveSamples: (samples) => orca.storage.set(SAMPLES_KEY, samples as never),
     readLive: async (liveKey) => (LIVE_KEY.test(liveKey) ? files.read(`${files.home}/${DATA_DIR}/${LIVE_DIR}/${liveFileName(liveKey)}`) : null),
-    config: readConfig,
+    // Orca's `settings.get()` serves declared settings only, and the held-out accounts are not
+    // one: here they come from the plugin's own storage.
+    config: async () => ({ ...(await readConfig()), heldOut: heldOutList(await Promise.resolve(orca.storage.get(HELD_OUT_KEY)).catch(() => null)) }),
     log: (message) => orca.log(message),
     notify: async (title, body) => {
       await orca.host.call('notifications.show', { title, body }).catch(() => undefined)
@@ -620,6 +625,15 @@ export async function activateWith(
     rotator.notePresence()
     await rotator.clearCooldown(seatKey)
     return { ok: true as const }
+  })
+  orca.panels.handle('rotator.hold', async ({ seatKey, held }) => {
+    if (typeof seatKey !== 'string' || typeof held !== 'boolean') throw invalid('seatKey and held (boolean) are required')
+    rotator.notePresence()
+    const keys = heldOutList(await orca.storage.get(HELD_OUT_KEY)).filter((key) => key !== seatKey)
+    if (held) keys.push(seatKey)
+    await orca.storage.set(HELD_OUT_KEY, keys.sort() as never)
+    await rotator.refreshServices()
+    return { heldOut: keys }
   })
 
   orca.panels.handle('rotator.debug', async () => {

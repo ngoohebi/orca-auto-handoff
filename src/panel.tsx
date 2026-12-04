@@ -392,6 +392,8 @@ function seatStatus(seat: SeatRow, now: number, elsewhere = false): SeatStatus {
   if (left !== undefined && left <= 20) return { tone: 'warning', word: 'low', filled: true }
   if (seat.inUse) return { tone: 'success', word: 'active', filled: true }
   if (seat.active) return elsewhere ? { tone: 'success', word: 'new sessions', filled: false } : { tone: 'success', word: 'active', filled: true }
+  // Held out of rotation and not in use: not a standby, whatever its numbers.
+  if (seat.heldOut) return { tone: 'neutral', word: 'held out', filled: false, dim: true }
   if (!seat.usage.known) return { tone: 'neutral', word: 'no data', filled: false, dim: true }
   return { tone: 'success', word: 'ready', filled: false }
 }
@@ -617,6 +619,19 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
               })}
             />
           ) : null}
+          {/* In or out of rotation: automatic hand-offs skip a held-out account. */}
+          <SmallAction
+            label={seat.heldOut ? 'Put back' : 'Hold out'}
+            tooltip={
+              seat.heldOut
+                ? 'Let automatic hand-offs use this account again'
+                : 'Automatic hand-offs skip this account until you put it back; handing off to it by hand still works'
+            }
+            disabled={isBusy(`hold:${seat.key}`)}
+            onPress={() => act(`hold:${seat.key}`, async () => {
+              await plugin.request('rotator.hold', { seatKey: seat.key, held: !seat.heldOut })
+            })}
+          />
           {/* While it asks, the question sits below and the button gives way to it. */}
           {handOff && !asking ? (
             <SmallAction
@@ -656,6 +671,11 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
       {cooling ? (
         <Text size="xs" tone="danger">
           {cooldownWords(seat.cooldownReason)} · ends <RelativeTime at={seat.cooldownUntil!} tone="danger" />
+        </Text>
+      ) : null}
+      {seat.heldOut ? (
+        <Text size="xs" muted>
+          Held out: automatic hand-offs skip this account.
         </Text>
       ) : null}
       {handOff && draft ? (
@@ -907,15 +927,18 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
   const on = snap.services?.[provider] !== false
   const name = PROVIDER_NAME[provider]
   // Ready means there is room to hand off to: a limited account (cooling down) and a drained one
-  // (10 % or less left in a window) are not, and are counted apart.
+  // (10 % or less left in a window) are not, and are counted apart. Nor is one held out of
+  // rotation, whatever its numbers: automatic hand-offs skip it.
   const elsewhere = seats.some((s) => s.inUse)
   const states = seats.map((s) => seatStatus(s, now, elsewhere).word)
   const limited = states.filter((w) => w === 'limited').length
   const drained = states.filter((w) => w === 'drained').length
+  const held = seats.filter((s, i) => s.heldOut && states[i] !== 'limited' && states[i] !== 'drained').length
   const summary = [
-    `${seats.length - limited - drained} of ${seats.length} ready`,
+    `${seats.length - limited - drained - held} of ${seats.length} ready`,
     drained ? `${drained} drained` : null,
-    limited ? `${limited} limited` : null
+    limited ? `${limited} limited` : null,
+    held ? `${held} held out` : null
   ]
     .filter(Boolean)
     .join(' · ')

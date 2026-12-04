@@ -53,3 +53,23 @@ test('Codex can discover and read the footer over MCP', () => {
   assert.equal(content(JSON.parse(read.result.contents[0]!.text)).replace(/\u00a0/g, ' '), 'Codex model\n▶ Account  5h ████ 100%  7d ███░  80%')
   assert.equal(codexReply('{"jsonrpc":"2.0","method":"notifications/initialized"}', () => ''), undefined)
 })
+
+test('both terminal footers mark an account held out of rotation, by its `hold` row', () => {
+  const source = [
+    'width\t4',
+    'seat\tcodex\ta\tActive\t1\t0\t20',
+    'seat\tcodex\tb\tSpare\t0\t10\t10',
+    'seat\tantigravity\tb\tOther\t1\t0\t0',
+    // Held out: the Codex account `b`. An Antigravity account with the same id is another account.
+    'hold\tcodex\tb'
+  ].join('\n')
+  const plainText = (s: string) => s.replace(/\x1b\[[\d;]+m/g, '')
+  const read = codexReply(request('resources/read', { uri }), () => source) as { result: { contents: { text: string }[] } }
+  assert.equal(content(JSON.parse(read.result.contents[0]!.text)).replace(/ /g, ' '), [
+    '▶ Active  5h ████ 100%  7d ███░  80%',
+    '· Spare   5h ████  90%  7d ████  90%  held out'
+  ].join('\n'))
+  assert.equal(plainText(antigravityFooter(source)), '▶ Other  5h ████ 100%  7d ████ 100%')
+  // The mark is dim, as the row's other quiet parts are.
+  assert.ok(antigravityFooter(source.replace('hold\tcodex\tb', 'hold\tantigravity\tb')).includes('\x1b[2m  held out\x1b[0m'))
+})

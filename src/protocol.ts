@@ -25,6 +25,9 @@ declare module 'orca' {
     'rotator.pause': { input: { paused: boolean }; output: { paused: boolean } }
     /** Forget a seat's cooldown (e.g. after buying more usage). */
     'rotator.clearCooldown': { input: { seatKey: string }; output: { ok: true } }
+    /** Hold an account out of rotation (automatic hand-offs skip it; handing off to it by hand
+     *  still works), or put it back. Answers the held-out accounts, by seat key. */
+    'rotator.hold': { input: { seatKey: string; held: boolean }; output: { heldOut: string[] } }
     /** Turn automatic hand-off on or off for one service. */
     'rotator.setService': {
       input: { provider: string; enabled: boolean }

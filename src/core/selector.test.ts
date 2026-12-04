@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { parseAccounts } from './accounts.ts'
 import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn, terminalAgentsOf } from './cli.ts'
 import { accountList } from '../fixtures'
-import { blindCooldownMs, buildChain, earliestReset, enoughGap, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
+import { blindCooldownMs, buildChain, earliestReset, enoughGap, heldOutList, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Config, type Seat, type SeatHealth } from './types.ts'
 
 const NOW = 1_000_000
@@ -370,6 +370,53 @@ test('switch back: a running pane needs a known or presumed-reset seat; new laun
   // Cooling or over a threshold: out for both.
   assert.equal(back(mk('a'), { 'claude:a': { cooldownUntil: NOW + 1, resetKnown: true } }, 'launch'), 'claude:mid')
   assert.equal(back(mk('a', 100), {}, 'launch'), 'claude:mid')
+})
+
+test('held out of rotation: never picked, in any mode or strategy; the session\'s own account stays a place to go on', () => {
+  const chain = [mk('cur', 100), mk('h', 5), mk('k', 60)]
+  for (const strategy of STRATEGIES) {
+    const c = cfg({ strategy, heldOut: ['claude:h'] })
+    for (const mode of ['hard', 'advisory', 'manual'] as const) {
+      assert.equal(pickNext(chain, 'claude:cur', {}, c, NOW, { mode, sourceExhausted: true })?.key, 'claude:k', `${strategy}, ${mode}`)
+    }
+    // Only the held-out account has room: there is nothing to pick.
+    assert.equal(pickNext(chain, 'claude:cur', { 'claude:k': { cooldownUntil: NOW + 1 } }, c, NOW), null, strategy)
+    // A waiting session goes on where it is once its own account has room, held out or not.
+    const own = [mk('h', 5), mk('k', 100)]
+    assert.equal(pickNext(own, undefined, {}, c, NOW, { own: 'claude:h' })?.key, 'claude:h', strategy)
+    assert.equal(pickNext(own, undefined, {}, c, NOW), null, strategy)
+  }
+  // Not held out, it is picked as before.
+  assert.equal(pickNext(chain, 'claude:cur', {}, cfg(), NOW)?.key, 'claude:h')
+})
+
+test('held out of rotation: switch-back skips it, and takes nothing off it', () => {
+  const chain = [mk('h', 5), mk('mid', 10), mk('cur', 20)]
+  const c = cfg({ heldOut: ['claude:h'] })
+  assert.equal(preferredOver(chain, 'claude:cur', {}, c, NOW, 'pane')?.key, 'claude:mid')
+  assert.equal(preferredOver(chain, 'claude:cur', {}, c, NOW, 'launch')?.key, 'claude:mid')
+  // A session, or the selection, on the held-out account was put there by hand: it stays.
+  const lower = [mk('a', 5), mk('h', 20)]
+  assert.equal(preferredOver(lower, 'claude:h', {}, c, NOW, 'pane'), null)
+  assert.equal(preferredOver(lower, 'claude:h', {}, c, NOW, 'launch'), null)
+  assert.equal(preferredOver(lower, 'claude:h', {}, cfg(), NOW, 'pane')?.key, 'claude:a')
+})
+
+test('held out of rotation: its reset is not the one waited for, unless it is the session\'s own account', () => {
+  const chain = [mk('h', 100, NOW + HOUR), mk('k', 100, NOW + 3 * HOUR)]
+  const c = cfg({ heldOut: ['claude:h'] })
+  assert.equal(earliestReset(chain, {}, NOW), NOW + HOUR)
+  assert.equal(earliestReset(chain, {}, NOW, c), NOW + 3 * HOUR)
+  assert.equal(earliestReset(chain, {}, NOW, c, 'claude:h'), NOW + HOUR)
+  // Nor the end of its cooldown.
+  const cooling = { 'claude:h': { cooldownUntil: NOW + HOUR }, 'claude:k': { cooldownUntil: NOW + 2 * HOUR } }
+  assert.equal(earliestReset([mk('h', 5), mk('k', 5)], cooling, NOW, c), NOW + 2 * HOUR)
+})
+
+test('held-out accounts as stored: seat keys, each once; anything else reads as none', () => {
+  assert.deepEqual(heldOutList(['claude:a', ' claude:b ', 'claude:a', '', 3, null]), ['claude:a', 'claude:b'])
+  assert.deepEqual(heldOutList('claude:a'), [])
+  assert.deepEqual(heldOutList(undefined), [])
 })
 
 test('guessed cooldown for a seat without numbers doubles per strike, capped at 5 h', () => {

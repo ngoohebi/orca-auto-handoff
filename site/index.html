@@ -320,7 +320,7 @@ footer a{color:var(--fg-2)}
     <div class="grid g2">
       <div class="tile">
         <h3>Accounts</h3>
-        <p>One-line service headers, compact account rows with status beside the name and right-aligned actions (<b>Early hand off</b>, <b>End cooldown</b>). Pressing <b>Early hand off</b> keeps automatic hand-off ON. Follows tab switches within ~1 s.</p>
+        <p>One-line service headers, compact account rows with status beside the name and right-aligned actions (<b>Early hand off</b>, <b>End cooldown</b>, <b>Hold out</b>). Pressing <b>Early hand off</b> keeps automatic hand-off ON. <b>Hold out</b> takes an account out of rotation: automatic hand-offs skip it, it keeps its place and sign-in, and you can still hand off to it yourself. Follows tab switches within ~1 s.</p>
       </div>
       <div class="tile">
         <h3>History</h3>
@@ -426,6 +426,7 @@ orca plugin install . --json            # install from a local checkout (approve
           <tr><td><code>oah handoff</code> / <code>next</code></td><td><code>[service] [--json]</code></td><td>Hand off focused workspace session, or pick next healthy account for new launches</td></tr>
           <tr><td><code>oah pause</code> / <code>resume</code></td><td><code>[--json]</code></td><td>Global automatic hand-off off or on (<code>oah service &lt;svc&gt; on|off</code> per service)</td></tr>
           <tr><td><code>oah clear</code> / <code>order</code></td><td><code>&lt;account&gt;</code> / <code>up|down</code></td><td>End cooldown &amp; reset circuit breaker, or reorder Custom order</td></tr>
+          <tr><td><code>oah hold</code> / <code>unhold</code></td><td><code>&lt;account&gt;</code></td><td>Hold an account out of rotation (automatic hand-offs skip it), or put it back</td></tr>
           <tr><td><code>oah pin</code> / <code>unpin</code> / <code>pins</code></td><td><code>&lt;id&gt; &lt;account&gt;</code></td><td>Pin a workspace or terminal out of automatic rotation</td></tr>
           <tr><td><code>oah config</code></td><td><code>[get [k]] | set &lt;k&gt; &lt;v&gt;</code></td><td>Read or update <code>~/.orca/oah/config.json</code></td></tr>
           <tr><td><code>oah statusline</code></td><td><code>status|install|remove</code> / <code>codex|antigravity</code></td><td>Manage the Claude status line, or print the Codex or Antigravity footer</td></tr>

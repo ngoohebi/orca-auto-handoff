@@ -9660,3 +9660,200 @@ test('notifications: the service a notice is about is its title, and the rest it
   assert.deepEqual(notice('Note: nothing to do.'), { title: NOTICE_TITLE, body: 'Note: nothing to do.' })
   assert.deepEqual(notice('Limit detected · session ID unavailable'), { title: NOTICE_TITLE, body: 'Limit detected · session ID unavailable' })
 })
+
+// ---- accounts held out of rotation (`heldOut`) ---------------------------------------------------
+// Kept in the plugin's own storage here (the daemon keeps them in config.json).
+
+test('held out: a session at a limit goes past the held-out account to the next one', async () => {
+  const plain = limitedClaude({ state: { paneSeat: { t1: 'claude:c1' } } })
+  let worker = await plain.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(plain), ['select claude c2'])
+  await worker.deactivate()
+
+  const w = limitedClaude({ storage: { heldOut: ['claude:c2'] }, state: { paneSeat: { t1: 'claude:c1' } } })
+  worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c3'])
+  assert.equal(stored(w).paneSeat.t2, 'claude:c3')
+  await worker.deactivate()
+})
+
+test('held out: with room only on a held-out account the session waits, the notice says why, and putting the account back lets it go', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] },
+    inactiveClaude: { c2: { session: 5, weekly: 5 } },
+    storage: { heldOut: ['claude:c2'] },
+    state: { paneSeat: { t1: 'claude:c1' }, health: { 'claude:c3': { cooldownUntil: 1_000_000 + 20 * MIN } } }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), [])
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  let state = stored(w)
+  assert.equal(state.waiting.length, 1)
+  // The earliest reset among the accounts in rotation: c3's cooldown.
+  assert.equal(state.waiting[0]!.wakeAt, 1_000_000 + 20 * MIN)
+  assert.match(state.history.at(-1)?.why ?? '', /^every Claude account in rotation is used up or cooling down \(two is held out\)/)
+  assert.match(lastNote(w), /^Claude: every account in rotation is used up \(two is held out\)\. The session continues at /)
+  // Its room wakes nothing, tick after tick.
+  await w.rotator.tick()
+  w.advance(MIN)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  assert.equal(stored(w).waiting.length, 1)
+  // Put back in rotation: the waiting session goes there at the next look.
+  assert.deepEqual(await worker.request('rotator.hold', { seatKey: 'claude:c2', held: false }), { heldOut: [] })
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2'])
+  state = stored(w)
+  assert.equal(state.waiting.length, 0)
+  assert.equal(state.paneSeat.t2, 'claude:c2')
+  await worker.deactivate()
+})
+
+test('held out: a session that runs on a held-out account leaves it when it runs out, at a limit and early', async () => {
+  const limit = limitedClaude({ storage: { heldOut: ['claude:c1'] }, state: { paneSeat: { t1: 'claude:c1' } } })
+  let worker = await limit.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(limit), ['select claude c2'])
+  assert.equal(limit.host.callsOf('agent.resume').length, 1)
+  await worker.deactivate()
+
+  const early = calm({ session: 97, weekly: 40 }, { storage: { heldOut: ['claude:c1'] } })
+  worker = await early.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(early), ['select claude c2'])
+  assert.equal(stored(early).history.at(-1)?.reason, 'threshold')
+  await worker.deactivate()
+})
+
+test('held out, Custom order: nothing goes back to a held-out account, and nothing is taken off one to go back', async () => {
+  const ordered = (heldOut: string[]) =>
+    world({
+      panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+      tails: { t1: [...fx.CLAUDE_TALKING_ABOUT_LIMITS] },
+      // (c2 has clearly more room, as a session needs to be moved back.)
+      claudeUsage: { session: 5, weekly: 60 },
+      inactiveClaude: { c2: { session: 5, weekly: 5 } },
+      settings: { chain: 'claude:c2, claude:c1, claude:c3', pick: 'my-order' },
+      storage: { heldOut },
+      state: { paneSeat: { t1: 'claude:c1' } }
+    })
+  // In rotation, c2 is the account to go back to: the session and the selection move there.
+  const plain = ordered([])
+  let worker = await plain.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(plain), ['select claude c2'])
+  await worker.deactivate()
+  // Held out, it is not; and a session on a held-out account (put there by hand) stays.
+  for (const heldOut of [['claude:c2'], ['claude:c1']]) {
+    const w = ordered(heldOut)
+    worker = await w.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    await w.rotator.tick()
+    w.advance(20 * MIN)
+    await w.rotator.tick()
+    assert.deepEqual(selects(w), [], heldOut.join())
+    assert.equal(w.host.callsOf('terminal.close').length, 0, heldOut.join())
+    await worker.deactivate()
+  }
+})
+
+test('held out: quota that would expire on a held-out account moves nothing, and a session on a held-out account is not moved to spend it', async () => {
+  // c1 resets in 6 days; c2 has 95 % of its week left and resets in 24 h (see "use it or lose it").
+  for (const heldOut of [['claude:c2'], ['claude:c1']]) {
+    const w = calm({ session: 20, weekly: 30, weeklyReset: 1_000_000 + 6 * 86_400_000 }, { storage: { heldOut } })
+    const worker = await w.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    await w.rotator.tick()
+    w.advance(30 * MIN)
+    await w.rotator.tick()
+    assert.deepEqual(selects(w), [], heldOut.join())
+    assert.equal(w.host.callsOf('agent.resume').length, 0, heldOut.join())
+    await worker.deactivate()
+  }
+})
+
+test('held out: the selection for new sessions and chats never lands on a held-out account', async () => {
+  const chats = () => [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
+  // A chat in use on an account that is used up: the selection is its hand-off.
+  const plain = calm({ session: 100, weekly: 40 }, { panes: [], tails: {}, state: {}, chats })
+  let worker = await plain.mount()
+  await plain.rotator.tick()
+  assert.deepEqual(selects(plain), ['select claude c2'])
+  await worker.deactivate()
+
+  const w = calm({ session: 100, weekly: 40 }, { panes: [], tails: {}, state: {}, chats, storage: { heldOut: ['claude:c2'] } })
+  worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c3'])
+  await worker.deactivate()
+
+  // "Who restarts terminal sessions: Orca": the account selected for Orca to restart on, too.
+  const orca = limitedClaude({ settings: { terminal_handoff: 'orca' }, storage: { heldOut: ['claude:c2'] }, state: { paneSeat: { t1: 'claude:c1' } } })
+  worker = await orca.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(orca), ['select claude c3'])
+  assert.equal(orca.host.callsOf('terminal.close').length, 0)
+  await worker.deactivate()
+})
+
+test('held out: chosen by hand it works, and the selection then stays on it; the next-account command skips it', async () => {
+  const settings = { chain: 'claude:c1, claude:c2, claude:c3', pick: 'my-order' }
+  // Not held out: Custom order takes the selection back to c1 once the switch cooldown is over.
+  const plain = world({ panes: [], tails: {}, claudeUsage: { session: 5, weekly: 5 }, settings })
+  let worker = await plain.mount()
+  await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  plain.advance(6 * MIN)
+  await plain.rotator.tick()
+  assert.deepEqual(selects(plain), ['select claude c2', 'select claude c1'])
+  await worker.deactivate()
+
+  const w = world({ panes: [], tails: {}, claudeUsage: { session: 5, weekly: 5 }, settings, storage: { heldOut: ['claude:c2'] } })
+  worker = await w.mount()
+  assert.match((await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })).message, /Claude: new sessions start on two/)
+  w.advance(6 * MIN)
+  await w.rotator.tick()
+  w.advance(6 * MIN)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2'])
+  await worker.deactivate()
+
+  // "Next" is the next account in rotation.
+  const next = world({ panes: [], tails: {}, claudeUsage: { session: 5, weekly: 5 }, storage: { heldOut: ['claude:c2'] } })
+  worker = await next.mount()
+  assert.match(String(await worker.command('rotator.next')), /Claude: new sessions start on me@example\.test/)
+  assert.deepEqual(selects(next), ['select claude c3'])
+  await worker.deactivate()
+})
+
+test('held out: after a resume that fails, the other accounts tried do not include a held-out one', async () => {
+  const plain = limitedClaude({ resumeFails: () => true, state: { paneSeat: { t1: 'claude:c1' } } })
+  let worker = await plain.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(plain), ['select claude c2', 'select claude c3'])
+  await worker.deactivate()
+
+  const w = limitedClaude({ resumeFails: () => true, storage: { heldOut: ['claude:c2'] }, state: { paneSeat: { t1: 'claude:c1' } } })
+  worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c3'])
+  await worker.deactivate()
+})
+
+test('held out: the heads-up for the session on screen never suggests a held-out account, and the panel is told which accounts are held out', async () => {
+  const w = calm({ session: 97, weekly: 40 }, { activeTerminals: ['t1'], focusedTerminals: ['t1'], inactiveClaude: { c2: { session: 5, weekly: 5 }, c3: { session: 9, weekly: 9 } }, storage: { heldOut: ['claude:c2'] } })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(w.rotator.snapshot().lowOnScreen?.to, 'claude:c3')
+  const heldOf = () => w.rotator.snapshot().seats.filter((s) => s.heldOut).map((s) => s.key)
+  assert.deepEqual(heldOf(), ['claude:c2'])
+  // The panel's Hold out and Put back.
+  assert.deepEqual(await worker.request('rotator.hold', { seatKey: 'claude:c3', held: true }), { heldOut: ['claude:c2', 'claude:c3'] })
+  assert.deepEqual(heldOf(), ['claude:c2', 'claude:c3'])
+  await worker.request('rotator.hold', { seatKey: 'claude:c2', held: false })
+  assert.deepEqual(heldOf(), ['claude:c3'])
+  await worker.deactivate()
+})

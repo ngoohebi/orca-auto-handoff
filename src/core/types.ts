@@ -306,6 +306,10 @@ export type Config = {
   modelWindowPolicy: 'fallback-model' | 'rotate' | 'ignore'
   /** Per-workspace or per-terminal explicit account pins (`workspaceId|terminalId` -> `seatKey`). */
   pins: Record<string, string>
+  /** Accounts held out of rotation, by seat key (`~/.orca/oah/config.json` `heldOut`): nothing
+   *  the plugin decides ever picks one (selector.ts `heldOut`). Naming one by hand still works,
+   *  and a session that runs on one leaves it when it runs out, like any other. */
+  heldOut: string[]
   quotaLinks: string[]
   /** Live quota: ask each saved account's provider for its usage directly (the `direct_quota`
    *  setting). Off: usage comes from Orca only, and no direct check is made. */
@@ -361,6 +365,7 @@ export const DEFAULT_CONFIG: Config = {
   awayMinutes: 10,
   modelWindowPolicy: 'fallback-model',
   pins: {},
+  heldOut: [],
   quotaLinks: [],
   directQuota: true
 }
@@ -438,6 +443,8 @@ export type Snapshot = {
     /** The session on screen runs on this account (as recorded when it was launched or handed
      *  off). `active` is only where new sessions start; the two differ until the pane moves. */
     inUse?: boolean
+    /** Held out of rotation (`Config.heldOut`): automatic hand-offs skip this account. */
+    heldOut?: true
   })[]
   waiting: WaitingEntry[]
   history: HistoryEntry[]

@@ -14,12 +14,16 @@ type Span = string | { text: string; tone: Tone }
 function footerRows(source: string, provider: FooterProvider, now = Date.now()): Span[][] {
   let width = DEFAULT_BAR_WIDTH
   const seats = []
+  /** The accounts held out of rotation (`hold` rows), by account id. */
+  const held = new Set<string>()
   for (const line of source.split('\n')) {
-    const [kind, service, , label, selected, fiveHour, week, cooldown, model, modelName] = line.split('\t')
+    const [kind, service, id, label, selected, fiveHour, week, cooldown, model, modelName] = line.split('\t')
     if (kind === 'width' && service && /^[1-9]\d?$/.test(service)) width = Number(service)
+    if (kind === 'hold' && service === provider && id) held.add(id)
     if (kind !== 'seat' || service !== provider || !label) continue
     const chars = [...label]
     seats.push({
+      id,
       label: chars.length > 15 ? `${chars.slice(0, 14).join('')}…` : label,
       length: Math.min(chars.length, 15),
       selected: selected === '1', fiveHour, week, cooldown, model,
@@ -57,6 +61,7 @@ function footerRows(source: string, provider: FooterProvider, now = Date.now()):
       const time = minutes >= 60 ? `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m` : minutes ? `${minutes}m` : `${left}s`
       row.push({ text: `  ⏸${time}`, tone: 'boldYellow' })
     }
+    if (seat.id && held.has(seat.id)) row.push({ text: '  held out', tone: 'dim' })
     return row.filter(span => typeof span === 'string' || span.text.length > 0)
   })
 }

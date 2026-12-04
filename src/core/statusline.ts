@@ -89,6 +89,9 @@ export function renderStatusFile(snapshot: Snapshot, format: string, now: number
       )
     }
   }
+  // Accounts held out of rotation, by service and account: the wrapper and the footers mark their
+  // rows. A row kind of its own (as `low` and `dir` are), so an older script ignores it.
+  for (const seat of snapshot.seats ?? []) if (seat.heldOut && clean(seat.accountId)) lines.push(['hold', seat.provider, clean(seat.accountId)].join('\t'))
   // The heads-up for the session on screen (`lowOnScreen`), by its terminal handle: the wrapper in
   // that pane (ORCA_TERMINAL_HANDLE) marks its row. Claude panes only.
   const low = snapshot.lowOnScreen
@@ -462,6 +465,8 @@ namew=5
 hasmodel=
 lowhere=
 lowmarked=
+# The accounts held out of rotation ("hold" rows), as |id|id|: their rows say so.
+held=
 rows=
 if [ -r "$status" ]; then
   # Column widths: the widest account name (20..40) and the widest model-window name (fable,
@@ -469,6 +474,7 @@ if [ -r "$status" ]; then
   while IFS="$tab" read -r kind provider id short active s w cool m mname; do
     # The plugin's heads-up for this pane: its account is nearly used up.
     [ "$kind" = low ] && [ -n "$handle" ] && [ "$provider" = "$handle" ] && lowhere=1
+    [ "$kind" = hold ] && [ "$provider" = claude ] && [ -n "$id" ] && held="$held|$id|"
     [ "$kind" = seat ] && [ "$provider" = claude ] || continue
     { [ "$mname" != - ] || [ "$m" != - ]; } && hasmodel=1
     [ "$mname" != - ] && [ "@{#mname}" -gt "$namew" ] && namew=@{#mname}
@@ -510,6 +516,7 @@ if [ -r "$status" ]; then
     modelcol=
     [ -n "$hasmodel" ] && modelcol="  $(printf '%-*s' "$namew" "$col") $(bar "$m")"
     row="$mark $name  5h $(bar "$s")  7d $(bar "$w")$modelcol$cool_text"
+    case "$held" in *"|$id|"*) row="$row  @{dim}held out@{off}" ;; esac
     if [ -n "$lowhere" ] && [ "$id" = "$me" ]; then
       row="$row  @{alert}▲ low: hand off in OAH@{off}"
       lowmarked=1

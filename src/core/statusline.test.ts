@@ -1085,3 +1085,28 @@ test('wrapper script: the heads-up for the session on screen marks its own row, 
     fx.cleanup()
   }
 })
+
+test('status file and wrapper script: an account held out of rotation has a `hold` row, and its line says so', async () => {
+  const fx = fakeHome()
+  try {
+    const snap = snapshot(Date.now())
+    // Nothing held out: no such row, and no mark.
+    assert.ok(!renderStatusFile(snap, DEFAULT_FORMAT, Date.now()).includes('\nhold\t'))
+    snap.seats[1]!.heldOut = true
+    snap.seats[3]!.heldOut = true
+    const status = renderStatusFile(snap, DEFAULT_FORMAT, Date.now())
+    // A row kind of its own, after the seat rows, which keep their columns.
+    const rows = status.split('\n')
+    assert.deepEqual(rows.filter((r) => r.startsWith('hold\t')), ['hold\tclaude\tbbb', 'hold\tcodex\tx1'])
+    assert.ok(rows.filter((r) => r.startsWith('seat\t')).every((r) => r.split('\t').length === 10), status)
+    writeFileSync(join(fx.home, '.orca/account-rotator/status.tsv'), status)
+    const script = join(fx.home, '.orca/account-rotator/claude-statusline.sh')
+    const env = { HOME: fx.home, PATH: process.env.PATH ?? '/usr/bin:/bin', CLAUDE_CONFIG_DIR: `${fx.home}/claude-profiles/aaa/home`, ORCA_TERMINAL_HANDLE: 'term_x' }
+    const lines = plain((await sh(script, PAYLOAD, env)).stdout).split('\n')
+    // Only the held-out Claude account's line (the Codex one is not on the Claude line at all).
+    assert.deepEqual(lines.filter((l) => l.endsWith('held out')).map((l) => l.split(/\s+/)[1]), ['other'], lines.join('\n'))
+    assert.ok(lines.find((l) => l.startsWith('▶')) && !lines.find((l) => l.startsWith('▶'))!.includes('held out'), lines.join('\n'))
+  } finally {
+    fx.cleanup()
+  }
+})

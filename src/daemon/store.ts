@@ -3,6 +3,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { heldOutList } from '../core/selector.ts'
 import { ALL_SETTINGS, checked, settingValues, type SettingValues } from '../core/settings.ts'
 import { DATA_DIR, LIVE_DIR } from '../core/statusline.ts'
 import { DEFAULT_CONFIG, PROVIDERS, type Config, type RotatorState } from '../core/types.ts'
@@ -92,6 +93,7 @@ export function configFromStored(s: Record<string, unknown>): Config {
     awayMinutes: num('away_minutes'),
     modelWindowPolicy: v.model_window_policy as Config['modelWindowPolicy'],
     pins: s.pins && typeof s.pins === 'object' && !Array.isArray(s.pins) ? { ...(s.pins as Record<string, string>) } : {},
+    heldOut: heldOutList(s.heldOut),
     quotaLinks: Array.isArray(s.quotaLinks) ? s.quotaLinks.filter((key): key is string => typeof key === 'string') : [],
     services: Object.fromEntries(
       PROVIDERS.map((p) => [p, typeof s[`service_${p}`] === 'boolean' ? s[`service_${p}`] : d.services[p]])
@@ -276,6 +278,23 @@ export class FileStore {
     return pins
   }
 
+  /** The accounts held out of rotation, by seat key. */
+  getHeldOut(): string[] {
+    return heldOutList(this.loadRawConfig().heldOut)
+  }
+
+  /** Holds an account out of rotation, or puts it back; returns the held-out accounts. Only the
+   *  held-out ones are stored, so an account added later takes part without being named. */
+  setHeldOut(seatKey: string, held: boolean): string[] {
+    const raw = this.loadRawConfig()
+    const keys = this.getHeldOut().filter((key) => key !== seatKey)
+    if (held) keys.push(seatKey)
+    raw.heldOut = keys.sort()
+    this.rawConfig = raw
+    this.writeJson(this.configPath, raw)
+    return [...keys]
+  }
+
   exportConfig(): Record<string, unknown> {
     return {
       schema: 'oah-config/v1',
@@ -289,6 +308,13 @@ export class FileStore {
       if (k === 'pins' && v && typeof v === 'object' && !Array.isArray(v)) {
         const raw = this.loadRawConfig()
         raw.pins = { ...(v as Record<string, string>) }
+        this.rawConfig = raw
+        this.writeJson(this.configPath, raw)
+        continue
+      }
+      if (k === 'heldOut' && Array.isArray(v)) {
+        const raw = this.loadRawConfig()
+        raw.heldOut = heldOutList(v).sort()
         this.rawConfig = raw
         this.writeJson(this.configPath, raw)
         continue

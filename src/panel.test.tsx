@@ -1441,3 +1441,40 @@ test('Chats: those in use are counted under their service, and need nothing from
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
+
+test('Hold out and Put back: an account held out of rotation says so, is not counted as ready, and the worker is told', async () => {
+  const asked: unknown[] = []
+  const spare: Snapshot['seats'][number] = { key: 'claude:c3', provider: 'claude', accountId: 'c3', label: 'spare@example.test', active: false, usage: { known: true, session: { usedPercent: 5, resetsAt: NOW + 3_600_000 }, weekly: { usedPercent: 5, resetsAt: NOW + 86_400_000 } } }
+  let snap = snapshot({ seats: [...snapshot().seats, spare] })
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snap,
+      'rotator.consoleLine': () => ({ installed: false }),
+      'rotator.hold': (input: { seatKey: string; held: boolean }) => {
+        asked.push(input)
+        return { heldOut: input.held ? [input.seatKey] : [] }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  // Every account offers it; none is held out yet.
+  assert.equal(view.findAll({ text: 'Hold out' }).length, snap.seats.length)
+  assert.equal(view.find({ text: 'Put back' }), null)
+  assert.ok(view.find({ text: '2 of 3 ready · 1 limited' }))
+  // (The Claude block lists the account in use, then the spare one, then the limited one.)
+  await view.press(view.findAll({ text: 'Hold out' })[1]!)
+  assert.deepEqual(asked, [{ seatKey: 'claude:c3', held: true }])
+  // The worker's next snapshot says so: the row, its state and the count follow.
+  snap = snapshot({ seats: [...snapshot().seats, { ...spare, heldOut: true }] })
+  await view.post('rotator.changed', snap)
+  assert.ok(view.find({ text: '· held out' }))
+  assert.ok(view.find({ text: 'Held out: automatic hand-offs skip this account.' }))
+  assert.ok(view.find({ text: '1 of 3 ready · 1 limited · 1 held out' }))
+  assert.equal(view.findAll({ text: 'Put back' }).length, 1)
+  // Handing off to it by hand is still offered.
+  assert.ok(view.findAll({ text: 'Early hand off' }).length >= 1)
+  await view.press({ text: 'Put back' })
+  assert.deepEqual(asked.at(-1), { seatKey: 'claude:c3', held: false })
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
