@@ -10,7 +10,7 @@ import { directQuotaUnavailable, managedProfileQuota } from './probes.ts'
 import { Rotator, type Cli, type Deps, type HostLike, type StatusEvent } from '../core/engine.ts'
 import { PROVIDER_NAME } from '../core/labels.ts'
 import { liveFileName } from '../core/live-usage.ts'
-import { findClaudeSession, resumeCommand, shareTranscript, within } from '../core/session-lookup.ts'
+import { findClaudeSession, parseSessionFile, resumeCommand, sessionFileName, shareTranscript, TERMINAL_HANDLE, within } from '../core/session-lookup.ts'
 import { nodePaneJobs } from '../core/pane-jobs.ts'
 import { homedir } from 'node:os'
 import { ConsoleStatusLine, nodeFiles, type Files } from '../core/statusline-files.ts'
@@ -175,6 +175,11 @@ export class OahDaemon {
             added: this.store.autoLinkQuota(seats.filter((seat) => !directQuotaUnavailable(accounts, seat)).map((seat) => seat.key))
           }),
       readLive: async (liveKey) => this.store.readLive(liveFileName(liveKey)),
+      sessionModel: async (terminalId) => {
+        if (!TERMINAL_HANDLE.test(terminalId)) return null
+        const file = parseSessionFile(this.store.readLive(sessionFileName(terminalId)))
+        return file ? { sessionId: file.sessionId, ...(file.model ? { model: file.model } : {}) } : null
+      },
       loadSamples: async () => this.store.loadSamples(),
       saveSamples: async (s) => this.store.saveSamples(s),
       // What else runs in a pane's tab (a dev server, a build), looked at with `ps` and `lsof`

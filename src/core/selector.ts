@@ -1,4 +1,5 @@
 // Which seat comes next: the chain, eligibility, Smart or the account order, switch-back, earliest reset.
+import { bucketFor } from './models.ts'
 import { NO_CONTEXT, candidateOf, headroom, rank, type SmartContext, type Tier } from './smart.ts'
 import { BLIND_COOLDOWN_CAP_MINUTES, STRIKE_TTL_MS, type CircuitState, type Config, type Provider, type Seat, type SeatHealth } from './types.ts'
 
@@ -109,13 +110,14 @@ export function tier(seat: Seat, health: SeatHealth | undefined, now: number, co
   return health?.resetKnown && expired && strikesOf(health, now) === 0 ? 'B+' : 'B'
 }
 
-/** Known to be at 100 % in a window that has not reset yet, or Codex ordinaryUsageAllowed === false. */
-export function exhausted(seat: Seat, now: number, config?: Config): boolean {
+/** Known to be at 100 % in a window that has not reset yet, or Codex ordinaryUsageAllowed === false.
+ *  The account's own windows only: a model's own weekly window that is full is that model used
+ *  up on the account, for the sessions that run it (models.ts), not the account used up.
+ *  (`config` is taken for the callers that pass it; nothing in it is read.) */
+export function exhausted(seat: Seat, now: number, _config?: Config): boolean {
   if (!seat.usage.known) return false
   if (seat.usage.ordinaryUsageAllowed === false) return true
-  if (full(seat.usage.session, now) || full(seat.usage.weekly, now) || full(seat.usage.monthly, now)) return true
-  if (config?.modelWindowPolicy === 'rotate' && full(seat.usage.model, now)) return true
-  return false
+  return full(seat.usage.session, now) || full(seat.usage.weekly, now) || full(seat.usage.monthly, now)
 }
 
 /** Lower is better (the headroom gap). Unknown usage counts as the middle. */
@@ -139,10 +141,11 @@ export function load(seat: Seat): number {
  * `load` halves 5-hour use, so a seat at 97 % of its 5-hour window would otherwise fail the gap
  * against any target with moderate weekly use, and never leave before the limit.
  */
-export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low = false): boolean {
+export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low = false, /** The model the session runs, when known: its own window counts as the others do (`rotate`). */ model?: string): boolean {
   if (!from) return true
+  const own = model && config.modelWindowPolicy === 'rotate' ? (bucketFor(from.usage, model)?.usedPercent ?? 0) : 0
   const worst = from.usage.known
-    ? Math.max(from.usage.session?.usedPercent ?? 0, from.usage.weekly?.usedPercent ?? 0, from.usage.monthly?.usedPercent ?? 0)
+    ? Math.max(from.usage.session?.usedPercent ?? 0, from.usage.weekly?.usedPercent ?? 0, from.usage.monthly?.usedPercent ?? 0, own)
     : 0
   if (!to.usage.known) return worst >= 100
   // Only Orca's live numbers are compared: a remembered reading ("reset since", a few hours old)
@@ -150,7 +153,7 @@ export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low 
   const live = (s: Seat) => s.usage.known && (s.usage.source === undefined || s.usage.source === 'live')
   if (!live(from) || !live(to)) return true
   if (worst >= 100) return true
-  if (low) return headroom(to, config) >= config.minHeadroomGap
+  if (low) return headroom(to, config, model) >= config.minHeadroomGap
   return load(from) - load(to) >= config.minHeadroomGap
 }
 

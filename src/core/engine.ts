@@ -35,6 +35,7 @@ import {
   strikesOf,
   tier
 } from './selector.ts'
+import { bucketFor, modelBuckets, modelName } from './models.ts'
 import {
   HISTORY_CAP,
   HISTORY_MAX_AGE_MS,
@@ -48,6 +49,7 @@ import {
   type Held,
   type HistoryEntry,
   type Mode,
+  type ModelOut,
   type Provider,
   type RotatorState,
   type Seat,
@@ -163,6 +165,11 @@ export type Deps = {
   /** The text of a pane's live usage file for this key (`live/claude-<key>.tsv`, written by the
    *  console status line wrapper), or `null` when there is none. Read-only. */
   readLive(liveKey: string): Promise<string | null>
+  /** The session the Claude status line last reported for a terminal on this computer, and the
+   *  model it runs when the line says (`live/sessions/<handle>.tsv`, session-lookup.ts); null when
+   *  there is no such file. Read-only. It is how the plugin knows which model's own weekly limit
+   *  counts for a session (`modelOf`). */
+  sessionModel?(terminalId: string): Promise<{ sessionId: string; model?: string } | null>
   /** The persisted usage history (storage key `usage-samples`; see usage-history.ts). */
   loadSamples(): Promise<unknown>
   saveSamples(samples: UsageSamples): Promise<void>
@@ -609,14 +616,15 @@ export class Rotator {
     // cannot be looked at (no pane, no service the plugin knows) is dropped.
     const fresh = emptyState()
     const st = this.state as unknown as Record<string, unknown>
-    for (const k of ['health', 'paneSeat', 'seen', 'apiRetries', 'modelStep', 'lastAutoSwitchAt', 'probation', 'leftLow'] as const) {
+    for (const k of ['health', 'paneSeat', 'seen', 'apiRetries', 'modelStep', 'lastAutoSwitchAt', 'probation', 'leftLow', 'modelOut'] as const) {
       if (!st[k] || typeof st[k] !== 'object' || Array.isArray(st[k])) st[k] = fresh[k]
     }
     // Likewise one entry that is not a record where the others are (the tick reads each of them).
-    for (const k of ['health', 'seen', 'probation', 'leftLow'] as const) {
+    for (const k of ['health', 'seen', 'probation', 'leftLow', 'modelOut'] as const) {
       const map = st[k] as Record<string, unknown>
       for (const [key, value] of Object.entries(map)) if (!value || typeof value !== 'object' || Array.isArray(value)) delete map[key]
     }
+    this.modelCooldownsToMarks()
     this.state.paused = this.state.paused === true
     this.state.history = Array.isArray(this.state.history) ? this.state.history.filter((h) => h && typeof h.at === 'number' && isProvider(h.provider)) : []
     this.state.waiting = Array.isArray(this.state.waiting)
@@ -786,19 +794,20 @@ export class Rotator {
     return own
   }
 
-  private leaving(seat: Seat, server: string | undefined, config: Config, now: number) {
-    return shouldLeave(seat, this.healthOf(seat.key, server), this.recentOf(seat, server), config, now)
+  /** `model`: the model the session runs, when known (`modelOf`): its own window then counts. */
+  private leaving(seat: Seat, server: string | undefined, config: Config, now: number, model?: string) {
+    return shouldLeave(seat, this.healthOf(seat.key, server), this.recentOf(seat, server), config, now, model)
   }
 
   /** Accounts a move that is only advice must not go to: left as Low within their 5-hour window,
    *  or Low right now. */
-  private avoided(provider: Provider, view: AccountView, server: string | undefined, config: Config, now: number): Set<string> {
+  private avoided(provider: Provider, view: AccountView, server: string | undefined, config: Config, now: number, model?: string): Set<string> {
     const avoid = new Set<string>()
     for (const seat of view.seats) {
       if (seat.provider !== provider) continue
       const left = this.state.leftLow?.[scopedKey(server, seat.key)]
       if (left && left.until > now) avoid.add(seat.key)
-      else if (assess(seat, this.healthOf(seat.key, server), this.recentOf(seat, server), config, now).state === 'low') avoid.add(seat.key)
+      else if (assess(seat, this.healthOf(seat.key, server), this.recentOf(seat, server), config, now, model).state === 'low') avoid.add(seat.key)
     }
     return avoid
   }
@@ -895,7 +904,7 @@ export class Rotator {
   }
 
   /** What Smart ranks with: the history, the pane counts and the accounts left as Low. */
-  private async smartContext(provider: Provider, view: AccountView, server: string | undefined, now: number): Promise<SmartContext> {
+  private async smartContext(provider: Provider, view: AccountView, server: string | undefined, now: number, model?: string): Promise<SmartContext> {
     const avoid = new Set<string>()
     for (const seat of view.seats) {
       const left = this.state.leftLow?.[scopedKey(server, seat.key)]
@@ -909,7 +918,7 @@ export class Rotator {
       const recent = this.recentMovesOnto(scopedKey(server, seat.key), now).length
       if (recent > 0) panes[seat.key] = (panes[seat.key] ?? 0) + recent
     }
-    return { samples: this.samplesOn(server), panes, avoid }
+    return { samples: this.samplesOn(server), panes, avoid, ...(model ? { model } : {}) }
   }
 
   /** A seat left because it was running Low is not a target again within its 5-hour window. */
@@ -954,14 +963,19 @@ export class Rotator {
     return changed
   }
 
-  /** The accounts known to have room in a model's own bucket (where a model cap moves first).
-   *  `unknownToo`: also the accounts whose bucket for that model is not known, i.e. every account
-   *  not known to be full in it. */
-  private modelRoom(chain: readonly Seat[], model: string | undefined, now: number, unknownToo = false): Set<string> {
+  /** The accounts known to have room in a model's own bucket (where a session that runs that
+   *  model goes first). `unknownToo`: also the accounts whose bucket for that model is not known,
+   *  i.e. every account not known to be full in it. An account where that model's own limit was
+   *  hit and has not reset (`modelOut`) has no room, whatever a reading says. With the policy
+   *  `ignore` the buckets are not read: only such a limit rules an account out. */
+  private modelRoom(chain: readonly Seat[], model: string | undefined, now: number, unknownToo = false, server?: string, config?: Config): Set<string> {
     const keys = new Set<string>()
+    const read = config?.modelWindowPolicy !== 'ignore'
     for (const seat of chain) {
-      const bucket = seat.usage.known ? seat.usage.model : undefined
-      if (!bucket || (model && !bucket.name.toLowerCase().includes(model.toLowerCase()))) {
+      if (this.modelOutOn(seat.key, server, model, now)) continue
+      // (A banner that names no model: the fullest bucket stands for it, as before.)
+      const bucket = !read ? undefined : model ? bucketFor(seat.usage, model) : seat.usage.known ? seat.usage.model : undefined
+      if (!bucket) {
         if (unknownToo) keys.add(seat.key)
         continue
       }
@@ -969,6 +983,99 @@ export class Rotator {
       if (!over) keys.add(seat.key)
     }
     return keys
+  }
+
+  // ---- a model's own limit: used up on one account, for the sessions that run it -------------
+
+  /** The model a session runs, when the plugin knows it: the one its own limit banner names, or
+   *  the one the Claude status line reports for the pane (`Deps.sessionModel`: this computer
+   *  only, and only while the file names the pane's own session). Not known (a chat, the status
+   *  line off, a paired server, another service): undefined, and then no model's window counts
+   *  for the session. Only its banner moves it. */
+  private async modelOf(pane: Pick<PaneInfo, 'terminalId' | 'agent' | 'sessionId' | 'server' | 'sshHost'>, signal?: Signal): Promise<string | undefined> {
+    if (signal?.kind === 'model_cap' && signal.model) return signal.model
+    if (pane.agent !== 'claude' || pane.server || pane.sshHost || !pane.sessionId || !this.deps.sessionModel) return undefined
+    const found = await this.deps.sessionModel(pane.terminalId).catch(() => null)
+    return found && found.sessionId === pane.sessionId ? found.model : undefined
+  }
+
+  /** The limit of `model` hit on this account and still in force, if any. */
+  private modelOutOn(seatKey: string, server: string | undefined, model: string | undefined, now: number): ModelOut | undefined {
+    const marks = this.state.modelOut?.[scopedKey(server, seatKey)]
+    if (!marks || !model) return undefined
+    const wanted = model.toLowerCase()
+    for (const [name, mark] of Object.entries(marks)) {
+      if (mark.until > now && (wanted.includes(name) || name.includes(wanted))) return mark
+    }
+    return undefined
+  }
+
+  /** A model's own limit was hit on an account: that model is used up there until its banner's
+   *  reset time, else its bucket's, else for the default cooldown. The account is not cooled:
+   *  sessions on other models go on using it, and may be handed off to it. */
+  private async markModelOut(seat: Seat, signal: Signal, config: Config, server: string | undefined): Promise<void> {
+    const model = signal.model?.toLowerCase()
+    if (!model) return
+    const now = this.deps.now()
+    const bucket = bucketFor(seat.usage, model)
+    const bucketReset = bucket && bucket.usedPercent >= 100 - MODEL_ROOM_LEFT && bucket.resetsAt !== null && bucket.resetsAt > now ? bucket.resetsAt : undefined
+    const realReset = signal.resetsAt ?? bucketReset
+    const key = scopedKey(server, seat.key)
+    const before = this.state.modelOut?.[key]?.[model]
+    const until = Math.max(realReset ?? now + config.defaultCooldownMinutes * 60_000, before && before.until > now ? before.until : 0)
+    this.state.modelOut = {
+      ...(this.state.modelOut ?? {}),
+      [key]: { ...(this.state.modelOut?.[key] ?? {}), [model]: { until, at: now, ...(realReset !== undefined || before?.resetKnown ? { resetKnown: true } : {}) } }
+    }
+    await this.save()
+  }
+
+  /** Ends the model limits that are over: past their time, or shown to have room again by a
+   *  current reading taken after the limit was hit. True when any went. */
+  private pruneModelOut(seats: readonly Seat[], now: number, server: string | undefined): boolean {
+    const all = this.state.modelOut
+    if (!all) return false
+    let changed = false
+    for (const [key, marks] of Object.entries(all)) {
+      const mine = server ? key.startsWith(scopedKey(server, '')) : !key.includes('|')
+      const seat = mine ? seats.find((s) => scopedKey(server, s.key) === key) : undefined
+      const u = seat?.usage
+      const live = !!u && u.known && (u.source === undefined || u.source === 'live')
+      for (const [model, mark] of Object.entries(marks)) {
+        const valid = !!mark && typeof mark.until === 'number'
+        const bucket = valid && live ? bucketFor(u, model) : undefined
+        const roomAgain = !!bucket && (u!.asOf ?? 0) > (mark.at ?? 0) && bucket.usedPercent <= 100 - MODEL_ROOM_LEFT
+        if (!valid || mark.until <= now || roomAgain) {
+          delete marks[model]
+          changed = true
+        }
+      }
+      if (Object.keys(marks).length === 0) {
+        delete all[key]
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  /** Until 0.12 a model's limit banner cooled the whole account until that model reset, often
+   *  days. Such a cooldown, still running, becomes what it was: that model used up on the
+   *  account (`modelOut`). Run once at start. */
+  private modelCooldownsToMarks(): void {
+    const now = this.deps.now()
+    for (const [key, h] of Object.entries(this.state.health)) {
+      if (!h.cooldownUntil || h.cooldownUntil <= now || typeof h.reason !== 'string' || !h.reason.startsWith('model_cap:')) continue
+      const model = h.reason.match(/\b(opus|sonnet|fable|haiku)\b/i)?.[1]?.toLowerCase()
+      if (!model) continue
+      this.state.modelOut = {
+        ...(this.state.modelOut ?? {}),
+        [key]: { ...(this.state.modelOut?.[key] ?? {}), [model]: { until: h.cooldownUntil, at: now, ...(h.resetKnown ? { resetKnown: true } : {}) } }
+      }
+      delete h.cooldownUntil
+      delete h.reason
+      delete h.resetKnown
+      if (Object.keys(h).length === 0) delete this.state.health[key]
+    }
   }
 
   // ---- server & accounts ------------------------------------------------------------------
@@ -1901,8 +2008,9 @@ export class Rotator {
         }
         if (healed) await this.save()
       }
-      // The turn is over: leave an account that is at a limit, or (Smart) about to run out.
-      if (seat && this.leaving(seat, pane.server, config, this.deps.now()).leave) {
+      // The turn is over: leave an account that is at a limit, or (Smart) about to run out. For a
+      // session whose model is known, so does that model's own window ("change the account").
+      if (seat && this.leaving(seat, pane.server, config, this.deps.now(), await this.modelOf(pane)).leave) {
         const before = this.state.history.length
         await this.swap(pane, 'threshold', lines)
         const moved = this.state.history.slice(before).some((h) => h.result === 'resumed' || h.result === 'handoff')
@@ -1944,10 +2052,15 @@ export class Rotator {
       case 'api_error':
         return this.retryApiError(pane, config, signal)
       case 'model_cap': {
-        // Smart order: an account known to have room in that model's bucket, then the fallback
-        // model on this account, then an account not known to be full in that bucket, then wait
-        // (`swap` parks when every other account is full in it or unavailable).
-        if (await this.modelRoomElsewhere(pane, signal, config)) {
+        // The model's own limit: that model is used up on this account, the account is not.
+        // What changes first is the setting's to say (`model_window_policy`):
+        // - "change the account" (`rotate`): an account with room for that model (known to have
+        //   it, then not known to be full in it), then the fallback model here, then wait;
+        // - "change the model" (the default, and `ignore`): the fallback model on this account,
+        //   then such an account, then wait.
+        // (`swap` parks when every other account is full in it or unavailable.)
+        await this.noteModelOut(pane, signal, config)
+        if (config.modelWindowPolicy === 'rotate' && (await this.modelRoomElsewhere(pane, signal, config))) {
           if ((await this.swap(pane, 'model_cap', lines, signal)) === 'busy') {
             await this.deferBusyLimit(pane, key, prevSeen)
           }
@@ -2081,14 +2194,24 @@ export class Rotator {
     this.publishNow()
   }
 
-  /** Is another account of this service known to have room in the capped model's bucket? */
+  /** Is there another account of this service to take a session that hit a model's own limit:
+   *  one known to have room in that model's bucket, or not known to be full in it? */
   private async modelRoomElsewhere(pane: PaneInfo, signal: Signal, config: Config): Promise<boolean> {
     const view = await this.accountsFor(pane.server)
     const now = this.deps.now()
     const from = this.seatOf(pane.terminalId, pane.agent, view)
     const chain = buildChain(view.seats, pane.agent, config)
-    const only = this.modelRoom(chain, signal.model, now)
+    const only = this.modelRoom(chain, signal.model, now, true, pane.server, config)
     return !!pickNext(chain, from?.key, this.healthOn(pane.server), config, now, { only })
+  }
+
+  /** Notes a model's own limit on the account the pane runs on (`markModelOut`), when that
+   *  account is known, or its numbers make the limit believable (as for a cooldown, `swap`). */
+  private async noteModelOut(pane: PaneInfo, signal: Signal, config: Config): Promise<void> {
+    const view = await this.accountsFor(pane.server)
+    const at = this.locate(pane.terminalId, pane.agent, view)
+    if (!at.seat || (!at.known && !this.plausiblyLimited(at.seat))) return
+    await this.markModelOut(at.seat, signal, config, pane.server)
   }
 
   private async fallbackModel(pane: PaneInfo, config: Config, signal: Signal, lines: readonly string[]): Promise<'handled' | 'busy' | 'none'> {
@@ -2122,7 +2245,15 @@ export class Rotator {
     await this.type(pane.terminalId, adapter.modelSwitch(model), pane.server)
     await this.deps.sleep(1500)
     if (config.autoMessage) await this.type(pane.terminalId, config.autoMessage, pane.server)
-    this.record({ provider: pane.agent, terminalId: pane.terminalId, reason: 'model_cap', result: 'model', detail: `${signal.model ?? 'model'} capped → ${model}` })
+    const capped = signal.model ? modelName(signal.model) : 'the model'
+    this.record({
+      provider: pane.agent,
+      terminalId: pane.terminalId,
+      reason: 'model_cap',
+      result: 'model',
+      detail: `${signal.model ?? 'model'} capped → ${model}`,
+      why: `${capped} hit its own limit, and the account still has room; the session now uses ${model} on the same account`
+    })
     await this.save()
     this.publishNow()
     return 'handled'
@@ -2168,12 +2299,8 @@ export class Rotator {
   private async coolOverThreshold(seat: Seat, config: Config, now: number, server: string | undefined): Promise<void> {
     if (!exhausted(seat, now, config)) return
     const stored = scopedKey(server, seat.key)
-    const resets = [
-      seat.usage.session,
-      seat.usage.weekly,
-      seat.usage.monthly,
-      ...(config.modelWindowPolicy === 'rotate' ? [seat.usage.model] : [])
-    ]
+    // (The account's own windows: a model's full window never cools the account, `exhausted`.)
+    const resets = [seat.usage.session, seat.usage.weekly, seat.usage.monthly]
       .filter((w) => w && w.usedPercent >= 100 && w.resetsAt !== null && w.resetsAt > now)
       .map((w) => w!.resetsAt!)
     const until = Math.max(
@@ -2196,7 +2323,7 @@ export class Rotator {
     // A window past its reset is free again, whatever its last reading says (selector.ts `full`).
     const now = this.deps.now()
     const used = (w: { usedPercent: number; resetsAt?: number | null } | undefined) => (!w || (typeof w.resetsAt === 'number' && w.resetsAt <= now) ? 0 : w.usedPercent)
-    return Math.max(used(u.session), used(u.weekly), used(u.monthly), used(u.model)) >= 90
+    return Math.max(used(u.session), used(u.weekly), used(u.monthly), ...modelBuckets(u).map(used)) >= 90
   }
 
   private plausiblyLimited(seat: Seat): boolean {
@@ -2204,7 +2331,7 @@ export class Rotator {
     // Only Orca's live numbers can clear an account; remembered ones may be out of date, and a
     // pane's reading can come from a quieter pane of the same account.
     if (!u.known || (u.source !== undefined && u.source !== 'live') || u.origin === 'pane') return true
-    return Math.max(u.session?.usedPercent ?? 0, u.weekly?.usedPercent ?? 0, u.monthly?.usedPercent ?? 0, u.model?.usedPercent ?? 0) >= 90
+    return Math.max(u.session?.usedPercent ?? 0, u.weekly?.usedPercent ?? 0, u.monthly?.usedPercent ?? 0, ...modelBuckets(u).map((b) => b.usedPercent)) >= 90
   }
 
   // ---- swapping ---------------------------------------------------------------------------
@@ -2282,9 +2409,16 @@ export class Rotator {
       let from = at.seat
       const active = view.seats.find((s) => s.key === view.active[pane.agent])
       let preferActive = false
+      // The model the session runs, when known (its own banner names it, or the status line):
+      // that model's own window counts for where the session goes and, with "change the
+      // account", for whether it leaves early.
+      const model = await this.modelOf(pane, signal)
+      const capped = reason === 'model_cap'
       if (signal && from) {
         if (at.known || this.plausiblyLimited(from)) {
-          await this.coolDown(from, signal, config, reason, pane.server)
+          // A model's own limit is that model used up on the account (noted in `inspect`,
+          // `noteModelOut`), not the account: the account is not cooled for it.
+          if (!capped) await this.coolDown(from, signal, config, reason, pane.server)
         } else {
           // Unknown pane (started before the plugin, or restored) while the active account has
           // plenty of room: the pane is on some other account. Cool nothing; move it to the
@@ -2295,44 +2429,53 @@ export class Rotator {
       }
       const ahead = reason !== 'manual'
       // Leaving because the account is about to run out (Low), not because it is at a limit.
-      const leave = advisory && from && ahead ? this.leaving(from, pane.server, config, now) : null
+      const leave = advisory && from && ahead ? this.leaving(from, pane.server, config, now, model) : null
       const low = !!leave && leave.leave && !leave.assessment.over
       if (reason === 'threshold' && from) await this.coolOverThreshold(from, config, now, pane.server)
       const chain = buildChain(view.seats, pane.agent, config)
+      /** The accounts with room for the session's model: known to have it, or (`unknownToo`) not
+       *  known to be full in it. */
+      const room = (unknownToo: boolean) => this.modelRoom(chain, model, now, unknownToo, pane.server, config)
       const healthyActive =
-        // (Not when it is held out of rotation: selected by hand, it is still not one to pick.)
-        preferActive && active && !heldOut(active, config) && isEligible(active, this.healthOf(active.key, pane.server), now, config) ? active : null
-      const context = ahead && config.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now) : undefined
+        // (Not when it is held out of rotation: selected by hand, it is still not one to pick.
+        // Nor when the session's model is used up there.)
+        preferActive && active && !heldOut(active, config) && isEligible(active, this.healthOf(active.key, pane.server), now, config) && (!model || room(true).has(active.key))
+          ? active
+          : null
+      const context = ahead && config.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now, model) : undefined
       // The fresh reading may show the account is fine after all (its window reset since the
       // cached one): then there is nothing to leave.
       if (leave && !leave.leave) return
-      // A model cap (Smart): an account known to have room in that model's bucket.
-      const only = ahead && reason === 'model_cap' ? this.modelRoom(chain, signal?.model, now) : undefined
       const pick = (restrict: ReadonlySet<string> | undefined) =>
         pickNext(chain, from?.key, this.healthOn(pane.server), config, now, {
           mode: reason === 'manual' ? 'manual' : advisory ? 'advisory' : 'hard',
-          sourceExhausted: !!from && exhausted(from, now, config),
+          // (Used up by its own numbers, or, for this session, by its model's own window.)
+          sourceExhausted: !!from && (exhausted(from, now, config) || !!leave?.assessment.over),
           ...(context ? { smart: context } : {}),
-          ...(ahead && advisory ? { avoid: this.avoided(pane.agent, view, pane.server, config, now) } : {}),
+          ...(ahead && advisory ? { avoid: this.avoided(pane.agent, view, pane.server, config, now, model) } : {}),
           ...(restrict ? { only: restrict } : {})
         })
-      // Failing that (this point is reached only after the fallback models), an account not known
-      // to be full in that bucket: Orca seldom has the bucket of an account not in use, and the
-      // bucket's own reset can be days away. An account that then shows the same cap is cooled
-      // like this one, so the session never goes round.
-      const picked = healthyActive ?? pick(only) ?? (only ? pick(this.modelRoom(chain, signal?.model, now, true)) : null)
+      // A session known to run a model goes to an account known to have room in that model's own
+      // bucket, then to one not known to be full in it: Orca seldom has the bucket of an account
+      // not in use, and the bucket's own reset can be days away. An account that then shows the
+      // same limit is noted like this one (`noteModelOut`), so the session never goes round. At a
+      // limit of the account itself, failing both, any account with room will do: there the
+      // model's own limit is handled as the setting says. A session that hit its model's limit,
+      // and one that only leaves early, go nowhere that model is used up.
+      // (A limit message that names no model is still a model's: the fullest bucket stands for it.)
+      const picked = healthyActive ?? (model || capped ? (pick(room(false)) ?? pick(room(true)) ?? (capped || advisory ? null : pick(undefined))) : pick(undefined))
       // Only ever another account of the same service.
       const target = picked && picked.provider === pane.agent ? picked : null
       if (!target) {
         // A threshold is advice: with nowhere to go, the session keeps working where it is.
         if (advisory) return
-        if (only) {
-          const model = signal?.model ?? 'model'
+        if (capped) {
+          const name = model ?? 'model'
           await this.park(pane, from, chain, config, reason, {
-            model,
+            model: name,
             ...(signal?.resetsAt ? { wakeAt: signal.resetsAt } : {}),
-            why: `no other ${PROVIDER_NAME[pane.agent]} account has room for ${model}; waiting for its limit to reset`,
-            notify: `${PROVIDER_NAME[pane.agent]}: the ${model} limit was hit and no other account has room for it.`
+            why: `no other ${PROVIDER_NAME[pane.agent]} account has room for ${name}; waiting for its limit to reset`,
+            notify: `${PROVIDER_NAME[pane.agent]}: the ${name} limit was hit and no other account has room for it.`
           })
           return
         }
@@ -2345,7 +2488,7 @@ export class Rotator {
         // waiting is cheaper. At a real limit, hand off to the available healthy account right away.
         const resumeAt = shortWait(
           this.sourceReset(from, leave?.assessment, advisory, now, pane.server),
-          projectedRunwayMs(this.recentOf(target, pane.server), context?.panes[target.key] ?? 0, now),
+          projectedRunwayMs(this.recentOf(target, pane.server), context?.panes[target.key] ?? 0, now, model, config),
           config,
           now
         )
@@ -2364,7 +2507,7 @@ export class Rotator {
           return
         }
       }
-      if (advisory && !(await this.advisoryOk(pane, from, target, lines, view, config, now, low ? 'low' : 'gap'))) return
+      if (advisory && !(await this.advisoryOk(pane, from, target, lines, view, config, now, low ? 'low' : 'gap', model))) return
       // A move the user asked for skips the headroom gap and the selection cooldown, not the
       // guards that protect the session: it waited for the lock and a fresh account read too.
       if (reason === 'manual' && (await this.unsafeToMove(pane, lines))) return
@@ -2379,7 +2522,7 @@ export class Rotator {
   private sourceReset(from: Seat, assessment: Assessment | undefined, advisory: boolean, now: number, server: string | undefined): number | null {
     if (advisory) {
       const win = assessment?.low?.window
-      const window = win === 's' ? from.usage.session : win === 'w' ? from.usage.weekly : win === 'm' ? from.usage.model : win === 'mo' ? from.usage.monthly : undefined
+      const window = win === 's' ? from.usage.session : win === 'w' ? from.usage.weekly : win === 'm' ? bucketFor(from.usage, assessment?.low?.model) : win === 'mo' ? from.usage.monthly : undefined
       if (window?.resetsAt && window.resetsAt > now) return window.resetsAt
     }
     const h = this.healthOf(from.key, server)
@@ -2456,12 +2599,14 @@ export class Rotator {
      *  run out, so the target needs that much room itself. `switch-back`: a target without numbers
      *  is judged by `preferredOver` instead. `expiring`: the target is known and already ranked
      *  (smart.ts); headroom is not the point of that move. */
-    rule: 'gap' | 'low' | 'switch-back' | 'expiring' = 'gap'
+    rule: 'gap' | 'low' | 'switch-back' | 'expiring' = 'gap',
+    /** The model the session runs, when known: its own window counts in the gap (`enoughGap`). */
+    model?: string
   ): Promise<boolean> {
     // What costs nothing comes first: the looks at the pane below each start an `orca` process
     // (live), and a turn ends often.
     const gapWaived = rule === 'expiring' || (rule === 'switch-back' && !target.usage.known)
-    if (!gapWaived && !enoughGap(from, target, config, rule === 'low')) return false
+    if (!gapWaived && !enoughGap(from, target, config, rule === 'low', model)) return false
     // Moving onto the seat Orca already selected changes nothing for other panes; a selection
     // change is what must not flap.
     if (view.active[target.provider] !== target.key && !this.canChangeSelection(target.provider, config, now, pane.server)) return false
@@ -4300,6 +4445,8 @@ export class Rotator {
         changed = true
       }
     }
+    // A model's own limit ends at its time, or once a newer reading shows room in its bucket.
+    if (this.pruneModelOut(view.seats, now, this.server)) changed = true
     if (changed) await this.save()
     // Sessions whose turn ended while Orca could not say where their workspace runs were left
     // alone then: each is looked at again, as its event would have been (paused, or its service
@@ -4319,7 +4466,7 @@ export class Rotator {
         const sooner = w.hold
           ? null
           : w.model
-            ? pickNext(chain, w.fromSeat, this.healthOn(wServer), config, now, { only: this.modelRoom(chain, w.model, now, true) })
+            ? pickNext(chain, w.fromSeat, this.healthOn(wServer), config, now, { only: this.modelRoom(chain, w.model, now, true, wServer, config) })
             : // (Its own account stays a place to go on, held out of rotation or not.)
               pickNext(chain, undefined, this.healthOn(wServer), config, now, w.fromSeat ? { own: w.fromSeat } : {})
         const ready = w.wakeAt <= now || sooner
@@ -4617,6 +4764,8 @@ export class Rotator {
       return chain.some(
         (s) =>
           this.leaving(s, this.server, config, now).leave ||
+          // (A model's own window that is low or full: a session that runs that model may be due.)
+          modelBuckets(s.usage).some((b) => this.leaving(s, this.server, config, now, b.name).leave) ||
           preferredOver(chain, s.key, this.healthOn(this.server), config, now, 'pane', avoid) ||
           (config.mode === 'smart' && !heldOut(s, config) && expiring(s, samples[s.key], now))
       )
@@ -4657,7 +4806,8 @@ export class Rotator {
         const seat = this.seatOf(row.terminalId, agent, wsView)
         if (!seat) continue
         const chain = buildChain(wsView.seats, agent, config)
-        const over = this.leaving(seat, wsServer, config, now).leave
+        const model = await this.modelOf({ terminalId: row.terminalId, agent, ...(row.sessionId ? { sessionId: row.sessionId } : {}), ...(wsServer ? { server: wsServer } : {}) })
+        const over = this.leaving(seat, wsServer, config, now, model).leave
         const back = !over && !!preferredOver(chain, seat.key, this.healthOn(wsServer), config, now, 'pane', this.avoided(agent, wsView, wsServer, config, now))
         // Smart, "use it or lose it": another account's weekly quota would expire unused.
         const loseKey = `${wsServer ?? 'local'}|${seat.key}`
@@ -4804,16 +4954,24 @@ export class Rotator {
       }
       // Before its time, a wait for a model's bucket ends only on an account not known to be full
       // in it.
-      const early = w.model && w.wakeAt > now ? { only: this.modelRoom(chain, w.model, now, true) } : {}
-      const context = config.strategy === 'smart' ? { smart: await this.smartContext(w.agent, view, server, now) } : {}
+      const early = w.model && w.wakeAt > now ? { only: this.modelRoom(chain, w.model, now, true, server, config) } : {}
+      // The model the session runs: the one it waits for, else the one the status line reports.
+      const model = w.model ?? (await this.modelOf({ terminalId: w.terminalId, agent: w.agent, ...(w.sessionId ? { sessionId: w.sessionId } : {}), ...(server ? { server } : {}) }))
+      const context = config.strategy === 'smart' ? { smart: await this.smartContext(w.agent, view, server, now, model) } : {}
       // A model cap whose move waited for unsent text keeps its order: an account known to have
       // room for that model, then one not known to be full in it.
       const capped = w.reason === 'model_cap'
       const room = (unknownToo: boolean) =>
-        pickNext(chain, w.fromSeat, this.healthOn(server), config, now, { only: this.modelRoom(chain, w.model, now, unknownToo), ...context })
+        pickNext(chain, w.fromSeat, this.healthOn(server), config, now, { only: this.modelRoom(chain, w.model, now, unknownToo, server, config), ...context })
+      const any = (only?: ReadonlySet<string>) =>
+        pickNext(chain, w.model && w.wakeAt > now ? w.fromSeat : undefined, this.healthOn(server), config, now, { ...early, ...(only ? { only } : {}), ...context, ...(w.fromSeat ? { own: w.fromSeat } : {}) })
       const target = capped
         ? (room(false) ?? room(true))
-        : pickNext(chain, w.model && w.wakeAt > now ? w.fromSeat : undefined, this.healthOn(server), config, now, { ...early, ...context, ...(w.fromSeat ? { own: w.fromSeat } : {}) })
+        : // A session that waits at a limit of its account, and is known to run a model: first
+          // where that model has room (known, then not known to be full), then anywhere.
+          !w.model && model
+          ? (any(this.modelRoom(chain, model, now, false, server, config)) ?? any(this.modelRoom(chain, model, now, true, server, config)) ?? any())
+          : any()
       if (!target) {
         if (!config.waitForReset) {
           // "When everything is used up: Stop". The account this session was to go to has no room
@@ -5227,7 +5385,9 @@ export class Rotator {
     // Moved early like any other pane (Move right away, and nobody here): no heads-up needed.
     if (chosen.activeTerminal === 'now' && !this.userHere(chosen)) return undefined
     const now = this.deps.now()
-    const { leave, assessment } = this.leaving(seat, pane.server, chosen, now)
+    // (The session's own model counts here as it does for the early hand-off itself.)
+    const model = await this.modelOf(pane)
+    const { leave, assessment } = this.leaving(seat, pane.server, chosen, now, model)
     if (!leave) return undefined
     // On screen, as the focus read of this event found it (no CLI call); asked only when that
     // read could not say.
@@ -5235,16 +5395,26 @@ export class Rotator {
     if (!shown) return undefined
     const view = await this.accountsFor(pane.server)
     const chain = buildChain(view.seats, pane.agent, chosen)
-    const context = chosen.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now) : undefined
-    const to = pickNext(chain, seat.key, this.healthOn(pane.server), chosen, now, {
-      mode: 'advisory',
-      sourceExhausted: exhausted(seat, now, chosen),
-      ...(context ? { smart: context } : {}),
-      avoid: this.avoided(pane.agent, view, pane.server, chosen, now)
-    })
+    const context = chosen.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now, model) : undefined
+    const pick = (only?: ReadonlySet<string>) =>
+      pickNext(chain, seat.key, this.healthOn(pane.server), chosen, now, {
+        mode: 'advisory',
+        sourceExhausted: exhausted(seat, now, chosen) || assessment.over,
+        ...(context ? { smart: context } : {}),
+        avoid: this.avoided(pane.agent, view, pane.server, chosen, now, model),
+        ...(only ? { only } : {})
+      })
+    // As an early hand-off would pick: for a session known to run a model, only where that model
+    // has room.
+    const to = model ? (pick(this.modelRoom(chain, model, now, false, pane.server, chosen)) ?? pick(this.modelRoom(chain, model, now, true, pane.server, chosen))) : pick()
     if (!to || to.provider !== pane.agent || to.key === seat.key) return undefined
+    this.lowModel = model
     return { terminalId: pane.terminalId, provider: pane.agent, from: seat.key, to: to.key, why: lowWords(seat, assessment, now) }
   }
+
+  /** The model of the session the heads-up is about, as read when it was given (`recheckLow`
+   *  looks at the account again with it, without reading the pane). */
+  private lowModel: string | undefined
 
   /** The panel's *Dismiss* on the heads-up: not shown for that pane again until its next turn. */
   dismissLow(terminalId: string): void {
@@ -5263,7 +5433,7 @@ export class Rotator {
     if (!low || !chosen) return false
     const seat = view.seats.find((s) => s.key === low.from)
     const at = this.state.paneSeat[low.terminalId]
-    if (seat && (!at || at === low.from) && this.leaving(seat, this.server, chosen, now).leave) return false
+    if (seat && (!at || at === low.from) && this.leaving(seat, this.server, chosen, now, this.lowModel).leave) return false
     this.lowOnScreen = undefined
     return true
   }
@@ -5273,10 +5443,12 @@ export class Rotator {
    *  cooldown when that is later; null when nothing says. */
   private resetOf(seat: Seat, server: string | undefined, model: string | undefined, now: number): number | null {
     const u = seat.usage
-    const windows = [u.session, u.weekly, u.monthly, ...(model && u.model ? [u.model] : [])]
+    const windows = [u.session, u.weekly, u.monthly, ...(model ? [bucketFor(u, model)] : [])]
     const times = windows.filter((w) => !!w && w.usedPercent >= 100 && typeof w.resetsAt === 'number' && w.resetsAt > now).map((w) => w!.resetsAt!)
     const cooling = this.healthOf(seat.key, server)?.cooldownUntil
     if (cooling && cooling > now) times.push(cooling)
+    const out = this.modelOutOn(seat.key, server, model, now)
+    if (out) times.push(out.until)
     return times.length ? Math.max(...times) : null
   }
 
@@ -5403,6 +5575,8 @@ export class Rotator {
   /** The panel's *Clear*: `seatKey` is an account of the project in focus (the panel lists those). */
   async clearCooldown(seatKey: string): Promise<void> {
     delete this.state.health[scopedKey(this.server, seatKey)]
+    // A model's own limit noted on it too: the account counts as free again, for every model.
+    if (this.state.modelOut) delete this.state.modelOut[scopedKey(this.server, seatKey)]
     await this.save()
     this.publishNow()
   }
@@ -5463,6 +5637,7 @@ export class Rotator {
           ...seat,
           ...(!this.server && this.chosenConfig?.directQuota && this.chosenConfig.quotaLinks.includes(s.key) ? { quotaLinked: true } : {}),
           ...(this.chosenConfig && heldOut(s, this.chosenConfig) ? { heldOut: true as const } : {}),
+          ...this.modelOutShown(s.key, now),
           ...(runway !== null ? { runwayMs: Math.round(runway) } : {}),
           ...(s.key === inUse ? { inUse: true } : {}),
           ...(h?.cooldownUntil ? { cooldownUntil: h.cooldownUntil } : {}),
@@ -5488,6 +5663,14 @@ export class Rotator {
     if (this.sshHost) snap.sshHost = this.sshHost
     if (error) snap.error = error
     return snap
+  }
+
+  /** The models used up on an account of the server in focus, for the panel (`Snapshot.seats`). */
+  private modelOutShown(seatKey: string, now: number): { modelOut?: { name: string; until: number }[] } {
+    const marks = Object.entries(this.state.modelOut?.[scopedKey(this.server, seatKey)] ?? {})
+      .filter(([, mark]) => mark && mark.until > now)
+      .map(([name, mark]) => ({ name, until: mark.until }))
+    return marks.length ? { modelOut: marks } : {}
   }
 
   publishNow(): void {

@@ -280,7 +280,7 @@ footer a{color:var(--fg-2)}
       </div>
       <div class="tile">
         <h3>Per-Model Cap Policy</h3>
-        <p>Choose how model weekly caps (like Claude Fable) behave: try <code>/model</code> fallback first, proactively rotate away and avoid 0% buckets, or ignore model-only limits.</p>
+        <p>A model's own weekly limit (like Claude Fable) is that model used up on one account, not the account used up. It counts only for a session that runs that model, and such a session never lands where it is spent. You choose what changes first when it runs out: the model (<code>/model</code> fallback on the same account) or the account (early too). Other sessions keep using the account.</p>
       </div>
       <div class="tile">
         <h3>Status Lines for Every Agent</h3>

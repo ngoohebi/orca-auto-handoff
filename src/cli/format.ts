@@ -1,5 +1,6 @@
 // Human-readable output formatters and account resolution for the `oah` CLI.
 import { accountGroups, PROVIDER_NAME } from '../core/labels.ts'
+import { modelBuckets } from '../core/models.ts'
 import type { HistoryEntry, Snapshot } from '../core/types.ts'
 import type { DaemonPing } from './client.ts'
 
@@ -41,15 +42,19 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
     for (const s of seats) {
       const cooling = s.cooldownUntil && s.cooldownUntil > now
       const inUse = s.inUse || (s.active && !elsewhere)
+      // Each model's own weekly window after the account's: one of them used up is that model
+      // used up on the account, not the account.
+      const models = s.usage?.known ? modelBuckets(s.usage).map((b) => ` · ${b.name} ${pct(b)}`).join('') : ''
+      const spent = (s.modelOut ?? []).filter((m) => m.until > now).map((m) => `  ${m.name} used up here (${span(m.until - now)})`).join('')
       const usage = s.usage?.known
-        ? `5h ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}`
+        ? `5h ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}${models}`
         : 'no usage yet'
       // Held out of rotation: said in place of "ready", and beside any other state.
       const standing = cooling ? `limited ${span(s.cooldownUntil! - now)}` : inUse ? 'active' : s.active ? 'new sessions' : s.heldOut ? 'held out' : 'ready'
       const state = s.heldOut && standing !== 'held out' ? `${standing}, held out` : standing
       const circuit = s.circuit && s.circuit !== 'closed' ? `  [${s.circuit.replace('_', '-')}]` : ''
       const runway = s.runwayMs !== undefined ? `  ~${span(s.runwayMs)} left` : ''
-      out.push(`  ${inUse ? '●' : '○'} ${s.label}  ${state}  ${usage}${runway}${circuit}`)
+      out.push(`  ${inUse ? '●' : '○'} ${s.label}  ${state}  ${usage}${runway}${circuit}${spent}`)
     }
   }
 

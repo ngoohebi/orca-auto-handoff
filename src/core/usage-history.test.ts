@@ -7,6 +7,7 @@ import { clockWords, levelWords, runwayWords, whyMove } from './labels.ts'
 import { memoryFiles } from './statusline-files.ts'
 import type { RotatorState, Seat } from './types.ts'
 import {
+  ACCOUNT_WINDOWS,
   DAILY_CAP,
   RECENT_CAP,
   addSample,
@@ -15,7 +16,9 @@ import {
   pruneSamples,
   rateOf,
   runwayMs,
+  runwayOf,
   sampleOf,
+  sampledModel,
   type Sample,
   type UsageSamples
 } from './usage-history.ts'
@@ -48,7 +51,7 @@ const near = (actual: number | null, expected: number, tolerance = 1e-9) =>
   assert.ok(actual !== null && Math.abs(actual - expected) <= tolerance, `${actual} is not ${expected}`)
 
 test('a sample is the reading as taken: its time, both windows, the model bucket, who took it', () => {
-  assert.deepEqual(sampleOf(seatAt(T0 - 5_000, { s: 40, w: 20, m: 30 }), T0), { t: T0 - 5_000, s: 40, w: 20, sReset: S_RESET, wReset: W_RESET, m: 30, mReset: W_RESET, src: 'orca' })
+  assert.deepEqual(sampleOf(seatAt(T0 - 5_000, { s: 40, w: 20, m: 30 }), T0), { t: T0 - 5_000, s: 40, w: 20, sReset: S_RESET, wReset: W_RESET, m: 30, mReset: W_RESET, mName: 'fable', src: 'orca' })
   assert.equal(sampleOf(seatAt(T0, { s: 40, w: 20, origin: 'pane' }), T0)?.src, 'pane')
   // No stamp: taken now. A stamp ahead of the clock is not kept ahead.
   assert.equal(sampleOf(seatAt(undefined, { s: 40 }), T0)?.t, T0)
@@ -238,7 +241,8 @@ test('wording: the runway, an account\'s level, and the reason for a move', () =
   assert.equal(whyMove('threshold', work, personal), 'work is running low (used 97 % of 5h, 40 % of the week); handed off to personal (used 12 % of 5h)')
   assert.equal(whyMove('rate_limit', work, blank), 'work hit a usage limit; handed off to spare')
   assert.equal(whyMove('rate_limit', undefined, personal), 'another account hit a usage limit; handed off to personal (used 12 % of 5h)')
-  assert.equal(whyMove('model_cap', work, personal, { model: 'fable' }), 'work hit its fable limit; handed off to personal (used 12 % of 5h)')
+  // A model's own limit: the model is used up there, and the account is not.
+  assert.equal(whyMove('model_cap', work, personal, { model: 'fable' }), 'work is out of Fable (its own limit; other models still work there); handed off to personal (used 12 % of 5h)')
   assert.equal(whyMove('idle', work, personal), 'idle session on work, which is running low (used 97 % of 5h, 40 % of the week); handed off to personal (used 12 % of 5h)')
   assert.equal(whyMove('switch_back', personal, work), 'work is available again (used 97 % of 5h, 40 % of the week); handed off from personal')
   assert.equal(whyMove('switch_back', personal, blank, { selectionOnly: true }), 'spare is available again; new sessions start on it')
@@ -350,4 +354,42 @@ test('clockWords: a time in local clock words, with the day when it is not today
   assert.equal(clockWords(new Date(2026, 10, 19, 0, 5).getTime(), now), '12:05 am')
   assert.equal(clockWords(new Date(2026, 10, 20, 12, 30).getTime(), now), 'Fri 12:30 pm')
   assert.equal(clockWords(new Date(2026, 11, 2, 9, 0).getTime(), now), 'Dec 2, 9:00 am')
+})
+
+test('the model window\'s samples are one model\'s: another model\'s bucket starts the series over, and the account\'s own runway leaves it out', () => {
+  const history = emptyUsageSamples()
+  const add = (minute: number, m: number, name: string) =>
+    addSample(
+      history,
+      {
+        key: KEY,
+        usage: {
+          known: true,
+          source: 'live',
+          asOf: T0 + minute * MIN,
+          session: { usedPercent: 40, resetsAt: S_RESET },
+          weekly: { usedPercent: 20, resetsAt: W_RESET },
+          model: { name, usedPercent: m, resetsAt: W_RESET }
+        }
+      },
+      T0 + minute * MIN
+    )
+  add(0, 90, 'fable')
+  add(4, 92, 'fable')
+  add(8, 94, 'fable')
+  let samples = history.seats[KEY]!.recent
+  const now = T0 + 8 * MIN
+  assert.equal(sampledModel(samples), 'fable')
+  near(rateOf(samples, 'm', now), 0.5)
+  // Looked at, the model window is the first to run out (6 points at half a point a minute).
+  assert.deepEqual(runwayOf(samples, now), { ms: 12 * MIN, win: 'm' })
+  // It is one model's, not the account's: left out, the account has no runway to speak of.
+  assert.equal(runwayOf(samples, now, 1, ACCOUNT_WINDOWS), null)
+  assert.equal(runwayMs(samples, now), null)
+  // The fullest bucket is another model's now: its level does not continue Fable's.
+  add(12, 95, 'opus')
+  samples = history.seats[KEY]!.recent
+  assert.equal(sampledModel(samples), 'opus')
+  assert.deepEqual(samples.map((x) => x.m ?? null), [null, null, null, 95])
+  assert.equal(rateOf(samples, 'm', T0 + 12 * MIN), null)
 })

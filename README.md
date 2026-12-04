@@ -46,7 +46,7 @@ Orca is the primary source of usage (OAH reads Orca's local socket in ~1 ms, usi
 |---|---|---|
 | **Claude** | OAuth profile check → Anthropic usage API | If a saved sign-in is expired, OAH runs Claude Code's own `claude -p /usage` for that profile (at most every 15 min) so Claude Code renews it. OAH never writes the Keychain. |
 | **Codex** | Direct Codex usage API per managed profile | Verified by account ID; gates on `ordinaryUsageAllowed` (ignoring the `codex_bengalfox` Spark bucket). |
-| **Antigravity** | Google identity check → Cloud Code quota API | Direct check for the account signed in on this Mac; falls back to Orca's cached readings for other saved profiles. The Gemini 5h bucket is the session window; the Claude/GPT pool is shown as the model window, so a full Claude/GPT pool alone does not mark the account as used up. |
+| **Antigravity** | Google identity check → Cloud Code quota API | Direct check for the account signed in on this Mac; falls back to Orca's cached readings for other saved profiles. The Gemini 5h bucket is the session window; the Claude/GPT pool is shown as the model window, so a full Claude/GPT pool alone does not mark the account as used up, under any `model_window_policy`. |
 
 Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 
@@ -55,7 +55,11 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
   - *Auto* ranks accounts by projected runway (2-sample burn rate + nested whole-window projection `usedPercent / elapsedFraction` with a 5% minimum elapsed guard), spends expiring weekly quota (`>15%` left, `<48h` to reset) first, and avoids flapping (`leftLow`). A monthly quota counts too: it uses the weekly low threshold, and History names the month when it is the reason.
   - *Custom order* follows your arrow-arranged ranking and switches back to higher-priority accounts once they recover.
 - **Formal 3-State Circuit Breaker (`closed` / `open` / `half_open`):** Cooldowns open the circuit; after expiry, seats enter `half_open` and stay behind healthy `closed` seats until a clean turn completes (or **End cooldown** resets it).
-- **Per-Model Weekly Cap Policy (`model_window_policy`):** Choose `fallback-model` (try `/model <next>` first), `rotate` (proactively rotate away on model weekly caps like Claude Fable and avoid accounts with 0% left in that bucket), or `ignore`.
+- **A model's own weekly limit (`model_window_policy`):** Some models have a weekly limit of their own (Claude Fable), often the first one hit. OAH treats it as that model used up on one account, not as the account used up:
+  - **It counts only for a session that runs that model.** OAH knows the model from the Claude status line (its script notes each session's model ID) and from the limit message, which names it. A session on another model, or one whose model is not known (a chat, the status line off, a paired server, Codex, Antigravity), is never moved, kept waiting, or kept off an account because of it. The account for new sessions and chats is not changed for it either.
+  - **Where such a session goes:** to an account known to have room for that model, then to one not known to be full in it. At a limit of the account itself, when neither exists, to any account with room.
+  - **The setting says what changes first when it runs out.** `fallback-model` (*Change the model*, the default): at the limit, the next model in `model_fallback` on the same account; with none set or left, an account with room for that model. `rotate` (*Change the account*): an account with room for that model, early like the weekly limit (*Early when away*) and at the limit; `model_fallback` only when no account has room. `ignore`: model limits are not read, and a session that hits one is handled as with `fallback-model`. When nothing has room, the session waits for that model's reset.
+  - **The account stays in use.** A model's limit message no longer cools the account: it notes that model as used up there until its reset (the Accounts tab says "Fable is used up here; other models still work", and **End cooldown** clears it). Every model's window is kept and shown as its own bar.
 
 ### Quiet 4-Tab Orca Panel
 - **Fits any sidebar width:** In a narrow sidebar, usage bars keep a readable track and their readings, account actions and waiting-session buttons wrap to the next line instead of squeezing, and only the tab strip scrolls sideways. In a wide sidebar, services and the main settings sit side by side in columns, and the panel stops at a readable width (960 px).
@@ -122,8 +126,8 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 | `protect_background_jobs` | `true` | boolean | Keep a session whose tab runs a job you started (dev server, build) until you say **Hand off anyway** or the job ends; early hand-offs leave it alone |
 | `auto_message` | `Continue.` | text | First message typed after a limit/API error interruption |
 | `max_api_retries` | `6` | `0–50` | Fibonacci-backoff retries on 5xx / overloaded errors |
-| `model_fallback` | empty | `claude=sonnet,haiku` | In-place `/model` fallback list per service |
-| `model_window_policy` | `fallback-model` | `fallback-model`, `rotate`, `ignore` | Per-model weekly cap (Fable/Opus) behavior |
+| `model_fallback` | empty | `claude=sonnet,haiku` | Models to switch to on the same account when a model hits its own limit, in order |
+| `model_window_policy` | `fallback-model` | `fallback-model`, `rotate`, `ignore` | What changes when a model's own weekly limit (Fable) runs out for a session that uses it: the model first, the account first (early too), or nothing until its limit message |
 | `default_cooldown_minutes` | `60` | `1–1440` min | Cooldown when a limit banner omits a reset time |
 | `poll_interval_seconds` | `60` | `15–3600` s | Background Orca usage poll cadence |
 | `skip_shell_wrappers` | `true` | boolean | Start agents with `command claude` / `command codex` / … so a shell function or alias of the same name (e.g. ClaudeBar's **In use**) can't override the account Orca chose. A custom **Command** set in Orca is left alone |
@@ -146,6 +150,7 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 - Antigravity direct quota checks apply to the account signed in on this Mac; other saved profiles fall back to Orca's cached readings.
 - Scroll position is not preserved across pane hand-offs.
 - The Claude console status line is a POSIX `sh` script (macOS/Linux/WSL).
+- OAH knows which model a session runs only for Claude terminal sessions on this computer with the Claude status line on, and from a model's own limit message. For any other session a model's weekly window plays no part until that message appears. Its pace is known for the fullest model window of an account only; another model's window is judged by its level (99 %).
 - `skip_shell_wrappers` covers agents Orca *launches*; Orca doesn't run plugin launch hooks for sessions it *resumes* (Claude hand-offs, restored tabs), so a shell wrapper such as ClaudeBar's **In use** can still pick the account there. It also needs a shell with a `command` builtin (zsh, bash, fish, sh), so it doesn't apply on Windows.
 
 ## Develop

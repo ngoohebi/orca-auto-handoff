@@ -1,7 +1,8 @@
 // Turns `orca account list --json` (its `result`) into seats with usage. Orca already polls usage
 // for every managed account, so the plugin never touches tokens or keychains itself.
 import { liveKeyOfHome } from './live-usage.ts'
-import type { Provider, Seat, SeatUsage, UsageWindow } from './types.ts'
+import { withBuckets } from './models.ts'
+import type { ModelWindow, Provider, Seat, SeatUsage, UsageWindow } from './types.ts'
 
 type Json = Record<string, any>
 
@@ -31,14 +32,15 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
   if (ordinaryAllowed !== undefined) usage.ordinaryUsageAllowed = ordinaryAllowed
   if (limitType) usage.rateLimitReachedType = limitType
   if (typeof r.updatedAt === 'number') usage.updatedAt = r.updatedAt
-  // Model buckets: Claude reports e.g. `fableWeekly`, `opusWeekly`.
+  // Model buckets: Claude reports e.g. `fableWeekly`, `opusWeekly`. Every one is kept, since a
+  // session is judged by its own model's; `model` is the fullest, for the places that show one.
+  const buckets: ModelWindow[] = []
   for (const [k, v] of Object.entries(r)) {
     const m = k.match(/^([a-z]+)Weekly$/)
     const w = m ? win(v) : undefined
-    if (m && w && (!usage.model || w.usedPercent > usage.model.usedPercent)) {
-      usage.model = { ...w, name: m[1]! }
-    }
+    if (m && w) buckets.push({ ...w, name: m[1]! })
   }
+  Object.assign(usage, withBuckets(buckets))
   if (!known) {
     // Why Orca has nothing: its own failure kind and message, never guessed.
     const kind = r.usageMetadata?.failureKind

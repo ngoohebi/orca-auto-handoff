@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -155,6 +155,12 @@ test('the process: nothing when it is not certain which transcript is the pane�
 test('a session file: version 1 and a real session id only', () => {
   assert.deepEqual(parseSessionFile(`1\t100\t${ID}\t/w\t${PROFILE}/\n`), { sessionId: ID, cwd: '/w', configDir: PROFILE, source: 'statusline', writtenMs: 100_000 })
   assert.deepEqual(parseSessionFile(`1\t100\t${ID}\t-\t-\n`), { sessionId: ID, source: 'statusline', writtenMs: 100_000 })
+  // The model the session runs is a sixth field, lower case; a file from before it was written
+  // has five, and anything that is no model id reads as none.
+  assert.equal(parseSessionFile(`1\t100\t${ID}\t/w\t${PROFILE}\tclaude-Fable-5-2\n`)?.model, 'claude-fable-5-2')
+  assert.equal(parseSessionFile(`1\t100\t${ID}\t/w\t${PROFILE}\t-\n`)?.model, undefined)
+  assert.equal(parseSessionFile(`1\t100\t${ID}\t/w\t${PROFILE}\t$(rm -rf ~)\n`)?.model, undefined)
+  assert.equal(parseSessionFile(`1\t100\t${ID}\t/w\t${PROFILE}\t${'a'.repeat(81)}\n`)?.model, undefined)
   assert.equal(parseSessionFile(`2\t100\t${ID}\t/w\t-\n`), null)
   assert.equal(parseSessionFile('1\t100\t$(rm -rf ~)\t/w\t-\n'), null)
   assert.equal(parseSessionFile(''), null)
@@ -229,6 +235,19 @@ test('a slow lookup gives way after its time', async () => {
   assert.equal(await within(Promise.resolve('now'), 1000, 'late'), 'now')
 })
 
+/** A PATH with the basics but no jq, so the wrapper reads the payload with sed. */
+function noJqPath(home: string): string {
+  const bin = join(home, 'bin-no-jq')
+  if (!existsSync(bin)) {
+    mkdirSync(bin)
+    for (const tool of ['sed', 'tr', 'date', 'cat', 'mkdir', 'mv', 'cksum', 'cut']) {
+      const found = ['/usr/bin', '/bin'].map((d) => join(d, tool)).find((p) => existsSync(p))
+      if (found) symlinkSync(found, join(bin, tool))
+    }
+  }
+  return bin
+}
+
 test('the status line leaves the pane’s session for its Orca terminal, and only a safe one', () => {
   const home = mkdtempSync(join(tmpdir(), 'oah-sl-'))
   try {
@@ -247,6 +266,22 @@ test('the status line leaves the pane’s session for its Orca terminal, and onl
     writeFileSync(file, readFileSync(file, 'utf8').replace(/^1\t\d+/, '1\t1000'))
     run({ ORCA_TERMINAL_HANDLE: T1, CLAUDE_CONFIG_DIR: PROFILE })
     assert.ok(parseSessionFile(readFileSync(file, 'utf8'))!.writtenMs > 1_000_000)
+    // The model the session runs goes with it, by its id, in both ways of reading the payload
+    // (with jq, and with sed where jq is missing); none named is none. A change of model
+    // (/model) is written at once, although nothing else changed.
+    const withModel = (id: string) => payload.replace('"model":{', `"model":{"id":"${id}",`)
+    for (const path of [process.env.PATH ?? '/usr/bin:/bin', noJqPath(home)]) {
+      run({ ORCA_TERMINAL_HANDLE: T1, CLAUDE_CONFIG_DIR: PROFILE, PATH: path }, withModel('claude-fable-5-2'))
+      assert.equal(parseSessionFile(readFileSync(file, 'utf8'))?.model, 'claude-fable-5-2', path)
+      assert.equal(readFileSync(file, 'utf8').trim().split('\t').length, 6)
+      run({ ORCA_TERMINAL_HANDLE: T1, CLAUDE_CONFIG_DIR: PROFILE, PATH: path }, withModel('claude-opus-5-5[1m]'))
+      assert.equal(parseSessionFile(readFileSync(file, 'utf8'))?.model, 'claude-opus-5-51m', path)
+      run({ ORCA_TERMINAL_HANDLE: T1, CLAUDE_CONFIG_DIR: PROFILE, PATH: path }, withModel('$(touch pwned) x'))
+      assert.equal(parseSessionFile(readFileSync(file, 'utf8'))?.model, 'touchpwnedx', path)
+      run({ ORCA_TERMINAL_HANDLE: T1, CLAUDE_CONFIG_DIR: PROFILE, PATH: path })
+      assert.equal(parseSessionFile(readFileSync(file, 'utf8'))?.model, undefined, path)
+      assert.deepEqual({ ...parseSessionFile(readFileSync(file, 'utf8')), writtenMs: 0 }, { sessionId: ID, cwd: '/w', configDir: PROFILE, source: 'statusline', writtenMs: 0 }, path)
+    }
     // /clear starts a new session in the same pane: the file follows.
     run({ ORCA_TERMINAL_HANDLE: T1, CLAUDE_CONFIG_DIR: PROFILE }, payload.replace(ID, OTHER))
     assert.equal(parseSessionFile(readFileSync(file, 'utf8'))?.sessionId, OTHER)

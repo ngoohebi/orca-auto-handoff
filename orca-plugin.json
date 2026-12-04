@@ -259,7 +259,7 @@
         "title": "Advanced: Model fallback",
         "type": "string",
         "default": "",
-        "description": "At a model limit, when no other account is known to have room for that model, try these models on the same account before handing off. Per service, separated by semicolons."
+        "description": "Models to switch to on the same account when a model hits its own limit, in order. Per service, separated by semicolons. The per-model weekly cap policy sets whether this comes before or after another account."
       },
       {
         "key": "model_window_policy",
@@ -271,7 +271,7 @@
           "rotate",
           "ignore"
         ],
-        "description": "How per-model weekly windows (e.g. Claude Fable) affect rotation."
+        "description": "Some models have a weekly limit of their own (Claude Fable). It counts only for a session OAH knows is using that model. fallback-model: at the limit, switch to the next model in Model fallback on the same account, then hand off to an account with room for that model. rotate: hand off to an account with room for that model, early too, and use Model fallback only when no account has room. ignore: model limits are not read; a session that hits one is handled as with fallback-model."
       },
       {
         "key": "default_cooldown_minutes",

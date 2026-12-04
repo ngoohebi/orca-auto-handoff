@@ -15,6 +15,9 @@ export type UsageWindow = {
   reset?: true
 }
 
+/** One model's own usage window on an account, by the model's name (`fable`, `opus`, …). */
+export type ModelWindow = UsageWindow & { name: string }
+
 /** Why Orca has no live numbers for an account right now. */
 export type UsageReason = 'stale-token' | 'rate-limited' | 'sign-in' | 'fetching' | 'not-reported' | 'no-usage-api' | 'error'
 
@@ -37,8 +40,13 @@ export type SeatUsage = {
   weekly?: UsageWindow
   /** Provider monthly cap, for a service that reports one. */
   monthly?: UsageWindow
-  /** A model-specific weekly bucket (Claude `fableWeekly`, ...). */
-  model?: UsageWindow & { name: string }
+  /** The fullest of the model buckets below, for the places that show one (the status line's
+   *  model column). Nothing is decided on it: a decision reads the bucket of the model a session
+   *  runs (`models`, models.ts `bucketFor`). */
+  model?: ModelWindow
+  /** Every model's own weekly bucket in the reading (Claude `fableWeekly`, `opusWeekly`, …). A
+   *  full one is that model used up on this account, not the account used up. */
+  models?: ModelWindow[]
   /** Codex `account/rateLimits/read`: false when ordinary work is blocked even if Spark/other buckets show 0 %. */
   ordinaryUsageAllowed?: boolean
   rateLimitReachedType?: string
@@ -117,6 +125,11 @@ export type SeatHealth = {
   /** Consecutive failures/limits since the last clean turn or manual clear. */
   consecutiveFailures?: number
 }
+
+/** A model's own limit hit on an account (its banner): that model is used up there until `until`,
+ *  for the sessions that run it, and the account is not cooled for it. `at`: when it was hit, so
+ *  a newer reading that shows room in that model's bucket ends it. */
+export type ModelOut = { until: number; at: number; resetKnown?: boolean }
 
 /** How long a strike counts, and how long an expired cooldown is remembered. */
 export const STRIKE_TTL_MS = 24 * 3_600_000
@@ -405,6 +418,9 @@ export type RotatorState = {
   probation?: Record<string, Probation>
   /** Seats left as Low (smart.ts anti-flap), by seat key. */
   leftLow?: Record<string, LeftLow>
+  /** Models used up on an account, by seat key (scoped as `health` is), then by the model's name
+   *  as its banner gave it (`fable`). */
+  modelOut?: Record<string, Record<string, ModelOut>>
 }
 
 export const HISTORY_CAP = 1000
@@ -423,7 +439,8 @@ export function emptyState(): RotatorState {
     history: [],
     lastAutoSwitchAt: {},
     probation: {},
-    leftLow: {}
+    leftLow: {},
+    modelOut: {}
   }
 }
 
@@ -445,6 +462,9 @@ export type Snapshot = {
     inUse?: boolean
     /** Held out of rotation (`Config.heldOut`): automatic hand-offs skip this account. */
     heldOut?: true
+    /** Models whose own limit was hit on this account and has not reset (`RotatorState.modelOut`):
+     *  used up here for the sessions that run them, while the account goes on for other models. */
+    modelOut?: { name: string; until: number }[]
   })[]
   waiting: WaitingEntry[]
   history: HistoryEntry[]

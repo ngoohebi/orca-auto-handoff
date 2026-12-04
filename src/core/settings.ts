@@ -102,17 +102,17 @@ export const ADVANCED_SETTINGS: SettingSpec[] = [
   { key: 'protect_background_jobs', title: 'Keep sessions whose tab runs a job', kind: 'boolean', default: true, help: "A hand-off closes the session's tab, and with it whatever else runs there: a dev server, a build, a watcher. On: when something you started there still runs, the session waits at a limit until you press Hand off anyway or Don't hand off (or the job ends), and early hand-offs leave it alone. Only for tabs on this computer. Off: the tab is closed as before." },
   { key: 'auto_message', title: 'First message after a limit', kind: 'text', default: 'Continue.', help: 'Typed into a session whose work was interrupted (a limit or an API error) once it continues, and when a waiting session wakes. Empty = none after a hand-off; an API error retry then types “continue”.' },
   { key: 'max_api_retries', title: 'API error retries', kind: 'number', default: 6, min: 0, max: 50, unit: '', help: 'Retry a turn that failed with a passing API error (overloaded, 5xx) at most this many times in a row, with growing pauses. 0 = never retry.' },
-  { key: 'model_fallback', title: 'Model fallback', kind: 'text', default: '', placeholder: 'claude=sonnet,haiku', help: 'At a model limit, when no other account is known to have room for that model, try these models on the same account before handing off. Per service, separated by semicolons.' },
+  { key: 'model_fallback', title: 'Model fallback', kind: 'text', default: '', placeholder: 'claude=sonnet,haiku', help: "Models to switch to on the same account when a model hits its own limit, in order. Per service, separated by semicolons. The policy below sets whether this comes before or after another account." },
   {
     key: 'model_window_policy',
     title: 'Per-model weekly cap policy',
     kind: 'choice',
     default: 'fallback-model',
-    help: 'How per-model weekly windows (e.g. Claude Fable) affect rotation.',
+    help: "Some models have a weekly limit of their own (Claude Fable). It counts only for a session OAH knows is using that model: from the Claude status line, or from the limit message. A session on another model, or one whose model is not known, is never moved or kept waiting for it. This sets what changes when it runs out.",
     options: [
-      { value: 'fallback-model', label: 'Model fallback first', help: 'Try /model fallback on the same account at a model cap before handing off.' },
-      { value: 'rotate', label: 'Rotate on model cap', help: 'Proactively rotate away when a model weekly window runs low and avoid accounts with 0 % left in that bucket.' },
-      { value: 'ignore', label: 'Ignore model window', help: 'Only consider the shared 5-hour and weekly windows.' }
+      { value: 'fallback-model', label: 'Change the model', help: "At the model's limit the session switches to the next model in Model fallback, on the same account. With none set or left, it is handed off to an account with room for that model." },
+      { value: 'rotate', label: 'Change the account', help: 'The session is handed off to an account with room for that model: early, like the weekly limit (Early when away), and at the limit. Model fallback is used only when no account has room.' },
+      { value: 'ignore', label: 'Ignore', help: 'Model limits are not read: they start no early hand-off and rule out no account. A session that hits one is handled as with Change the model.' }
     ]
   },
   { key: 'default_cooldown_minutes', title: 'Cooldown when a limit gives no reset time', kind: 'number', default: 60, min: 1, max: 1440, unit: 'min', help: 'How long an account is set aside when its limit message gives no reset time.' },

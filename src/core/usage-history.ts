@@ -6,7 +6,8 @@ import type { Seat, UsageWindow } from './types.ts'
 
 /** One reading of an account, as taken (not projected). `s`, `w`, `m`: percent used of the
  *  5-hour, weekly and model windows; `null` when the reading had none, or that window has been
- *  dropped because a new one started. */
+ *  dropped because a new one started. `m` is the fullest model bucket of the reading, and `mName`
+ *  says which model's: a pace of the model window is that model's pace, and no other's. */
 export type Sample = {
   /** When the reading was taken. */
   t: number
@@ -16,6 +17,8 @@ export type Sample = {
   sReset: number | null
   wReset: number | null
   mReset?: number | null
+  /** The model whose bucket `m` is (`fable`); absent in samples taken before it was kept. */
+  mName?: string
   /** Where the quota reading came from. */
   src: NonNullable<Seat['usage']['origin']> | 'orca'
 }
@@ -28,6 +31,8 @@ export type UsageSamples = { v: 1; seats: Record<string, SeatSamples> }
 
 export type WindowName = 's' | 'w' | 'm'
 const WINDOWS: readonly WindowName[] = ['s', 'w', 'm']
+/** The account's own windows: the model window is one model's, not the account's. */
+export const ACCOUNT_WINDOWS: readonly WindowName[] = ['s', 'w']
 const RESET_OF = { s: 'sReset', w: 'wReset', m: 'mReset' } as const
 
 const MIN = 60_000
@@ -81,11 +86,13 @@ function sameReset(a: number | null, b: number | null): boolean {
   return Math.abs(a - b) <= RESET_JITTER_MS
 }
 
-/** Has this window started over between two samples? Its reset time moved, or usage fell. */
+/** Has this window started over between two samples? Its reset time moved, or usage fell; for
+ *  the model window, also when it is another model's bucket now (the fullest one changed). */
 function restarted(prev: Sample, next: Sample, win: WindowName): boolean {
   const before = valueOf(prev, win)
   const after = valueOf(next, win)
   if (before === null || after === null) return false
+  if (win === 'm' && prev.mName !== undefined && next.mName !== undefined && prev.mName !== next.mName) return true
   const a = resetOf(prev, win)
   const b = resetOf(next, win)
   if (a !== null && b !== null && !sameReset(a, b)) return true
@@ -113,6 +120,7 @@ export function sampleOf(seat: Pick<Seat, 'usage'>, now: number): Sample | null 
   if (m !== null) {
     sample.m = m
     sample.mReset = u.model?.resetsAt ?? null
+    if (u.model?.name) sample.mName = u.model.name
   }
   return sample
 }
@@ -136,6 +144,7 @@ export function addSample(history: UsageSamples, seat: Pick<Seat, 'key' | 'usage
         if (win === 'm') {
           delete old.m
           delete old.mReset
+          delete old.mName
         } else {
           old[win] = null
           old[RESET_OF[win]] = null
@@ -191,17 +200,25 @@ export function rateOf(samples: readonly Sample[], win: WindowName, now: number)
   return rise / (span / MIN)
 }
 
+/** The model whose bucket the latest sample's model window is, when the sample says. */
+export function sampledModel(samples: readonly Sample[]): string | undefined {
+  const latest = samples[samples.length - 1]
+  return latest && valueOf(latest, 'm') !== null ? latest.mName : undefined
+}
+
 /**
  * How long until the first window is used up, from `now`, and which window that is. `scale`
  * multiplies the pace (more sessions on the account). A window that resets before it would run
  * out, or has reset since the last reading, does not count. `null` when no window has a pace, or the last reading is more than 10
- * minutes old.
+ * minutes old. `windows`: the windows looked at. The model window is one model's own, so it is
+ * looked at only for a session that runs that model (smart.ts `assess`); left out, it cannot
+ * hide the account's own, shorter runway.
  */
-export function runwayOf(samples: readonly Sample[], now: number, scale = 1): { ms: number; win: WindowName } | null {
+export function runwayOf(samples: readonly Sample[], now: number, scale = 1, windows: readonly WindowName[] = WINDOWS): { ms: number; win: WindowName } | null {
   const latest = samples[samples.length - 1]
   if (!latest || now - latest.t > RUNWAY_MAX_AGE_MS) return null
   let best: { ms: number; win: WindowName } | null = null
-  for (const win of WINDOWS) {
+  for (const win of windows) {
     const used = valueOf(latest, win)
     const rate = rateOf(samples, win, now)
     if (used === null || rate === null) continue
@@ -215,9 +232,10 @@ export function runwayOf(samples: readonly Sample[], now: number, scale = 1): { 
   return best
 }
 
-/** How long until the first window is used up at the current pace (see `runwayOf`). */
+/** How long until the account's own first window (5-hour, weekly) is used up at the current
+ *  pace (see `runwayOf`): what the panel shows for the account. */
 export function runwayMs(samples: readonly Sample[], now: number): number | null {
-  return runwayOf(samples, now)?.ms ?? null
+  return runwayOf(samples, now, 1, ACCOUNT_WINDOWS)?.ms ?? null
 }
 
 /**

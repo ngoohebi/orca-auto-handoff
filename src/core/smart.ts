@@ -6,7 +6,8 @@
 // - `rank`: the order in which accounts are worth moving to.
 // - `shouldLeave`: is a session's account one to move away from at the next safe moment?
 // - `explain`: the reason for a move, for the history and the notification.
-import { RUNWAY_MAX_AGE_MS, rateOf, runwayOf, weeklyPace, type Sample, type SeatSamples, type WindowName } from './usage-history.ts'
+import { bucketFor, modelName, sameModel } from './models.ts'
+import { ACCOUNT_WINDOWS, RUNWAY_MAX_AGE_MS, rateOf, runwayOf, sampledModel, weeklyPace, type Sample, type SeatSamples, type WindowName } from './usage-history.ts'
 import type { Config, Seat, SeatHealth, UsageWindow } from './types.ts'
 
 const MIN = 60_000
@@ -49,8 +50,9 @@ export type Assessment = {
   runwayMs: number | null
   /** At or over a limit by its own numbers (not merely cooling down after a banner). */
   over: boolean
-  /** Why it is Low: which window, and whether by its pace or only by its level. */
-  low?: { window: ReportWindow; by: 'pace' | 'level' }
+  /** Why it is Low: which window, and whether by its pace or only by its level. `model`: for the
+   *  model window (`m`), which model's it is. */
+  low?: { window: ReportWindow; by: 'pace' | 'level'; model?: string }
   /** Highest nested whole-window overrun (> 100 % projected at reset), if any. */
   nestedOverrun?: { window: ReportWindow; projectedPercent: number }
 }
@@ -67,11 +69,14 @@ export type SmartContext = {
   panes: Readonly<Record<string, number>>
   /** Accounts left as Low that are not to be used again yet. */
   avoid: ReadonlySet<string>
+  /** The model the session to place runs, when known: that model's own window then counts for
+   *  each account as a place for it (`assess`, `headroom`). */
+  model?: string
 }
 
 export const NO_CONTEXT: SmartContext = { samples: {}, panes: {}, avoid: new Set() }
 
-function current(w: UsageWindow | undefined, now: number): UsageWindow | undefined {
+function current<W extends UsageWindow>(w: W | undefined, now: number): W | undefined {
   if (!w || w.reset) return undefined
   if (w.resetsAt !== null && w.resetsAt <= now) return undefined // already reset
   return w
@@ -84,6 +89,12 @@ export function horizonMs(config: Config): number {
   return Math.max(0, config.horizonMinutes) * MIN
 }
 
+/** The windows whose pace counts for a session on `model`: the account's own, and the model
+ *  window when the samples are of that model's bucket (they are of the fullest one only). */
+function pacedWindows(samples: readonly Sample[], model: string | undefined, withModel: boolean): readonly WindowName[] {
+  return withModel && sameModel(sampledModel(samples), model) ? [...ACCOUNT_WINDOWS, 'm'] : ACCOUNT_WINDOWS
+}
+
 /**
  * The state of one account.
  * - Out: cooling down after a limit, or at 100 % (or the configured cap) of a window.
@@ -91,28 +102,39 @@ export function horizonMs(config: Config): number {
  *   old); or, with no pace known for a window, that window is nearly full (5h 97 %, week 99 %).
  * - Unknown: no usage numbers at all.
  * - OK: known, with room.
+ *
+ * `model`: the model of the session this is asked for, when the plugin knows it. A model's own
+ * weekly window is that model used up on the account, not the account: it counts only for a
+ * session that runs the model, never without one (the selection for new sessions, a chat, a
+ * session whose model is not known). With one, and unless the policy is `ignore`, its bucket
+ * takes part in the levels and the pace; it makes the account Low or Out for that session only
+ * with the policy `rotate` ("change the account": early, like the weekly window).
  */
 export function assess(
   seat: Pick<Seat, 'usage'>,
   health: SeatHealth | undefined,
   samples: readonly Sample[],
   config: Config,
-  now: number
+  now: number,
+  model?: string
 ): Assessment {
   const u = seat.usage
-  const rate = { s: rateOf(samples, 's', now), w: rateOf(samples, 'w', now), m: rateOf(samples, 'm', now) }
+  const counted = !!model && config.modelWindowPolicy !== 'ignore'
+  const rotateModel = counted && config.modelWindowPolicy === 'rotate'
+  const mine = counted && sameModel(sampledModel(samples), model)
+  const rate = { s: rateOf(samples, 's', now), w: rateOf(samples, 'w', now), m: mine ? rateOf(samples, 'm', now) : null }
   const left: Assessment['left'] = {}
-  const runway = runwayOf(samples, now)
+  const runway = runwayOf(samples, now, 1, pacedWindows(samples, model, rotateModel))
   const base = { left, rate, runwayMs: runway?.ms ?? null }
   const cooling = !!health?.cooldownUntil && health.cooldownUntil > now
   if (!u.known) return { ...base, state: cooling ? 'out' : 'unknown', over: false }
   const session = current(u.session, now)
   const weekly = current(u.weekly, now)
   const monthly = current(u.monthly, now)
-  const model = current(u.model, now)
+  const bucket = counted ? current(bucketFor(u, model), now) : undefined
   const s = leftOf(u.session?.reset ? { usedPercent: 0, resetsAt: null } : session)
   const w = leftOf(u.weekly?.reset ? { usedPercent: 0, resetsAt: null } : weekly)
-  const m = leftOf(model)
+  const m = leftOf(bucket)
   if (s !== undefined) left.s = s
   if (w !== undefined) left.w = w
   if (m !== undefined) left.m = m
@@ -121,24 +143,23 @@ export function assess(
   const ps = wholeWindowPace(session, FIVE_HOURS_MS, now)
   const pw = wholeWindowPace(weekly, WEEK_MS, now)
   const pmo = wholeWindowPace(monthly, 31 * 24 * HOUR, now)
-  const pm = config.modelWindowPolicy !== 'ignore' ? wholeWindowPace(model, WEEK_MS, now) : null
+  const pm = wholeWindowPace(bucket, WEEK_MS, now)
   if (ps !== null && ps > 100) projections.push({ window: 's', projectedPercent: ps })
   if (pw !== null && pw > 100) projections.push({ window: 'w', projectedPercent: pw })
   if (pmo !== null && pmo > 100) projections.push({ window: 'mo', projectedPercent: pmo })
   if (pm !== null && pm > 100) projections.push({ window: 'm', projectedPercent: pm })
   const nestedOverrun = projections.sort((a, b) => b.projectedPercent - a.projectedPercent)[0]
   const withNested = nestedOverrun ? { ...base, nestedOverrun } : base
-  const rotateModel = config.modelWindowPolicy === 'rotate'
   const over =
     u.ordinaryUsageAllowed === false ||
     (!!session && session.usedPercent >= 100) ||
     (!!weekly && weekly.usedPercent >= 100) ||
     (!!monthly && monthly.usedPercent >= 100) ||
-    (rotateModel && !!model && model.usedPercent >= 100)
+    (rotateModel && !!bucket && bucket.usedPercent >= 100)
   if (cooling || over) return { ...withNested, state: 'out', over }
   const horizon = horizonMs(config)
-  if (horizon > 0 && runway && runway.ms < horizon && (runway.win !== 'm' || rotateModel)) {
-    return { ...withNested, state: 'low', over, low: { window: runway.win, by: 'pace' } }
+  if (horizon > 0 && runway && runway.ms < horizon) {
+    return { ...withNested, state: 'low', over, low: { window: runway.win, by: 'pace', ...(runway.win === 'm' && bucket ? { model: bucket.name } : {}) } }
   }
   // "Also hand off below this much left": the 5-hour window's level, whatever the pace.
   if (session && config.floorFiveHour < 100 && session.usedPercent >= config.floorFiveHour) {
@@ -158,8 +179,9 @@ export function assess(
   if ((rate.w === null || stale) && monthly && config.lowSevenDay < 100 && monthly.usedPercent >= config.lowSevenDay) {
     return { ...withNested, state: 'low', over, low: { window: 'mo', by: 'level' } }
   }
-  if (rotateModel && (rate.m === null || stale) && model && config.lowSevenDay < 100 && model.usedPercent >= config.lowSevenDay) {
-    return { ...withNested, state: 'low', over, low: { window: 'm', by: 'level' } }
+  // The session's own model window, treated as the weekly one is ("change the account").
+  if (rotateModel && (rate.m === null || stale) && bucket && config.lowSevenDay < 100 && bucket.usedPercent >= config.lowSevenDay) {
+    return { ...withNested, state: 'low', over, low: { window: 'm', by: 'level', model: bucket.name } }
   }
   return { ...withNested, state: 'ok', over }
 }
@@ -174,17 +196,21 @@ export function shouldLeave(
   health: SeatHealth | undefined,
   samples: readonly Sample[],
   config: Config,
-  now: number
+  now: number,
+  /** The model the session runs, when known (`assess`). */
+  model?: string
 ): { leave: boolean; assessment: Assessment } {
-  const assessment = assess(seat, health, samples, config, now)
+  const assessment = assess(seat, health, samples, config, now, model)
   if (!config.autoSwitchOnThreshold) return { leave: false, assessment }
   return { leave: assessment.over || assessment.state === 'low', assessment }
 }
 
 /** How long an account would last with one more session on it: its pace is scaled by the
- *  sessions already there plus one. `null` when its pace is not known. */
-export function projectedRunwayMs(samples: readonly Sample[], panes: number, now: number): number | null {
-  return runwayOf(samples, now, Math.max(0, panes) + 1)?.ms ?? null
+ *  sessions already there plus one. `null` when its pace is not known. `model`: the model that
+ *  session runs, when known; its own window then counts too (unless the policy is `ignore`). */
+export function projectedRunwayMs(samples: readonly Sample[], panes: number, now: number, model?: string, config?: Pick<Config, 'modelWindowPolicy'>): number | null {
+  const windows = pacedWindows(samples, model, !!model && config?.modelWindowPolicy !== 'ignore')
+  return runwayOf(samples, now, Math.max(0, panes) + 1, windows)?.ms ?? null
 }
 
 /**
@@ -222,6 +248,8 @@ export type Candidate = {
   chainIndex: number
   /** Position after the current account, going round: the last tie-break. */
   turn: number
+  /** The model the session to place runs, when known (`SmartContext.model`). */
+  model?: string
 }
 
 /** Enough projected runway: three horizons, and not Low or set aside. An account with no pace
@@ -236,10 +264,12 @@ function weeklyResetOf(seat: Seat): number {
   return seat.usage.known && !seat.usage.weekly?.reset ? (seat.usage.weekly?.resetsAt ?? Number.POSITIVE_INFINITY) : Number.POSITIVE_INFINITY
 }
 
-/** Least room across the 5-hour, weekly, monthly (plus model when `modelWindowPolicy === 'rotate'`) windows; unknown counts as the middle. */
-export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'modelWindowPolicy'>): number {
+/** Least room across the 5-hour, weekly and monthly windows; unknown counts as the middle. For a
+ *  session known to run `model`, that model's own window counts too (unless the policy is
+ *  `ignore`): an account where it is nearly spent is a poor place for that session. */
+export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'modelWindowPolicy'>, model?: string): number {
   if (!seat.usage.known) return 50
-  const m = config?.modelWindowPolicy === 'rotate' ? (seat.usage.model?.usedPercent ?? 0) : 0
+  const m = model && config?.modelWindowPolicy !== 'ignore' ? (bucketFor(seat.usage, model)?.usedPercent ?? 0) : 0
   return 100 - Math.max(seat.usage.session?.usedPercent ?? 0, seat.usage.weekly?.usedPercent ?? 0, seat.usage.monthly?.usedPercent ?? 0, m)
 }
 
@@ -262,7 +292,7 @@ export function rank(candidates: readonly Candidate[], config: Config): Candidat
     c.chainIndex,
     c.expiring ? 0 : 1,
     c.expiring ? weeklyResetOf(c.seat) : 0,
-    -headroom(c.seat, config),
+    -headroom(c.seat, config, c.model),
     weeklyResetOf(c.seat),
     c.assessment.nestedOverrun ? Math.round(c.assessment.nestedOverrun.projectedPercent) : 0,
     c.turn
@@ -295,11 +325,12 @@ export function candidateOf(
     seat,
     tier,
     strikes,
-    assessment: assess(seat, health, recent, config, now),
-    projectedMs: projectedRunwayMs(recent, context.panes[seat.key] ?? 0, now),
+    assessment: assess(seat, health, recent, config, now, context.model),
+    projectedMs: projectedRunwayMs(recent, context.panes[seat.key] ?? 0, now, context.model, config),
     expiring: expiring(seat, history, now),
     avoided: context.avoid.has(seat.key),
-    ...position
+    ...position,
+    ...(context.model ? { model: context.model } : {})
   }
 }
 
@@ -350,14 +381,17 @@ function duration(ms: number): string {
   return hours <= 48 ? `${hours} h` : `${Math.round(hours / 24)} d`
 }
 
-/** `5h 12 %, week 40 %, weekly resets in 9 h`: the levels used, and the weekly reset when near. */
-export function levels(seat: Pick<Seat, 'usage'>, now: number): string {
+/** `5h 12 %, week 40 %, weekly resets in 9 h`: the levels used, and the weekly reset when near.
+ *  `model`: also that model's own window (`Fable 99 %`), when it is why something happened. */
+export function levels(seat: Pick<Seat, 'usage'>, now: number, model?: string): string {
   const u = seat.usage
   if (!u.known) return 'no usage numbers yet'
   const parts: string[] = []
   if (u.session) parts.push(`5h ${Math.round(u.session.usedPercent)} %`)
   if (u.weekly) parts.push(`week ${Math.round(u.weekly.usedPercent)} %`)
   if (u.monthly) parts.push(`month ${Math.round(u.monthly.usedPercent)} %`)
+  const bucket = bucketFor(u, model)
+  if (bucket) parts.push(`${modelName(bucket.name)} ${Math.round(bucket.usedPercent)} %`)
   const reset = u.weekly?.resetsAt
   if (typeof reset === 'number' && reset > now && reset - now < EXPIRING_WITHIN_MS) parts.push(`weekly resets in ${duration(reset - now)}`)
   return parts.join(', ')
@@ -369,7 +403,7 @@ export type Explained = { label: string; usage: Seat['usage']; assessment?: Asse
  *  why it is Low, else its levels (`5h 97 %, week 40 %`). */
 export function lowWords(seat: Pick<Seat, 'usage'>, assessment: Assessment, now: number): string {
   if (assessment.low?.by === 'pace' && assessment.runwayMs !== null) return `about ${duration(assessment.runwayMs)} left at this pace`
-  return levels(seat, now)
+  return levels(seat, now, assessment.low?.model)
 }
 
 /**
@@ -386,8 +420,10 @@ export function explain(
   options: { selectionOnly?: boolean; idle?: boolean } = {}
 ): string {
   const source = from?.label ?? 'the current account'
-  const fromLevels = from ? ` (${levels(from, now)})` : ''
-  const arrived = `${options.selectionOnly ? 'new sessions start on' : 'handed off to'} ${to.label} (${levels(to, now)})`
+  // Left for a model's own window: that window is named, with its level on both accounts.
+  const lowModel = kind === 'low' ? from?.assessment?.low?.model : undefined
+  const fromLevels = from ? ` (${levels(from, now, lowModel)})` : ''
+  const arrived = `${options.selectionOnly ? 'new sessions start on' : 'handed off to'} ${to.label} (${levels(to, now, lowModel)})`
   const idle = options.idle ? 'idle session; ' : ''
   if (kind === 'expiring') {
     const tail = options.selectionOnly ? 'new sessions start on it' : `handed off there from ${source}`
@@ -402,6 +438,6 @@ export function explain(
   if (a?.low?.by === 'pace' && a.runwayMs !== null) {
     return `${idle}${source} had about ${duration(a.runwayMs)} left at this pace${fromLevels}; ${arrived}`
   }
-  const which = a?.low ? ` of its ${WINDOW_NAME[a.low.window]} window` : ''
+  const which = a?.low ? ` of its ${a.low.model ? modelName(a.low.model) : WINDOW_NAME[a.low.window]} window` : ''
   return `${idle}${source} is nearly at the end${which}${fromLevels}; ${arrived}`
 }

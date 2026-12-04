@@ -42,6 +42,7 @@ import {
   type Tone
 } from 'orca'
 import { accountGroups, HELD_WORDS, minLeft, percentLeft, PROVIDER_NAME, REASON_WORDS, resultWords, runwayWords } from './core/labels.ts'
+import { modelBuckets } from './core/models.ts'
 import type { SettingValues, Snapshot, UnsentDraft, UpdateState } from './protocol'
 import { ADVANCED_SETTINGS, applies, BASIC_SETTINGS, checked, HIDDEN_SETTINGS, type SettingSpec } from './core/settings.ts'
 import { compareVersions, INSTALL_COMMAND, REPOSITORY_URL, updatable, WEBSITE_URL } from './core/update.ts'
@@ -652,7 +653,10 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
           <UsageBar name="5h" window={seat.usage.session} />
           <UsageBar name="Week" window={seat.usage.weekly} />
           {seat.usage.monthly ? <UsageBar name="Month" window={seat.usage.monthly} /> : null}
-          {seat.usage.model ? <UsageBar name={capital(seat.usage.model.name)} window={seat.usage.model} /> : null}
+          {/* Each model's own weekly window: one model used up is not the account used up. */}
+          {modelBuckets(seat.usage).map((bucket) => (
+            <UsageBar key={bucket.name} name={capital(bucket.name)} window={bucket} />
+          ))}
           {/* The pace of use, when the last readings show one; half an hour or less takes a colour. */}
           {seat.runwayMs !== undefined ? (
             <Text size="xs" tone={seat.runwayMs <= 10 * 60_000 ? 'danger' : seat.runwayMs <= 30 * 60_000 ? 'warning' : 'neutral'} muted={seat.runwayMs > 30 * 60_000}>
@@ -673,6 +677,12 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
           {cooldownWords(seat.cooldownReason)} · ends <RelativeTime at={seat.cooldownUntil!} tone="danger" />
         </Text>
       ) : null}
+      {/* A model's own limit hit here: that model is used up on this account, the account is not. */}
+      {(seat.modelOut ?? []).filter((m) => m.until > now).map((m) => (
+        <Text key={m.name} size="xs" tone="warning">
+          {`${capital(m.name)} is used up here; other models still work`} · resets <RelativeTime at={m.until} tone="warning" />
+        </Text>
+      ))}
       {seat.heldOut ? (
         <Text size="xs" muted>
           Held out: automatic hand-offs skip this account.

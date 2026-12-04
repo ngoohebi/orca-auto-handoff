@@ -60,7 +60,10 @@ test('assess: Out when cooling down or at 100 %; Unknown without numbers; OK wit
   assert.equal(assess(seat('a', null), cooling, [], cfg(), T0).state, 'out')
   const ok = assess(seat('a', { s: 30, w: 40, m: 10 }), undefined, [], cfg(), T0)
   assert.equal(ok.state, 'ok')
-  assert.deepEqual(ok.left, { s: 70, w: 60, m: 90 })
+  // A model's own window is one model's: it is counted only for a session known to run that model.
+  assert.deepEqual(ok.left, { s: 70, w: 60 })
+  assert.deepEqual(assess(seat('a', { s: 30, w: 40, m: 10 }), undefined, [], cfg(), T0, 'claude-fable-5-2').left, { s: 70, w: 60, m: 90 })
+  assert.deepEqual(assess(seat('a', { s: 30, w: 40, m: 10 }), undefined, [], cfg(), T0, 'claude-opus-5-5').left, { s: 70, w: 60 })
   assert.equal(ok.runwayMs, null)
   // A window whose reset time has passed no longer counts as full.
   assert.equal(assess(seat('a', { s: 100, w: 20, sReset: T0 - 1 }), undefined, [], cfg(), T0).state, 'ok')
@@ -318,4 +321,60 @@ test('assess: a monthly quota running low is named as the month, not the week', 
   const a = assess(s, undefined, [], cfg({ lowSevenDay: 90 }), T0)
   assert.equal(a.state, 'low')
   assert.equal(a.low?.window, 'mo')
+})
+
+test('a model\'s own window: Low and Out only for a session that runs that model, and only with "change the account"', () => {
+  const rotate = cfg({ modelWindowPolicy: 'rotate' })
+  const fable = 'claude-fable-5-2'
+  // By its level, as the weekly window: 99 %.
+  const low = assess(seat('a', { s: 20, w: 20, m: 99 }), undefined, [], rotate, T0, fable)
+  assert.equal(low.state, 'low')
+  assert.deepEqual(low.low, { window: 'm', by: 'level', model: 'fable' })
+  assert.equal(assess(seat('a', { s: 20, w: 20, m: 98 }), undefined, [], rotate, T0, fable).state, 'ok')
+  assert.equal(assess(seat('a', { s: 20, w: 20, m: 100 }), undefined, [], rotate, T0, fable).state, 'out')
+  assert.equal(shouldLeave(seat('a', { s: 20, w: 20, m: 99 }), undefined, [], rotate, T0, fable).leave, true)
+  // No session in mind, a session on another model, or another policy: nothing to leave.
+  assert.equal(shouldLeave(seat('a', { s: 20, w: 20, m: 100 }), undefined, [], rotate, T0).leave, false)
+  assert.equal(shouldLeave(seat('a', { s: 20, w: 20, m: 100 }), undefined, [], rotate, T0, 'claude-opus-5-5').leave, false)
+  assert.equal(shouldLeave(seat('a', { s: 20, w: 20, m: 100 }), undefined, [], cfg(), T0, fable).leave, false)
+  assert.equal(shouldLeave(seat('a', { s: 20, w: 20, m: 100 }), undefined, [], cfg({ modelWindowPolicy: 'ignore' }), T0, fable).leave, false)
+
+  // By its pace, when the samples are of that model's bucket: half a point a minute, 4 points left.
+  const samples: Sample[] = [90, 92, 94, 96].map((m, i) => ({ t: T0 - (3 - i) * 4 * MIN, s: 20, w: 20, m, sReset: S_RESET, wReset: W_RESET, mReset: W_RESET, mName: 'fable', src: 'orca' as const }))
+  const at96 = seat('a', { s: 20, w: 20, m: 96 })
+  const paced = assess(at96, undefined, samples, rotate, T0, fable)
+  assert.equal(paced.state, 'low')
+  assert.deepEqual(paced.low, { window: 'm', by: 'pace', model: 'fable' })
+  assert.equal(paced.runwayMs, 8 * MIN)
+  // The same samples say nothing about the account, or to a session on another model.
+  const account = assess(at96, undefined, samples, rotate, T0)
+  assert.deepEqual([account.state, account.runwayMs, account.rate.m], ['ok', null, null])
+  assert.equal(assess(at96, undefined, samples, rotate, T0, 'claude-opus-5-5').state, 'ok')
+  assert.equal(assess(at96, undefined, samples, cfg(), T0, fable).state, 'ok')
+  // Samples of another model's bucket (the fullest is not Fable's) are no pace for Fable.
+  const others = samples.map((x) => ({ ...x, mName: 'opus' }))
+  assert.equal(assess(at96, undefined, others, rotate, T0, fable).state, 'ok')
+
+  // The reason names the window, with its level on both accounts.
+  const spare = seat('b', { s: 5, w: 5, m: 10 })
+  assert.equal(
+    explain('low', { label: 'work', usage: seat('a', { s: 20, w: 20, m: 99 }).usage, assessment: low }, { label: 'spare', usage: spare.usage }, T0),
+    'work is nearly at the end of its Fable window (5h 20 %, week 20 %, Fable 99 %); handed off to spare (5h 5 %, week 5 %, Fable 10 %)'
+  )
+})
+
+test('the order of targets counts the session\'s own model window, unless the policy is Ignore', () => {
+  // More room in the account's own windows, but nearly out of Fable; and the other way round.
+  const roomy = seat('roomy', { s: 10, w: 10, m: 95 })
+  const fuller = seat('fuller', { s: 40, w: 40, m: 10 })
+  // No model known: by the account's own windows.
+  assert.deepEqual(order([candidate(fuller), candidate(roomy)]), ['roomy', 'fuller'])
+  // A session on Fable: the account with room for Fable.
+  const forFable: SmartContext = { ...NO_CONTEXT, model: 'claude-fable-5-2' }
+  assert.deepEqual(order([candidate(roomy, {}, cfg(), forFable), candidate(fuller, {}, cfg(), forFable)]), ['fuller', 'roomy'])
+  // A session on another model, or the policy Ignore: as with no model known.
+  const forOpus: SmartContext = { ...NO_CONTEXT, model: 'claude-opus-5-5' }
+  assert.deepEqual(order([candidate(fuller, {}, cfg(), forOpus), candidate(roomy, {}, cfg(), forOpus)]), ['roomy', 'fuller'])
+  const ignore = cfg({ modelWindowPolicy: 'ignore' })
+  assert.deepEqual(order([candidate(fuller, {}, ignore, forFable), candidate(roomy, {}, ignore, forFable)], ignore), ['roomy', 'fuller'])
 })

@@ -7,13 +7,17 @@ import { LIVE_FRESH_MS, type LiveReading } from './live-usage.ts'
 
 /** How long a direct reading (Live quota) counts as current: Claude's check interval, the longest. */
 const DIRECT_FRESH_MS = 15 * 60_000
-import type { Provider, Seat, SeatUsage, UsageWindow } from './types.ts'
+import { fullest, modelBuckets } from './models.ts'
+import type { ModelWindow, Provider, Seat, SeatUsage, UsageWindow } from './types.ts'
 
 export type CachedSeat = {
   session?: UsageWindow
   weekly?: UsageWindow
   monthly?: UsageWindow
-  model?: UsageWindow & { name: string }
+  /** The fullest model bucket, and every one of them (an entry written before they were kept
+   *  apart has only `model`: read as that one bucket, `modelBuckets`). */
+  model?: ModelWindow
+  models?: ModelWindow[]
   ordinaryUsageAllowed?: boolean
   rateLimitReachedType?: string
   /** When Orca took this reading (its `updatedAt`), or when the plugin first saw it. */
@@ -46,7 +50,8 @@ function strip(w: UsageWindow | undefined): UsageWindow | undefined {
 
 function signature(u: SeatUsage): string {
   const part = (w: UsageWindow | undefined) => (w ? `${w.usedPercent}@${w.resetsAt ?? '-'}` : '-')
-  const windows = [part(u.session), part(u.weekly), part(u.monthly), u.model ? `${u.model.name}:${part(u.model)}` : '-'].join('|')
+  const buckets = modelBuckets(u).map((b) => `${b.name}:${part(b)}`).join(',') || '-'
+  const windows = [part(u.session), part(u.weekly), part(u.monthly), buckets].join('|')
   return u.ordinaryUsageAllowed === undefined ? windows : `${windows}|${u.ordinaryUsageAllowed}|${u.rateLimitReachedType ?? ''}`
 }
 
@@ -60,6 +65,19 @@ export function isLive(seat: Seat, activeSince: Partial<Record<Provider, number>
   if (seat.usage.origin && seat.usage.origin !== 'pane') return true
   const since = seat.active ? activeSince[seat.provider] : undefined
   return !(since !== undefined && seat.usage.updatedAt !== undefined && seat.usage.updatedAt < since)
+}
+
+/** Puts a reading's model buckets in a cache entry, or takes them out when it has none. */
+function keepBuckets(entry: CachedSeat, usage: Pick<SeatUsage, 'model' | 'models'>): void {
+  const buckets = modelBuckets(usage).map((b) => ({ ...strip(b)!, name: b.name }))
+  const top = fullest(buckets)
+  if (top) {
+    entry.model = top
+    entry.models = buckets
+  } else {
+    delete entry.model
+    delete entry.models
+  }
 }
 
 function cacheKey(scope: string | undefined, seatKey: string): string {
@@ -100,10 +118,9 @@ export function observe(
     if (prev && prev.sig === sig && !(direct && asOf > prev.asOf)) continue
     if (prev?.origin === 'pane' && prev.asOf >= asOf) {
       // A pane reported after Orca took this reading: its session and weekly stand. The model
-      // bucket only ever comes from Orca.
+      // buckets only ever come from Orca.
       prev.sig = sig
-      if (seat.usage.model) prev.model = { ...strip(seat.usage.model)!, name: seat.usage.model.name }
-      else delete prev.model
+      keepBuckets(prev, seat.usage)
       changed = true
       continue
     }
@@ -117,7 +134,7 @@ export function observe(
     if (session) entry.session = session
     if (weekly) entry.weekly = weekly
     if (monthly) entry.monthly = monthly
-    if (seat.usage.model) entry.model = { ...strip(seat.usage.model)!, name: seat.usage.model.name }
+    keepBuckets(entry, seat.usage)
     cache.seats[key] = entry
     changed = true
   }
@@ -147,7 +164,7 @@ function kept(w: UsageWindow): UsageWindow {
 
 /**
  * Records a pane's own reading for a seat (live-usage.ts). It replaces session and weekly, keeps
- * the model bucket (only Orca reports it) and marks the entry `origin: 'pane'`. A reading no newer
+ * the model buckets (only Orca reports them) and marks the entry `origin: 'pane'`. A reading no newer
  * than what is remembered is ignored. Returns whether the cache changed.
  */
 export function observeLive(cache: UsageCache, seatKey: string, reading: LiveReading, now: number): boolean {
@@ -158,7 +175,7 @@ export function observeLive(cache: UsageCache, seatKey: string, reading: LiveRea
   const weekly = merged(prev?.weekly, reading.weekly, now)
   if (session) entry.session = session
   if (weekly) entry.weekly = weekly
-  if (prev?.model) entry.model = prev.model
+  if (prev) keepBuckets(entry, prev)
   cache.seats[seatKey] = entry
   return true
 }
@@ -218,7 +235,13 @@ export function resolve(
   const session = project(cached.session, cached.asOf, WINDOW_MS.session, now)
   const weekly = project(cached.weekly, cached.asOf, WINDOW_MS.weekly, now)
   const monthly = project(cached.monthly, cached.asOf, WINDOW_MS.monthly, now)
-  const modelWin = project(cached.model, cached.asOf, WINDOW_MS.model, now)
+  // Each model bucket as it stands now; the fullest of them is the one shown.
+  const buckets: ModelWindow[] = []
+  for (const b of modelBuckets(cached)) {
+    const w = project(b, cached.asOf, WINDOW_MS.model, now)
+    if (w) buckets.push({ ...w, name: b.name })
+  }
+  const modelWin = fullest(buckets)
   const blockedWindow = cached.rateLimitReachedType === 'weekly' ? cached.weekly
     : cached.rateLimitReachedType === 'session' ? cached.session : undefined
   const knownBlocked = cached.ordinaryUsageAllowed === false
@@ -232,8 +255,11 @@ export function resolve(
   if (session) usage.session = session
   if (weekly) usage.weekly = weekly
   if (monthly) usage.monthly = monthly
-  if (modelWin && cached.model) usage.model = { ...modelWin, name: cached.model.name }
-  if ([session, weekly, monthly, modelWin].some((w) => w?.reset)) usage.source = 'projected'
+  if (modelWin) {
+    usage.model = modelWin
+    usage.models = buckets
+  }
+  if ([session, weekly, monthly, ...buckets].some((w) => w?.reset)) usage.source = 'projected'
   if (!usage.known) usage.source = 'unknown'
   return usage
 }

@@ -117,7 +117,7 @@ test('wholeWindowPace catches nested long-window overruns (38 % used at 10 % ela
   assert.ok((res.nestedOverrun?.projectedPercent ?? 0) > 300)
 })
 
-test('modelWindowPolicy: rotate marks seat out when model bucket is 100 %, fallback-model does not', () => {
+test('modelWindowPolicy: a full model bucket is that model used up, for a session that runs it, and never the account', () => {
   const now = 1_790_000_000_000
   const seat: Seat = {
     key: 'claude:a',
@@ -132,8 +132,25 @@ test('modelWindowPolicy: rotate marks seat out when model bucket is 100 %, fallb
       model: { name: 'fable', usedPercent: 100, resetsAt: now + HOUR }
     }
   }
-  assert.equal(assess(seat, undefined, [], { ...SMART_CONFIG, modelWindowPolicy: 'fallback-model' }, now).state, 'ok')
-  assert.equal(assess(seat, undefined, [], { ...SMART_CONFIG, modelWindowPolicy: 'rotate' }, now).state, 'out')
+  const stateFor = (policy: 'fallback-model' | 'rotate' | 'ignore', model?: string) => assess(seat, undefined, [], { ...SMART_CONFIG, modelWindowPolicy: policy }, now, model).state
+  for (const policy of ['fallback-model', 'rotate', 'ignore'] as const) {
+    // No session in mind (the account for new sessions, a chat), a session whose model is not
+    // known, or one on another model: the account has room.
+    assert.equal(stateFor(policy), 'ok', policy)
+    assert.equal(stateFor(policy, 'claude-sonnet-5-5'), 'ok', policy)
+    // And it is never used up as an account.
+    assert.equal(exhausted(seat, now, { ...SMART_CONFIG, modelWindowPolicy: policy }), false, policy)
+  }
+  // A session on that model leaves early only with "change the account".
+  assert.equal(stateFor('rotate', 'claude-fable-5-2'), 'out')
+  assert.equal(stateFor('fallback-model', 'claude-fable-5-2'), 'ok')
+  assert.equal(stateFor('ignore', 'claude-fable-5-2'), 'ok')
+  // Every bucket is judged by its own model: a full Fable bucket says nothing for Opus.
+  const two: Seat = { ...seat, usage: { ...seat.usage, models: [{ name: 'fable', usedPercent: 100, resetsAt: now + HOUR }, { name: 'opus', usedPercent: 40, resetsAt: now + HOUR }] } }
+  const rotate = { ...SMART_CONFIG, modelWindowPolicy: 'rotate' as const }
+  assert.equal(assess(two, undefined, [], rotate, now, 'claude-opus-5-5').state, 'ok')
+  assert.deepEqual(assess(two, undefined, [], rotate, now, 'claude-opus-5-5').left.m, 60)
+  assert.equal(assess(two, undefined, [], rotate, now, 'claude-fable-5-2').state, 'out')
 })
 
 test('installStopFailureHook and uninstallStopFailureHook preserve user hooks cleanly', () => {

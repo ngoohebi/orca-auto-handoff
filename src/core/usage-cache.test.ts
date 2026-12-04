@@ -251,3 +251,34 @@ test('scoped cache isolates paired servers from local seats and prunes per scope
   assert.equal(resolve(gone(), cache, T0 + 60_000, WEEK, {}).session?.usedPercent, 25)
   assert.equal(resolve(gone(), cache, T0 + 60_000, WEEK, {}, 'remote-box').known, false)
 })
+
+test('every model bucket is remembered and reset by its own time; an entry from before they were kept apart reads as its one bucket', () => {
+  const cache = emptyUsageCache()
+  const fable = { name: 'fable', usedPercent: 100, resetsAt: T0 + HOUR }
+  const opus = { name: 'opus', usedPercent: 40, resetsAt: T0 + 3 * 24 * HOUR }
+  const reading = seat({ usage: { ...live(30, 10).usage, model: fable, models: [fable, opus] } })
+  assert.equal(observe(cache, [reading], T0, {}), true)
+  // Remembered as taken.
+  const soon = resolve(gone(), cache, T0 + 10 * 60_000, WEEK, {})
+  assert.deepEqual(soon.models, [fable, opus])
+  assert.deepEqual(soon.model, fable)
+  // Fable's window has ended, Opus's has not: each stands as its own time says, and the one
+  // shown is the fullest that is left.
+  const later = resolve(gone(), cache, T0 + 2 * HOUR, WEEK, {})
+  assert.deepEqual(later.models, [{ name: 'fable', usedPercent: 0, resetsAt: null, reset: true }, opus])
+  assert.deepEqual(later.model, opus)
+  assert.equal(later.source, 'projected')
+  // A change in a bucket that is not the fullest is a new reading too.
+  const moved = seat({ usage: { ...reading.usage, updatedAt: T0 + 60_000, models: [fable, { ...opus, usedPercent: 41 }] } })
+  assert.equal(observe(cache, [moved], T0 + 60_000, {}), true)
+  assert.equal(resolve(gone(), cache, T0 + 2 * 60_000, WEEK, {}).models?.[1]?.usedPercent, 41)
+  // A reading without buckets takes them out, as it always did for the one.
+  assert.equal(observe(cache, [live(31, 10, T0 + 120_000)], T0 + 120_000, {}), true)
+  assert.equal(resolve(gone(), cache, T0 + 180_000, WEEK, {}).models, undefined)
+
+  // Written before every bucket was kept: only `model`.
+  const old = loadedUsageCache({ v: 1, seats: { 'claude:c2': { asOf: T0, sig: 'x', session: { usedPercent: 30, resetsAt: T0 + HOUR }, model: { name: 'fable', usedPercent: 70, resetsAt: T0 + 24 * HOUR } } } })
+  const read = resolve(gone(), old, T0 + 60_000, WEEK, {})
+  assert.deepEqual(read.models, [{ name: 'fable', usedPercent: 70, resetsAt: T0 + 24 * HOUR }])
+  assert.equal(read.model?.name, 'fable')
+})

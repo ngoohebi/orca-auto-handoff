@@ -1,6 +1,7 @@
 // Account labels as the panel and the console status line show them: when every account of a
 // service shares one email domain the domain is dropped (`me`, `system (third)`); otherwise the
 // labels stay whole.
+import { modelName } from './models.ts'
 import { PROVIDERS, type Held, type Provider, type Seat, type Snapshot, type SwapReason, type SwapResult } from './types.ts'
 
 type SeatRow = Snapshot['seats'][number]
@@ -183,7 +184,8 @@ export function whyMove(
     case 'rate_limit':
       return `${source} hit a usage limit; ${arrived}`
     case 'model_cap':
-      return `${source} hit its ${options.model ?? 'model'} limit; ${arrived}`
+      // The model is used up there, not the account: said so, since the account stays in use.
+      return `${source} is out of ${options.model ? modelName(options.model) : 'that model'} (its own limit; other models still work there); ${arrived}`
     case 'auth':
       return `${source} needs sign-in; ${arrived}`
     case 'threshold':

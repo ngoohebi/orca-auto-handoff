@@ -23,6 +23,9 @@ export type FoundSession = {
   cwd?: string
   /** The Claude config dir the session runs on (its transcripts are under it). */
   configDir?: string
+  /** The id of the model the session runs (`claude-fable-5-2`), lower case, when the status
+   *  line's file gives it: which model's own weekly limit counts for this session. */
+  model?: string
   source: 'statusline' | 'process'
 }
 
@@ -36,6 +39,8 @@ export const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 /** Orca terminal handles (`term_<uuid>`): the only names a session file may have. The wrapper
  *  takes the same characters and length. */
 export const TERMINAL_HANDLE = /^term_[A-Za-z0-9_-]{1,80}$/
+/** A model id as the wrapper writes it: letters, digits and `. _ : -`, at most 80. */
+const MODEL_ID = /^[A-Za-z0-9._:-]{1,80}$/
 /** Folder under the live folder where the wrapper leaves each pane's session. */
 export const SESSIONS_DIR = 'sessions'
 export const sessionFileName = (handle: string) => `${SESSIONS_DIR}/${handle}.tsv`
@@ -49,15 +54,17 @@ export const projectDirName = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, '-')
 type SessionFile = FoundSession & { writtenMs: number }
 
 /** A session file the wrapper wrote: `1 <tab> written (epoch s) <tab> session id <tab> project
- *  folder <tab> config dir`. */
+ *  folder <tab> config dir <tab> model id`. A file from before the model was written has five
+ *  fields, and reads as no model known. */
 export function parseSessionFile(text: string | null): SessionFile | null {
   const line = text?.split('\n')[0]
   if (!line) return null
-  const [version, written, sessionId, cwd, configDir] = line.split('\t')
+  const [version, written, sessionId, cwd, configDir, model] = line.split('\t')
   if (version !== '1' || !sessionId || !SESSION_ID.test(sessionId)) return null
   const found: SessionFile = { sessionId, source: 'statusline', writtenMs: /^\d+$/.test(written ?? '') ? Number(written) * 1000 : 0 }
   if (cwd && cwd !== '-' && cwd.startsWith('/')) found.cwd = cwd
   if (configDir && configDir !== '-' && configDir.startsWith('/')) found.configDir = configDir.replace(/\/+$/, '')
+  if (model && model !== '-' && MODEL_ID.test(model)) found.model = model.toLowerCase()
   return found
 }
 

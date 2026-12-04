@@ -385,3 +385,21 @@ test('worker: syncLivePanes picks up pane live files without spawning listAccoun
     await m.worker.deactivate()
   }
 })
+
+test('a pane reading keeps every model bucket Orca gave, not only the fullest', () => {
+  const cache = emptyUsageCache()
+  const fable = { name: 'fable', usedPercent: 55, resetsAt: T0 + 24 * HOUR }
+  const opus = { name: 'opus', usedPercent: 30, resetsAt: T0 + 24 * HOUR }
+  observe(cache, [seat({ ...orca(30, 10, T0).usage, model: fable, models: [fable, opus] })], T0, {})
+  // The pane's own numbers have no model in them: the buckets stay as Orca read them.
+  assert.equal(observeLive(cache, KEY, pane(45, 12, T0 + MIN), T0 + MIN), true)
+  const u = resolve(nothing(), cache, T0 + 2 * MIN, WEEK, {})
+  assert.deepEqual([u.session?.usedPercent, u.weekly?.usedPercent], [45, 12])
+  assert.deepEqual(u.models, [fable, opus])
+  assert.deepEqual(u.model, fable)
+  // An Orca reading taken before the pane's refreshes the buckets and leaves the pane's numbers.
+  const earlier = seat({ ...orca(20, 9, T0 + 30_000).usage, model: fable, models: [fable, { ...opus, usedPercent: 31 }] })
+  observe(cache, [earlier], T0 + 3 * MIN, {})
+  const later = resolve(nothing(), cache, T0 + 4 * MIN, WEEK, {})
+  assert.deepEqual([later.session?.usedPercent, later.models?.map((b) => b.usedPercent)], [45, [55, 31]])
+})

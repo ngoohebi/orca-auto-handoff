@@ -22,6 +22,21 @@ test('parses seats, dedupes the system login, maps usage', () => {
   assert.equal(seats.find((s) => s.key === 'codex:x2')!.usage.session?.usedPercent, 100)
 })
 
+test('every model bucket of a reading is kept under its own name; the one shown is the fullest', () => {
+  const list = accountList({ inactiveClaude: { c2: { session: 5, weekly: 5, fable: 95 } } })
+  list.rateLimits.claude.opusWeekly = { usedPercent: 64, windowMinutes: 10080, resetsAt: NOW + 86_400_000 }
+  const { seats } = parseAccounts(list)
+  assert.deepEqual(seats[0]!.usage.models?.map((b) => [b.name, b.usedPercent]), [['fable', 19], ['opus', 64]])
+  assert.equal(seats[0]!.usage.model?.name, 'opus')
+  // An account not in use has its own.
+  assert.deepEqual(seats[1]!.usage.models, [{ name: 'fable', usedPercent: 95, resetsAt: NOW + 86_400_000 }])
+  // A reading without one has neither field.
+  const none = parseAccounts(accountList({ inactiveClaude: { c2: { session: 5, weekly: 5 } } })).seats[1]!
+  assert.equal(none.usage.known, true)
+  assert.equal(none.usage.model, undefined)
+  assert.equal(none.usage.models, undefined)
+})
+
 test('the Antigravity host login is a seat of its own when no managed account is selected', () => {
   const list = accountList()
   list.antigravity = {

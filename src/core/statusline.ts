@@ -300,7 +300,9 @@ now=$(date +%s 2>/dev/null || printf '%s' 0)
 # Leave which conversation runs in this Orca terminal for the plugin: Orca does not always know it
 # (a pane whose Claude never reported to Orca), and without it a session at a limit can be neither
 # resumed nor named. One line, per terminal (Orca's ORCA_TERMINAL_HANDLE in this pane):
-#   1 <tab> written (epoch s) <tab> session id <tab> project folder <tab> config dir
+#   1 <tab> written (epoch s) <tab> session id <tab> project folder <tab> config dir <tab> model id
+# The model id (claude-fable-5-2) is how the plugin knows which model's own weekly limit counts
+# for this session; "-" when Claude names none.
 # Rewritten when it changes, and at least once a minute while the session runs: the plugin takes
 # the file only when it was written since the pane's claude started. Nothing here may fail the line.
 handle=@{ORCA_TERMINAL_HANDLE:-}
@@ -309,10 +311,12 @@ case "$handle" in term_?*) case "$handle" in *[!A-Za-z0-9_-]*) handle= ;; esac ;
 [ "@{#handle}" -le 85 ] || handle=
 if [ -n "$handle" ] && [ -n "@{HOME:-}" ] && [ -z "@{CLAUDE_JOB_DIR:-}" ]; then
   (
-    sid= scwd=
+    sid= scwd= smodel=
     if command -v jq >/dev/null 2>&1; then
-      sfields=$(printf '%s' "$payload" | jq -r '[(.session_id // "" | tostring), ((.workspace.project_dir // .cwd // "") | tostring | gsub("[\t\n\r]"; " "))] | join("\t")' 2>/dev/null)
-      IFS="$tab" read -r sid scwd <<EOF
+      # No field is left empty (a tab is white space to read, and two in a row would count as one):
+      # the folder goes last, and a missing id or model has a stand-in the checks below refuse.
+      sfields=$(printf '%s' "$payload" | jq -r '[(.session_id // "" | tostring | if . == "" then "x" else . end), ((.model.id // "" | tostring | gsub("[^A-Za-z0-9._:-]"; "")) | if . == "" then "-" else . end), ((.workspace.project_dir // .cwd // "") | tostring | gsub("[\t\n\r]"; " "))] | join("\t")' 2>/dev/null)
+      IFS="$tab" read -r sid smodel scwd <<EOF
 $sfields
 EOF
     else
@@ -320,13 +324,17 @@ EOF
       sid=$(printf '%s' "$sflat" | sed -n 's/.*"session_id":"\([0-9A-Fa-f-]*\)".*/\1/p')
       scwd=$(printf '%s' "$sflat" | sed -n 's/.*"project_dir":"\([^"\\]*\)".*/\1/p')
       [ -n "$scwd" ] || scwd=$(printf '%s' "$sflat" | sed -n 's/.*"cwd":"\([^"\\]*\)".*/\1/p')
+      smodel=$(printf '%s' "$sflat" | sed -n 's/.*"model":{[^}]*"id":"\([^"\\]*\)".*/\1/p' | tr -cd 'A-Za-z0-9._:-')
     fi
     case "$sid" in ''|*[!0-9A-Fa-f-]*) exit 0 ;; esac
     case "$scwd" in /*) ;; *) scwd=- ;; esac
+    # Letters, digits and . _ : - only, and not long: anything else is no model id.
+    case "$smodel" in ''|*[!A-Za-z0-9._:-]*) smodel=- ;; esac
+    [ "@{#smodel}" -le 80 ] || smodel=-
     cfg=@{CLAUDE_CONFIG_DIR:-}
     case "$cfg" in /*) ;; *) cfg=- ;; esac
     case "$cfg" in *"$tab"*) cfg=- ;; esac
-    row="$sid$tab$scwd$tab$cfg"
+    row="$sid$tab$scwd$tab$cfg$tab$smodel"
     sdir="$dir/${LIVE_DIR}/sessions"
     file="$sdir/$handle.tsv"
     if [ -r "$file" ]; then

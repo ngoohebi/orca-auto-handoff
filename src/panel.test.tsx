@@ -1478,3 +1478,36 @@ test('Hold out and Put back: an account held out of rotation says so, is not cou
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
+
+test('each model\'s own weekly window has its bar; a model used up on an account says so, and the account is not limited', async () => {
+  const day = NOW + 86_400_000
+  const seats = snapshot().seats.map((s) =>
+    s.key === 'claude:c2'
+      ? {
+          ...s,
+          usage: { ...s.usage, model: { name: 'fable', usedPercent: 100, resetsAt: day }, models: [{ name: 'fable', usedPercent: 100, resetsAt: day }, { name: 'opus', usedPercent: 40, resetsAt: day }] },
+          modelOut: [{ name: 'fable', until: day }]
+        }
+      : s
+  )
+  const snap = snapshot({ seats })
+  const host = mockHost({ requests: { 'rotator.snapshot': () => snap, 'rotator.consoleLine': () => ({ installed: false }) } })
+  const view = await mount(panel, { host })
+  // A bar for each bucket, not only the fullest.
+  assert.ok(view.find({ text: 'Fable' }) && view.find({ text: 'Opus' }))
+  assert.ok(view.find({ text: '60% left' }))
+  // Fable is used up there; the account itself is in use, and counted as ready.
+  assert.ok(view.find({ text: /Fable is used up here; other models still work/ }))
+  assert.ok(view.find({ text: '· active' }))
+  assert.ok(view.find({ text: '1 of 2 ready · 1 limited' }))
+  // `oah status` says the same.
+  const status = formatStatus(snap, 'test', NOW)
+  assert.match(status, /● two@example\.test  active  5h 93% left \(1h\) · week 82% left \(24h\) · fable 0% left · opus 60% left  fable used up here \(24h\)/)
+  // A reading from before every bucket was kept has the one: still a bar.
+  await view.post('rotator.changed', snapshot())
+  assert.ok(view.find({ text: 'Fable' }) && view.find({ text: '81% left' }))
+  assert.equal(view.find({ text: 'Opus' }), null)
+  assert.equal(view.find({ text: /is used up here/ }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

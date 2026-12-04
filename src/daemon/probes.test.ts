@@ -206,3 +206,25 @@ test('parseAntigravityQuota: a full Claude/GPT 5h bucket does not make the Gemin
   assert.equal(quota.session?.usedPercent, 10)
   assert.equal(quota.model?.usedPercent, 100)
 })
+
+test('every model bucket is kept, each under its own name: the usage API\'s, and the /usage text\'s', () => {
+  const reset = '2026-11-24T12:00:00Z'
+  const quota = parseClaudeOAuthQuota({
+    five_hour: { utilization: 0, resets_at: reset },
+    seven_day: { utilization: 42, resets_at: reset },
+    seven_day_opus: { utilization: 20, resets_at: reset },
+    seven_day_fable: { utilization: 100, resets_at: reset },
+    seven_day_oauth_apps: { utilization: 3, resets_at: reset }
+  }, 1000)
+  assert.deepEqual(quota.models?.map((b) => [b.name, b.usedPercent, b.resetsAt]), [['opus', 20, Date.parse(reset)], ['fable', 100, Date.parse(reset)]])
+  assert.equal(quota.model?.name, 'fable')
+  // None: neither field.
+  const plain = parseClaudeOAuthQuota({ five_hour: { utilization: 1, resets_at: reset } }, 1000)
+  assert.equal(plain.model, undefined)
+  assert.equal(plain.models, undefined)
+
+  const stdout = JSON.stringify({ result: 'Current session (5-hour): 42%\nAll models (weekly): 25%\nOpus weekly: 12%\nFable weekly: 98%' })
+  const usage = parseClaudeUsageJson(stdout, 1_790_000_000_000)
+  assert.deepEqual(usage.models?.map((b) => [b.name, b.usedPercent]), [['opus', 12], ['fable', 98]])
+  assert.equal(usage.model?.name, 'fable')
+})

@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import type { Seat, SeatUsage, UsageWindow } from '../core/types.ts'
+import { withBuckets } from '../core/models.ts'
+import type { ModelWindow, Seat, SeatUsage, UsageWindow } from '../core/types.ts'
 
 type Json = Record<string, any>
 
@@ -57,21 +58,22 @@ export function parseClaudeOAuthQuota(payload: Json, now: number): SeatUsage {
   const window = (value: Json | null | undefined) => parseWindow({ percent: value?.utilization, resets_at: value?.resets_at })
   const session = window(payload?.five_hour)
   const weekly = window(payload?.seven_day)
-  let model: SeatUsage['model']
+  // Every model's own weekly bucket (`seven_day_opus`, …) is kept; `model` is the fullest.
+  const buckets: ModelWindow[] = []
   for (const [key, raw] of Object.entries(payload ?? {})) {
     const match = key.match(/^seven_day_([a-z0-9_-]+)$/i)
     if (!match) continue
     const name = match[1]!.toLowerCase()
     if (name === 'oauth_apps') continue
     const usage = window(raw as Json | null | undefined)
-    if (usage && (!model || usage.usedPercent > model.usedPercent)) model = { ...usage, name }
+    if (usage) buckets.push({ ...usage, name })
   }
   return {
-    known: !!(session || weekly || model),
+    known: !!(session || weekly || buckets.length),
     updatedAt: now,
     ...(session ? { session } : {}),
     ...(weekly ? { weekly } : {}),
-    ...(model ? { model } : {})
+    ...withBuckets(buckets)
   }
 }
 
@@ -487,10 +489,14 @@ export function parseClaudeUsageJson(stdout: string, now = Date.now()): SeatUsag
     }
     const fiveMatch = text.match(/(?:5[- ]?hour|session)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%/i)
     const weekMatch = text.match(/(?:7[- ]?day|all models|weekly)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%/i)
-    const modelMatch = text.match(/\b(fable|opus|sonnet)\b[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%/i)
     const s = fiveMatch ? { usedPercent: Math.min(100, Number(fiveMatch[1])), resetsAt: null } : undefined
     const w = weekMatch ? { usedPercent: Math.min(100, Number(weekMatch[1])), resetsAt: null } : undefined
-    const m = modelMatch ? { name: modelMatch[1]!.toLowerCase(), usedPercent: Math.min(100, Number(modelMatch[2])), resetsAt: null } : undefined
+    // Every model the text gives a window for, the first number of each.
+    const buckets: ModelWindow[] = []
+    for (const match of text.matchAll(/\b(fable|opus|sonnet)\b[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%/gi)) {
+      const name = match[1]!.toLowerCase()
+      if (!buckets.some((b) => b.name === name)) buckets.push({ name, usedPercent: Math.min(100, Number(match[2])), resetsAt: null })
+    }
     const known = !!(s || w)
     return {
       known,
@@ -499,7 +505,7 @@ export function parseClaudeUsageJson(stdout: string, now = Date.now()): SeatUsag
       updatedAt: now,
       ...(s ? { session: s } : {}),
       ...(w ? { weekly: w } : {}),
-      ...(m ? { model: m } : {}),
+      ...withBuckets(buckets),
       ...(!known ? { reason: 'not-reported' as const } : {})
     }
   } catch {

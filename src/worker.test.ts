@@ -112,6 +112,9 @@ function world(options: {
   resumeFails?: (agent: string) => boolean
   /** The jobs running in a pane's tab (the daemon's `ps` look, pane-jobs.ts); read on every look. */
   paneJobs?: Deps['paneJobs']
+  /** The model each session runs, by session id, as the Claude status line reports it for the
+   *  session's pane (`Deps.sessionModel`); read on every look. A session not named has none. */
+  models?: Record<string, string>
 }) {
   // Each world gets its own copy of the lines: tests add to a pane's tail (`w.tails.t1!.push`), and
   // the fixtures are shared. (Until fix round 15 such a push changed `fx.CLAUDE_SESSION_LIMIT`
@@ -328,7 +331,14 @@ function world(options: {
           now: () => clock,
           sleep: async (ms: number) => options.onSleep?.(ms),
           ...(options.claudeResume ? { claudeResume: options.claudeResume } : {}),
-          ...(options.paneJobs ? { paneJobs: options.paneJobs } : {})
+          ...(options.paneJobs ? { paneJobs: options.paneJobs } : {}),
+          // The status line's file for a terminal: the session in it, and its model when it says.
+          sessionModel: async (terminalId: string) => {
+            const sessionId = panes.find((p) => p.terminalId === terminalId)?.sessionId
+            if (!sessionId) return null
+            const model = options.models?.[sessionId]
+            return { sessionId, ...(model ? { model } : {}) }
+          }
         },
         options.timers ? { timers: options.timers } : { tick: false }
       )
@@ -3210,34 +3220,54 @@ test('the panel is told the mode and when sessions hand off', async () => {
   await worker.deactivate()
 })
 
-test('model cap, Auto: an account known to have room for that model comes before the fallback model', async () => {
-  const w = world({
-    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
-    tails: { t1: fx.CLAUDE_MODEL_CAP },
-    // c2 has room in its Fable bucket; c3 is known but its bucket is not.
-    inactiveClaude: { c2: { session: 5, weekly: 5, fable: 20 }, c3: { session: 1, weekly: 1 } },
-    settings: { model_fallback: 'claude=fable,sonnet' }
-  })
-  const worker = await w.mount()
+test('model cap: the policy says what changes first, the model (the default) or the account', async () => {
+  const at = (settings: Record<string, string>, inactiveClaude: Record<string, { session: number; weekly: number; fable?: number }>) =>
+    world({
+      panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+      tails: { t1: fx.CLAUDE_MODEL_CAP },
+      inactiveClaude,
+      settings: { model_fallback: 'claude=fable,sonnet', ...settings },
+      state: { paneSeat: { t1: 'claude:c1' } }
+    })
+  // c2 has room in its Fable bucket; c3 is known but its bucket is not.
+  const roomOnC2 = { c2: { session: 5, weekly: 5, fable: 20 }, c3: { session: 1, weekly: 1 } }
+  // "Change the model" (the default), and "Ignore": the next model in Model fallback, on the
+  // same account, although another account is known to have room for Fable.
+  for (const settings of [{}, { model_window_policy: 'ignore' }] as Record<string, string>[]) {
+    const w = at(settings, roomOnC2)
+    const worker = await w.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.deepEqual(selects(w), [], JSON.stringify(settings))
+    assert.deepEqual(w.typed.map((t) => t.text), ['/model sonnet', 'Continue.'], JSON.stringify(settings))
+    const last = stored(w).history.at(-1)
+    assert.deepEqual([last?.reason, last?.result], ['model_cap', 'model'])
+    assert.equal(last?.why, 'Fable hit its own limit, and the account still has room; the session now uses sonnet on the same account')
+    await worker.deactivate()
+  }
+  // "Change the account": an account known to have room for that model comes first.
+  const rotate = { model_window_policy: 'rotate' }
+  const w = at(rotate, roomOnC2)
+  let worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
   assert.deepEqual(selects(w), ['select claude c2'])
   assert.deepEqual(w.typed.map((t) => t.text), ['Continue.'])
-  assert.equal(stored(w).history.at(-1)?.reason, 'model_cap')
-  assert.equal(stored(w).history.at(-1)?.result, 'resumed')
+  assert.deepEqual([stored(w).history.at(-1)?.reason, stored(w).history.at(-1)?.result], ['model_cap', 'resumed'])
+  assert.match(stored(w).history.at(-1)?.why ?? '', /^one is out of Fable \(its own limit; other models still work there\); handed off to two/)
   await worker.deactivate()
-
-  // A bucket that is nearly full is not room: the fallback model on the same account is next.
-  const full = world({
-    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
-    tails: { t1: fx.CLAUDE_MODEL_CAP },
-    inactiveClaude: { c2: { session: 5, weekly: 5, fable: 95 } },
-    settings: { model_fallback: 'claude=fable,sonnet' }
-  })
-  const fw = await full.mount()
-  await fw.emit('agent.status.changed', statusEvent('t1'))
-  assert.deepEqual(selects(full), [])
-  assert.deepEqual(full.typed.map((t) => t.text), ['/model sonnet', 'Continue.'])
-  await fw.deactivate()
+  // Then one not known to be full in it (c3), still before the fallback model.
+  const next = at(rotate, { c2: { session: 5, weekly: 5, fable: 95 }, c3: { session: 1, weekly: 1 } })
+  worker = await next.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(next), ['select claude c3'])
+  assert.deepEqual(next.typed.map((t) => t.text), ['Continue.'])
+  await worker.deactivate()
+  // No account has room for it: the fallback model on the same account.
+  const none = at(rotate, { c2: { session: 5, weekly: 5, fable: 95 }, c3: { session: 5, weekly: 5, fable: 96 } })
+  worker = await none.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(none), [])
+  assert.deepEqual(none.typed.map((t) => t.text), ['/model sonnet', 'Continue.'])
+  await worker.deactivate()
 })
 
 test('model cap, Auto: with no known room and no fallback model the next account not known to be full is tried', async () => {
@@ -4322,7 +4352,7 @@ test('unsent text: a model cap that waited still goes to the account with room f
   assert.deepEqual(selects(w), ['select claude c3'])
   assert.equal(w.host.callsOf('agent.resume').length, 1)
   assert.deepEqual([stored(w).history.at(-1)?.reason, stored(w).history.at(-1)?.result], ['model_cap', 'resumed'])
-  assert.match(stored(w).history.at(-1)?.why ?? '', /hit its fable limit; handed off to me/)
+  assert.match(stored(w).history.at(-1)?.why ?? '', /is out of Fable \(its own limit; other models still work there\); handed off to me/)
   await worker.deactivate()
 })
 
@@ -9855,5 +9885,179 @@ test('held out: the heads-up for the session on screen never suggests a held-out
   assert.deepEqual(heldOf(), ['claude:c2', 'claude:c3'])
   await worker.request('rotator.hold', { seatKey: 'claude:c2', held: false })
   assert.deepEqual(heldOf(), ['claude:c3'])
+  await worker.deactivate()
+})
+
+// ---- a model's own weekly window counts only for a session that runs that model ------------------
+// (`models`: what the Claude status line reports for a session; without it the model is not known.)
+
+const FABLE = { s1: 'claude-fable-5-2' }
+const SONNET = { s1: 'claude-sonnet-5-5' }
+/** Orca's reading of the account in use, with its Fable window at `percent`. */
+const fableAt = (percent: number) => (list: Record<string, any>) => {
+  list.rateLimits.claude.fableWeekly.usedPercent = percent
+  return list
+}
+
+test('model window, "change the account": a session on that model leaves early; one on another model, or whose model is not known, stays', async () => {
+  const at = (models: Record<string, string> | undefined, settings: Record<string, string> = { model_window_policy: 'rotate' }, c2Fable = 10) =>
+    calm({ session: 20, weekly: 30 }, { accounts: fableAt(99), inactiveClaude: { c2: { session: 5, weekly: 5, fable: c2Fable } }, settings, ...(models ? { models } : {}) })
+  const w = at(FABLE)
+  let worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  const state = stored(w)
+  assert.equal(state.history.at(-1)?.reason, 'threshold')
+  assert.equal(state.history.at(-1)?.why, 'one is nearly at the end of its Fable window (5h 20 %, week 30 %, Fable 99 %, weekly resets in 24 h); handed off to two (5h 5 %, week 5 %, Fable 10 %, weekly resets in 24 h)')
+  // The account is not cooled: it has room, for every other model.
+  assert.equal(state.health['claude:c1'], undefined)
+  await worker.deactivate()
+
+  const stays: [string, ReturnType<typeof at>][] = [
+    ['a session on another model', at(SONNET)],
+    ['a session whose model is not known', at(undefined)],
+    ['"change the model" (the default): nothing early', at(FABLE, {})],
+    ['"ignore"', at(FABLE, { model_window_policy: 'ignore' })],
+    // An early move goes nowhere that model is used up.
+    ['no account with room for it', at(FABLE, { model_window_policy: 'rotate' }, 95)]
+  ]
+  for (const [what, quiet] of stays) {
+    worker = await quiet.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    quiet.advance(20 * MIN)
+    await quiet.rotator.tick()
+    assert.deepEqual(selects(quiet), [], what)
+    assert.equal(quiet.host.callsOf('terminal.close').length, 0, what)
+    await worker.deactivate()
+  }
+})
+
+test('a session known to run a model goes where that model has room: known first, then not known to be full, then anywhere; never waiting for a model it may not use', async () => {
+  const at = (inactiveClaude: Record<string, { session: number; weekly: number; fable?: number }>, extra: Partial<Parameters<typeof world>[0]> = {}) =>
+    limitedClaude({ inactiveClaude, state: { paneSeat: { t1: 'claude:c1' } }, ...extra })
+  const target = async (w: ReturnType<typeof world>) => {
+    const worker = await w.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    const made = selects(w)
+    const waiting = stored(w).waiting.length
+    await worker.deactivate()
+    return waiting ? 'waits' : made.join()
+  }
+  // The account hits its 5-hour limit. c2 has the most room, but is out of Fable; c3 has room for it.
+  const split = { c2: { session: 5, weekly: 5, fable: 100 }, c3: { session: 30, weekly: 30, fable: 20 } }
+  for (const settings of [{}, { model_window_policy: 'rotate' }] as Record<string, string>[]) {
+    const label = JSON.stringify(settings)
+    assert.equal(await target(at(split, { settings, models: FABLE })), 'select claude c3', label)
+    // A session on another model, or whose model is not known: the account with the most room.
+    assert.equal(await target(at(split, { settings, models: SONNET })), 'select claude c2', label)
+    assert.equal(await target(at(split, { settings })), 'select claude c2', label)
+    // Not known to be full in it (c3 reports no bucket) still comes before known to be full.
+    assert.equal(await target(at({ c2: split.c2, c3: { session: 30, weekly: 30 } }, { settings, models: FABLE })), 'select claude c3', label)
+    // Fable is used up everywhere else: at a limit of the account itself, any account with room
+    // (there the model's own limit is handled as the policy says).
+    const spent = { c2: split.c2, c3: { session: 30, weekly: 30, fable: 100 } }
+    assert.equal(await target(at(spent, { settings, models: FABLE })), 'select claude c2', label)
+    // And nobody else waits for it: a full Fable window is not an account used up.
+    assert.equal(await target(at(spent, { settings, models: SONNET })), 'select claude c2', label)
+    assert.equal(await target(at(spent, { settings })), 'select claude c2', label)
+  }
+  // "Ignore": the buckets are not read.
+  assert.equal(await target(at(split, { settings: { model_window_policy: 'ignore' }, models: FABLE })), 'select claude c2')
+})
+
+test('a model\'s own limit marks that model on the account and does not cool the account; End cooldown clears the mark', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_MODEL_CAP },
+    inactiveClaude: { c2: { session: 5, weekly: 5, fable: 20 } },
+    settings: { model_window_policy: 'rotate' },
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  let worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  const state = stored(w)
+  // Until 0.12 the whole account was cooled until that model reset.
+  assert.equal(state.health['claude:c1'], undefined)
+  const mark = state.modelOut?.['claude:c1']?.fable
+  assert.ok(mark && mark.until > 1_000_000 && mark.resetKnown === true, JSON.stringify(state.modelOut))
+  const row = w.rotator.snapshot().seats.find((s) => s.key === 'claude:c1')!
+  assert.equal(row.cooldownUntil, undefined)
+  assert.deepEqual(row.modelOut, [{ name: 'fable', until: mark!.until }])
+  await worker.deactivate()
+
+  // The mark is what keeps a session on that model away where no reading says so: c2 has the
+  // most room, and no bucket reported.
+  const marked = (models: Record<string, string> | undefined) =>
+    limitedClaude({
+      inactiveClaude: { c2: { session: 5, weekly: 5 }, c3: { session: 30, weekly: 30 } },
+      ...(models ? { models } : {}),
+      state: { paneSeat: { t1: 'claude:c1' }, modelOut: { 'claude:c2': { fable: { until: 1_000_000 + 86_400_000, at: 1_000_000 } } } }
+    })
+  for (const [models, to] of [[FABLE, 'c3'], [SONNET, 'c2'], [undefined, 'c2']] as const) {
+    const m = marked(models)
+    worker = await m.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.deepEqual(selects(m), [`select claude ${to}`], JSON.stringify(models))
+    await worker.deactivate()
+  }
+  // End cooldown: the account counts as free again, for that model too.
+  const cleared = marked(FABLE)
+  worker = await cleared.mount()
+  await worker.request('rotator.clearCooldown', { seatKey: 'claude:c2' })
+  assert.equal(cleared.rotator.state.modelOut?.['claude:c2'], undefined)
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(cleared), ['select claude c2'])
+  await worker.deactivate()
+  // A mark ends at its time.
+  const over = limitedClaude({ panes: [], tails: {}, state: { modelOut: { 'claude:c2': { fable: { until: 1_000_000 + 5 * MIN, at: 1_000_000 } } } } })
+  worker = await over.mount()
+  await over.rotator.tick()
+  assert.ok(over.rotator.state.modelOut?.['claude:c2']?.fable)
+  over.advance(6 * MIN)
+  await over.rotator.tick()
+  assert.equal(over.rotator.state.modelOut?.['claude:c2'], undefined)
+  await worker.deactivate()
+})
+
+test('a whole-account cooldown left by a model\'s limit before 0.13 becomes that model used up on the account', async () => {
+  const until = 1_000_000 + 3 * 86_400_000
+  const w = world({
+    panes: [],
+    tails: {},
+    state: {
+      health: {
+        'claude:c2': { cooldownUntil: until, reason: 'model_cap: Fable weekly limit reached ∙ resets Mon 9am', resetKnown: true },
+        'claude:c3': { cooldownUntil: 1_000_000 + 30 * MIN, reason: 'rate_limit: 5-hour limit reached' }
+      }
+    }
+  })
+  const worker = await w.mount()
+  assert.equal(w.rotator.state.health['claude:c2'], undefined)
+  assert.deepEqual(w.rotator.state.modelOut?.['claude:c2'], { fable: { until, at: 1_000_000, resetKnown: true } })
+  // A limit of the account itself stays what it was.
+  assert.equal(w.rotator.state.health['claude:c3']?.cooldownUntil, 1_000_000 + 30 * MIN)
+  const seats = w.rotator.snapshot().seats
+  assert.equal(seats.find((s) => s.key === 'claude:c2')?.cooldownUntil, undefined)
+  assert.deepEqual(seats.find((s) => s.key === 'claude:c2')?.modelOut, [{ name: 'fable', until }])
+  await worker.deactivate()
+})
+
+test('the account for new sessions and chats is not changed for a model\'s window: nobody knows which model they run', async () => {
+  const chats = () => [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
+  for (const settings of [{ model_window_policy: 'rotate' }, {}] as Record<string, string>[]) {
+    const w = calm({ session: 20, weekly: 30 }, { panes: [], tails: {}, state: {}, chats, accounts: fableAt(100), settings })
+    const worker = await w.mount()
+    await w.rotator.tick()
+    w.advance(10 * MIN)
+    await w.rotator.tick()
+    assert.deepEqual(selects(w), [], JSON.stringify(settings))
+    await worker.deactivate()
+  }
+  // The account's own window is another matter.
+  const own = calm({ session: 100, weekly: 30 }, { panes: [], tails: {}, state: {}, chats, settings: { model_window_policy: 'rotate' } })
+  const worker = await own.mount()
+  await own.rotator.tick()
+  assert.deepEqual(selects(own), ['select claude c2'])
   await worker.deactivate()
 })
