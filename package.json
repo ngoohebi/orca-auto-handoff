@@ -1,6 +1,6 @@
 {
   "name": "orca-auto-handoff",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "OAH (Orca Auto Hand-off): automatic account switching for Claude, Codex and Antigravity sessions in Orca, as a plugin with a background daemon and an optional CLI",
   "type": "module",
   "license": "MIT",
