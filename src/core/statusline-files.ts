@@ -102,10 +102,12 @@ type Ctx = {
 /** How often the Claude config folders noted by the wrapper are matched to accounts again. */
 const DIRS_EVERY_MS = 5 * 60_000
 
-/** Orca's data folder: ORCA_USER_DATA, else its macOS default. */
+/** Orca's data folder: ORCA_USER_DATA, else the ORCA_USER_DATA_PATH Orca sets for what it starts,
+ *  else its macOS default. */
 export function defaultOrcaUserData(home: string): string | undefined {
-  const configured = process.env.ORCA_USER_DATA
-  if (configured && configured.startsWith('/')) return configured
+  for (const configured of [process.env.ORCA_USER_DATA, process.env.ORCA_USER_DATA_PATH]) {
+    if (configured && configured.startsWith('/')) return configured
+  }
   return process.platform === 'darwin' ? `${home}/Library/Application Support/Orca` : undefined
 }
 

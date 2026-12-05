@@ -600,7 +600,8 @@ export class OahDaemon {
         // no longer listed too).
         if (p.held && !this.rotator.snapshot().seats.some((s) => s.key === seatKey)) throw new Error(`Unknown account ${seatKey}`)
         this.rotator.notePresence()
-        const heldOut = this.store.setHeldOut(seatKey, p.held)
+        // The accounts shown are those of the server in focus, and a hold is kept for that server.
+        const heldOut = this.store.setHeldOut(this.rotator.heldOutKey(seatKey), p.held)
         await this.rotator.refreshServices()
         // What waits for an account may have somewhere to go now, or nowhere.
         this.scheduleTick()

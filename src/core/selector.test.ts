@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { parseAccounts } from './accounts.ts'
 import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn, terminalAgentsOf } from './cli.ts'
 import { accountList } from '../fixtures'
-import { blindCooldownMs, buildChain, earliestReset, enoughGap, heldOutList, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
+import { blindCooldownMs, buildChain, earliestReset, enoughGap, heldOut, heldOutKey, heldOutList, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Config, type Seat, type SeatHealth } from './types.ts'
 
 const NOW = 1_000_000
@@ -432,6 +432,26 @@ test('held-out accounts as stored: seat keys, each once; anything else reads as 
   assert.deepEqual(heldOutList(['claude:a', ' claude:b ', 'claude:a', '', 3, null]), ['claude:a', 'claude:b'])
   assert.deepEqual(heldOutList('claude:a'), [])
   assert.deepEqual(heldOutList(undefined), [])
+})
+
+test('held out of rotation is kept per server: a paired server has other accounts under the same keys', () => {
+  const here = { key: 'claude:system' }
+  const there = { key: 'claude:system', server: 'srv' }
+  // Held out on this computer: the server's account of the same key still takes part, and the reverse.
+  assert.deepEqual([heldOut(here, { heldOut: ['claude:system'] }), heldOut(there, { heldOut: ['claude:system'] })], [true, false])
+  assert.deepEqual([heldOut(here, { heldOut: ['srv|claude:system'] }), heldOut(there, { heldOut: ['srv|claude:system'] })], [false, true])
+  assert.equal(heldOut(there, { heldOut: ['other|claude:system'] }), false)
+  // How each is stored; a key that names its server already is kept as it is.
+  assert.equal(heldOutKey('claude:system', undefined), 'claude:system')
+  assert.equal(heldOutKey('claude:system', 'srv'), 'srv|claude:system')
+  assert.equal(heldOutKey('srv|claude:system', undefined), 'srv|claude:system')
+  assert.equal(heldOutKey('srv|claude:system', 'other'), 'srv|claude:system')
+  // Picking on the server skips only the server's own held-out account.
+  const seats = (server?: string): Seat[] =>
+    ['c1', 'c2'].map((id) => ({ key: `claude:${id}`, provider: 'claude', accountId: id, label: id, active: id === 'c1', usage: { known: true, session: { usedPercent: 5, resetsAt: null } }, ...(server ? { server } : {}) }))
+  assert.equal(pickNext(seats('srv'), 'claude:c1', {}, cfg({ heldOut: ['claude:c2'] }), NOW)?.key, 'claude:c2')
+  assert.equal(pickNext(seats('srv'), 'claude:c1', {}, cfg({ heldOut: ['srv|claude:c2'] }), NOW), null)
+  assert.equal(pickNext(seats(), 'claude:c1', {}, cfg({ heldOut: ['srv|claude:c2'] }), NOW)?.key, 'claude:c2')
 })
 
 test('guessed cooldown for a seat without numbers doubles per strike, capped at 5 h', () => {

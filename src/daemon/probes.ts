@@ -1,7 +1,11 @@
 // Live fallback quota probes for `oahd` (strictly timeout-bounded, zero npm dependencies):
-// 1. Codex: `codex app-server` JSON-RPC `account/rateLimits/read` per CODEX_HOME
-//    (carries backend accountId, ordinaryUsageAllowed, and avoids the `codex_bengalfox` trap).
-// 2. Claude: `claude -p "/usage" --output-format json` (live, $0 cost, 0 turns, active account).
+// 1. Codex: ChatGPT's usage endpoint (`/backend-api/wham/usage`) per saved profile, with the
+//    sign-in in its `auth.json`. Never renewed, and no `codex app-server`, so a check cannot race
+//    a running Codex session over the same refresh token.
+// 2. Claude: the OAuth profile and usage endpoints per saved profile. When the saved sign-in has
+//    expired, `claude -p "/usage" --output-format json` for that profile ($0 cost, 0 turns), so
+//    Claude Code renews it itself.
+// 3. Antigravity: Google's identity check, then the Cloud Code quota endpoint (macOS only).
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'

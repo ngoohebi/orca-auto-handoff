@@ -42,14 +42,16 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
   }
   Object.assign(usage, withBuckets(buckets))
   if (!known) {
-    // Why Orca has nothing: its own failure kind and message, never guessed.
-    const kind = r.usageMetadata?.failureKind
+    // Why Orca has nothing: its own failure kind decides. The message is read only when Orca
+    // gives no kind, since a message can name an expired token for a sign-in that is still good
+    // ("Codex access token expired; usage updates the next time Codex runs").
+    const kind = typeof r.usageMetadata?.failureKind === 'string' ? r.usageMetadata.failureKind : undefined
     const errText = typeof r.error === 'string' ? r.error : ''
-    const looksAuth = /not signed in|authentication required|re-authenticate|token.*expired|invalid.*key|unauthenticated/i.test(errText)
+    const looksAuth = !kind && /not signed in|authentication required|re-authenticate|token.*expired|invalid.*key|unauthenticated/i.test(errText)
     usage.reason =
       row?.isFetching || r.status === 'fetching'
         ? 'fetching'
-        : kind === 'stale-token'
+        : kind === 'stale-token' || kind === 'delegated-refresh-required'
           ? 'stale-token'
           : kind === 'rate-limited'
             ? 'rate-limited'

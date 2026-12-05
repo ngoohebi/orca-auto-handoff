@@ -1,7 +1,8 @@
 // The `orca` CLI and git, run from the worker (Node). The host API has no account switch, so
-// selecting an account goes through `orca account select` on this computer, or Orca's RuntimeClient
-// when the current project runs on a paired Orca server (`orca account` subcommands refuse
-// `--environment`, while the server's RPC offers the same `accounts.*` methods).
+// selecting an account goes through Orca's RuntimeClient (the `accounts.*` methods the `orca` CLI
+// itself calls), which can also say that the caller moves the running sessions itself, or through
+// `orca account select` on this computer when that client is unavailable. A project on a paired
+// Orca server always uses the RuntimeClient (`orca account` subcommands refuse `--environment`).
 import { execFile } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -10,7 +11,7 @@ import { createRequire } from 'node:module'
 // Orca's runtime client is CommonJS; this module is an ES module, which has no `require` of its own.
 // (Without it every runtime call below fell back to starting the `orca` CLI.)
 const require = createRequire(import.meta.url)
-import type { ChatInfo, Cli, Conversation } from './engine.ts'
+import type { ChatInfo, Cli, Conversation, FocusedTab } from './engine.ts'
 import type { Provider } from './types.ts'
 
 const MAC_APP_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -80,8 +81,15 @@ async function terminalRequest(cli: string, server: string | undefined, method: 
   return orcaJson(cli, [...args, ...envArgs(server)])
 }
 
-async function terminalList(cli: string, server?: string): Promise<any> {
-  return terminalRequest(cli, server, 'terminal.list', { includeVisualLayouts: true }, ['terminal', 'list', '--include-visual-layouts'])
+async function terminalList(cli: string, server?: string, workspaceId?: string): Promise<any> {
+  const worktree = workspaceId ? `id:${workspaceId}` : undefined
+  return terminalRequest(
+    cli,
+    server,
+    'terminal.list',
+    { includeVisualLayouts: true, ...(worktree ? { worktree } : {}) },
+    ['terminal', 'list', '--include-visual-layouts', ...(worktree ? ['--worktree', worktree] : [])]
+  )
 }
 
 async function callListAccounts(client: any, refreshUsage: boolean, refreshStaleUsage = true): Promise<Record<string, any>> {
@@ -115,20 +123,82 @@ export async function localListAccounts(cliPath: string, refreshUsage = false, r
   }
 }
 
-export async function remoteSelectAccount(cliPath: string, provider: Provider, accountId: string, server: string): Promise<void> {
-  const client = openRuntimeClient(cliPath, server)
+/** The services whose select call takes Orca's `movesRunningSessions`: "the caller moves the
+ *  running sessions itself". Without it, a selection made outside Orca's window makes Orca restart
+ *  every running terminal session of the service on the account that was left (Orca #41064),
+ *  unless its own setting is Never restart. Codex has no such restart, and no such option. */
+const KEEPS_RUNNING_SESSIONS: ReadonlySet<Provider> = new Set<Provider>(['claude', 'antigravity'])
+
+/** Selects an account through Orca's runtime. `keepRunningSessions` asks Orca to leave the
+ *  running terminal sessions where they are (Claude and Antigravity). */
+async function selectThrough(client: any, provider: Provider, accountId: string, keepRunningSessions: boolean): Promise<void> {
   const id = accountId === 'system' ? null : accountId
+  const keep = keepRunningSessions && KEEPS_RUNNING_SESSIONS.has(provider) ? { movesRunningSessions: true } : {}
+  const done = (response: any): void => {
+    if (response && response.ok === false) {
+      throw Object.assign(new Error(response.error?.message ?? 'Orca could not select the account'), { code: response.error?.code })
+    }
+  }
   switch (provider) {
     case 'claude':
-      await client.call('accounts.selectClaude', { accountId: id })
+      done(await client.call('accounts.selectClaude', { accountId: id, ...keep }))
       return
     case 'codex':
-      await client.call('accounts.selectCodex', { accountId: id })
+      done(await client.call('accounts.selectCodex', { accountId: id }))
       return
     case 'antigravity':
       if (id === null) throw new Error('Antigravity has no system default.')
-      await client.call('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: id })
+      done(await client.call('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: id, ...keep }))
       return
+  }
+}
+
+export async function remoteSelectAccount(cliPath: string, provider: Provider, accountId: string, server: string, keepRunningSessions = false): Promise<void> {
+  await selectThrough(openRuntimeClient(cliPath, server), provider, accountId, keepRunningSessions)
+}
+
+/** An Orca that does not take `movesRunningSessions` (Antigravity's select call refuses an
+ *  unknown option) or cannot be talked to this way: the selection is then made without it. */
+function optionRefused(error: unknown): boolean {
+  const code = (error as { code?: string })?.code
+  return code === 'incompatible_runtime' || code === 'invalid_params'
+}
+
+/** Selects an account on a paired Orca server. True when the server was asked to leave the
+ *  running sessions where they are; false when it was not asked, or refused the option and the
+ *  account was selected without it. (An older server that drops the option unread cannot be
+ *  told apart: it restarts the sessions as before.) */
+export async function remoteSelectKeeping(cliPath: string, provider: Provider, accountId: string, server: string, keepRunningSessions: boolean): Promise<boolean> {
+  if (keepRunningSessions && KEEPS_RUNNING_SESSIONS.has(provider)) {
+    try {
+      await remoteSelectAccount(cliPath, provider, accountId, server, true)
+      return true
+    } catch (error) {
+      if (!optionRefused(error)) throw error
+    }
+  }
+  await remoteSelectAccount(cliPath, provider, accountId, server)
+  return false
+}
+
+/** Selects an account on this computer and asks Orca to leave the running sessions where they
+ *  are. False when that could not be asked (no runtime client on this install, or an Orca that
+ *  does not take the option): the caller then selects with `orca account select`. Any other
+ *  failure (an account that needs its sign-in again, …) is the caller's to report. */
+export async function localSelectKeepingSessions(cliPath: string, provider: Provider, accountId: string): Promise<boolean> {
+  if (!KEEPS_RUNNING_SESSIONS.has(provider)) return false
+  let client: any
+  try {
+    client = openRuntimeClient(cliPath, null)
+  } catch {
+    return false
+  }
+  try {
+    await selectThrough(client, provider, accountId, true)
+    return true
+  } catch (error) {
+    if (optionRefused(error)) return false
+    throw error
   }
 }
 
@@ -250,13 +320,13 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       if (server) return remoteListAccounts(cli, server, refreshUsage)
       return localListAccounts(cli, refreshUsage, options?.refreshStaleUsage)
     },
-    async select(provider: Provider, accountId: string, server?: string) {
+    async select(provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }) {
       const cli = resolveOrcaCli(await getPath())
-      if (server) {
-        await remoteSelectAccount(cli, provider, accountId, server)
-        return
-      }
+      const keep = !!options?.keepRunningSessions && KEEPS_RUNNING_SESSIONS.has(provider)
+      if (server) return { keptRunningSessions: await remoteSelectKeeping(cli, provider, accountId, server, keep) }
+      if (keep && (await localSelectKeepingSessions(cli, provider, accountId))) return { keptRunningSessions: true }
       await orcaJson(cli, ['account', 'select', '--agent', provider, '--account', accountId])
+      return { keptRunningSessions: false }
     },
     async closeTerminal(terminalId: string, server?: string) {
       await orcaJson(resolveOrcaCli(await getPath()), ['terminal', 'close', '--terminal', terminalId, ...envArgs(server)])
@@ -275,8 +345,17 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     async git(cwd: string, args: string[]) {
       return run('git', ['-C', cwd, ...args], undefined, 10_000)
     },
-    async activeTerminals(server?: string) {
-      return shownTerminalsIn(await terminalList(resolveOrcaCli(await getPath()), server))
+    async activeTerminals(server?: string, workspaceId?: string) {
+      return shownTerminalsIn(await terminalList(resolveOrcaCli(await getPath()), server, workspaceId))
+    },
+    async focusedTab(workspaceId: string) {
+      // Read the desktop renderer's selection even for a paired workspace. The remote
+      // runtime can have a different tab selected by another client.
+      const cli = resolveOrcaCli(await getPath())
+      localTerminalClient ??= openRuntimeClient(cli, null, 5_000)
+      const worktree = workspaceId.startsWith('folder:') ? workspaceId : `id:${workspaceId}`
+      const response = await localTerminalClient.call('session.tabs.list', { worktree })
+      return focusedTabIn(response?.result)
     },
     async visibleTerminals(server?: string) {
       return shownTerminalsIn(await terminalList(resolveOrcaCli(await getPath()), server), true)
@@ -336,6 +415,26 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     async workspaceServer(workspaceId?: string) {
       return resolveWorkspaceHostFromCatalog(resolveOrcaCli(await getPath()), workspaceId)
     }
+  }
+}
+
+/** Read a renderer tab snapshot. Terminal rows are panes, so a split tab can have several rows
+ *  with the same parentTabId. The selected pane is identified by the snapshot or its layout. */
+export function focusedTabIn(snapshot: any): FocusedTab | undefined {
+  if (!Array.isArray(snapshot?.tabs) || typeof snapshot.activeTabId !== 'string' || !snapshot.activeTabId) return undefined
+  const id: string = snapshot.activeTabId
+  const tab = snapshot.tabs.find((row: any) => row?.id === id)
+  if (snapshot.activeTabType === 'agent-session') {
+    return { id, agent: typeof tab?.agent === 'string' ? tab.agent : undefined }
+  }
+  if (snapshot.activeTabType !== 'terminal') return { id }
+  const pane = tab?.type === 'terminal' ? tab : snapshot.tabs.find((row: any) =>
+    row?.type === 'terminal' && row.parentTabId === id && row.leafId && row.leafId === row.parentLayout?.activeLeafId)
+  if (pane?.type !== 'terminal') return { id }
+  return {
+    id: typeof pane.id === 'string' ? pane.id : id,
+    terminalId: typeof pane.terminal === 'string' && pane.terminal ? pane.terminal : undefined,
+    agent: typeof pane.agentStatus?.agentType === 'string' ? pane.agentStatus.agentType : undefined
   }
 }
 

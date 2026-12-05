@@ -3,7 +3,7 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Automatic account switching for Orca agents. When a Claude, Codex or Antigravity account hits a limit, or runs low while you are away, OAH hands the session off to your next account and continues the work.",
   "author": {
     "name": "ngoohebi",
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.13.0",
+        "title": "OAH (Orca Auto Hand-off) v0.13.1",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -224,7 +224,7 @@
           "oah",
           "orca"
         ],
-        "description": "oah: OAH closes a terminal session, resumes it on the next account and continues the interrupted work. orca: for Claude and Antigravity OAH only selects the next account and Orca restarts the running sessions, which needs Orca's own setting (When you switch accounts while Claude is running in terminals) to be Always restart; work a limit interrupted is not continued for you. Chats are not affected."
+        "description": "oah: OAH closes a terminal session, resumes it on the next account and continues the interrupted work; the other running sessions stay where they are. orca: for Claude and Antigravity OAH only selects the next account and Orca restarts the running sessions, unless Orca's own setting (When you switch accounts while Claude is running in terminals) is Never restart; work a limit interrupted is not continued for you. Chats are not affected."
       },
       {
         "key": "restore_unsent_text",

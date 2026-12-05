@@ -156,7 +156,15 @@ export async function runCli(
         // Out of rotation, or back in it: automatic hand-offs skip a held-out account.
         const held = cmd === 'hold'
         if (!words[1]) throw new Error(`Usage: oah ${cmd} <account>`)
-        const seat = resolveSeat(await snap(), words[1])
+        // An account Orca no longer lists can still be put back, by the key it is stored under
+        // (`heldOut` in config.json): otherwise it would stay in the list for good.
+        let seat: { key: string; label: string }
+        try {
+          seat = resolveSeat(await snap(), words[1])
+        } catch (error) {
+          if (held) throw error
+          seat = { key: words[1], label: words[1] }
+        }
         const res = await client.call<{ heldOut: string[] }>('hold', { seatKey: seat.key, held })
         const text = held
           ? `${seat.label}: held out. Automatic hand-offs skip it; \`oah use ${seat.label}\` still works.`

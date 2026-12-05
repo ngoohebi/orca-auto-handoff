@@ -16,7 +16,7 @@ import {
   renderStatusFile,
   uninstallFromSettings
 } from './statusline.ts'
-import { ConsoleStatusLine, memoryFiles, nodeFiles } from './statusline-files.ts'
+import { ConsoleStatusLine, defaultOrcaUserData, memoryFiles, nodeFiles } from './statusline-files.ts'
 import { antigravityFooter } from '../cli/statusline.ts'
 import type { Snapshot } from './types.ts'
 import { likeOrca } from '../fixtures'
@@ -1108,5 +1108,26 @@ test('status file and wrapper script: an account held out of rotation has a `hol
     assert.ok(lines.find((l) => l.startsWith('▶')) && !lines.find((l) => l.startsWith('▶'))!.includes('held out'), lines.join('\n'))
   } finally {
     fx.cleanup()
+  }
+})
+
+test("Orca's data folder: ORCA_USER_DATA, then the ORCA_USER_DATA_PATH Orca sets, then the macOS default", () => {
+  const saved = { own: process.env.ORCA_USER_DATA, orca: process.env.ORCA_USER_DATA_PATH }
+  const set = (name: 'ORCA_USER_DATA' | 'ORCA_USER_DATA_PATH', value: string | undefined) => {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+  try {
+    set('ORCA_USER_DATA', '/own')
+    set('ORCA_USER_DATA_PATH', '/from-orca')
+    assert.equal(defaultOrcaUserData('/home/u'), '/own')
+    set('ORCA_USER_DATA', undefined)
+    assert.equal(defaultOrcaUserData('/home/u'), '/from-orca')
+    // A value that is not an absolute path is not used.
+    set('ORCA_USER_DATA_PATH', 'relative')
+    assert.equal(defaultOrcaUserData('/home/u'), process.platform === 'darwin' ? '/home/u/Library/Application Support/Orca' : undefined)
+  } finally {
+    set('ORCA_USER_DATA', saved.own)
+    set('ORCA_USER_DATA_PATH', saved.orca)
   }
 })

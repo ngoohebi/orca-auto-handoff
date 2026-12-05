@@ -118,6 +118,22 @@ test('Orca\'s reasons are parsed from the account list', () => {
   assert.equal(seats.find((s) => s.key === 'claude:c1')!.usage.source, 'live')
 })
 
+test('Orca\'s failure kind decides the reason; the message is read only when there is no kind', () => {
+  const reasonOf = (rateLimits: Record<string, unknown>) => {
+    const result = accountList({ claudeActive: 'c1' })
+    result.rateLimits.inactiveClaudeAccounts = [{ accountId: 'c2', rateLimits: { provider: 'claude', status: 'error', ...rateLimits } }]
+    return parseAccounts(result).seats.find((s) => s.key === 'claude:c2')!.usage.reason
+  }
+  const expired = 'Codex access token expired; usage updates the next time Codex runs'
+  // The agent renews this sign-in when it next runs: not a sign-in to do again, so still a target.
+  assert.equal(reasonOf({ error: expired, usageMetadata: { failureKind: 'delegated-refresh-required' } }), 'stale-token')
+  // A kind OAH does not know is not guessed from the message.
+  assert.equal(reasonOf({ error: expired, usageMetadata: { failureKind: 'usage-unavailable' } }), 'error')
+  // No kind: the message is all there is.
+  assert.equal(reasonOf({ error: expired }), 'sign-in')
+  assert.equal(reasonOf({ error: 'Something else went wrong' }), 'error')
+})
+
 test('the selector skips a remembered used-up seat, and takes it once its window has reset', () => {
   const cfg = DEFAULT_CONFIG
   const cache = emptyUsageCache()

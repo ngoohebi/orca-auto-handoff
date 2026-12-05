@@ -45,8 +45,15 @@ export function buildChain(seats: readonly Seat[], provider: Provider, config: C
 /** Held out of rotation (`Config.heldOut`): the account keeps its place and its sign-in, and
  *  nothing the plugin decides picks it. An account the user names (the panel's hand-off to it,
  *  `oah use`) does not come through here. */
-export function heldOut(seat: Pick<Seat, 'key'>, config: Pick<Config, 'heldOut'> | undefined): boolean {
-  return !!config?.heldOut?.includes(seat.key)
+export function heldOut(seat: Pick<Seat, 'key' | 'server'>, config: Pick<Config, 'heldOut'> | undefined): boolean {
+  return !!config?.heldOut?.includes(heldOutKey(seat.key, seat.server))
+}
+
+/** How a held-out account is stored: its seat key on this computer and `<server>|<seat key>` on a
+ *  paired server, whose accounts are other accounts under the same keys (as the engine's
+ *  `scopedKey`). A key that already names its server is kept. */
+export function heldOutKey(seatKey: string, server: string | undefined): string {
+  return server && !seatKey.includes('|') ? `${server}|${seatKey}` : seatKey
 }
 
 /** The held-out accounts as stored (`heldOut` in config.json): seat keys, each once. Anything

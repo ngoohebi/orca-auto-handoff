@@ -629,8 +629,10 @@ export async function activateWith(
   orca.panels.handle('rotator.hold', async ({ seatKey, held }) => {
     if (typeof seatKey !== 'string' || typeof held !== 'boolean') throw invalid('seatKey and held (boolean) are required')
     rotator.notePresence()
-    const keys = heldOutList(await orca.storage.get(HELD_OUT_KEY)).filter((key) => key !== seatKey)
-    if (held) keys.push(seatKey)
+    // The accounts shown are those of the server in focus, and a hold is kept for that server.
+    const stored = rotator.heldOutKey(seatKey)
+    const keys = heldOutList(await orca.storage.get(HELD_OUT_KEY)).filter((key) => key !== stored)
+    if (held) keys.push(stored)
     await orca.storage.set(HELD_OUT_KEY, keys.sort() as never)
     await rotator.refreshServices()
     return { heldOut: keys }

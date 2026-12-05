@@ -3,6 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Rotator, restartNote, type ChatInfo, type Cli, type Deps } from './core/engine.ts'
 import { classify, draftOf } from './core/adapters.ts'
+import { focusedTabIn } from './core/cli.ts'
 import * as fx from './fixtures'
 import { likeOrca, type SettingsFaults } from './fixtures'
 import { activateWith, configFrom, nextTickMs, ticker } from './worker'
@@ -65,8 +66,11 @@ function world(options: {
   refuseHostSend?: boolean
   /** `orca account select` fails for these account ids. */
   failSelect?: string[]
+  /** Orca cannot be asked to leave the running sessions (no runtime client: the `orca` CLI selects). */
+  noKeepOption?: boolean
   /** Terminals in the active tab of each workspace (`orca terminal list --include-visual-layouts`). */
   activeTerminals?: string[]
+  focusedTab?: Cli['focusedTab']
   /** Every terminal on screen in those tabs (the other panes of a split tab too), when the CLI says. */
   visibleTerminals?: string[]
   /** Terminals of the focused workspace (`workspace.readContext`); read on every call. */
@@ -127,6 +131,8 @@ function world(options: {
   let next = 2
   const panes = [...options.panes]
   const cliCalls: string[] = []
+  /** The selections that asked Orca to leave the running sessions where they are. */
+  const keeps: string[] = []
   const lateFrom: Record<string, string> = {}
   const deliver = (terminalId: string, text: string) => {
     const exited = text === '/exit' ? options.exits?.[terminalId] : undefined
@@ -177,12 +183,14 @@ function world(options: {
       const result = accountListFor()
       return options.accounts ? options.accounts(result) : result
     },
-    async select(provider, accountId) {
+    async select(provider, accountId, _server, selectOptions) {
       cliCalls.push(`select ${provider} ${accountId}`)
+      if (selectOptions?.keepRunningSessions) keeps.push(`${provider} ${accountId}`)
       act('select', { agent: provider, accountId })
       if (options.failSelect?.includes(accountId)) throw new Error(`account ${accountId} needs sign-in`)
       if (provider === 'claude') claudeActive = accountId === 'system' ? null : accountId
       if (provider === 'codex') codexActive = accountId === 'system' ? null : accountId
+      return { keptRunningSessions: !!selectOptions?.keepRunningSessions && !options.noKeepOption }
     },
     async closeTerminal(id) {
       cliCalls.push(`close ${id}`)
@@ -198,6 +206,7 @@ function world(options: {
       await options.onActiveTerminals?.()
       return options.activeTerminals ?? []
     },
+    focusedTab: options.focusedTab,
     ...(options.visibleTerminals
       ? {
           visibleTerminals: async () => {
@@ -348,6 +357,7 @@ function world(options: {
     host,
     tails: options.tails,
     cliCalls,
+    keeps,
     typed,
     acts,
     refused,
@@ -546,6 +556,8 @@ test('Who restarts terminal sessions: Orca. A Claude limit only selects the next
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
   assert.deepEqual(selects(w), ['select claude c2'])
+  // Orca's restart is what moves the sessions here, so it is not asked to leave them.
+  assert.deepEqual(w.keeps, [])
   assert.equal(w.host.callsOf('terminal.close').length, 0)
   assert.equal(w.host.callsOf('agent.resume').length, 0)
   assert.equal(w.host.callsOf('agent.launch').length, 0)
@@ -556,7 +568,7 @@ test('Who restarts terminal sessions: Orca. A Claude limit only selects the next
   // Where the pane runs is Orca's to change now: its account is no longer taken as known.
   assert.equal(state.paneSeat.t1, undefined)
   assert.equal(state.waiting.length, 0)
-  assert.match(lastNote(w), /^Claude: one hit a usage limit; new sessions start on two\. Restarting the running sessions on two is left to Orca: it does so when its setting "When you switch accounts while Claude is running in terminals" is Always restart/)
+  assert.match(lastNote(w), /^Claude: one hit a usage limit; new sessions start on two\. Restarting the running sessions on two is left to Orca: it does so once their turn ends, unless its setting "When you switch accounts while Claude is running in terminals" is Never restart\.$/)
   // The second session at the same limit finds the account selected: no second select, no second note.
   const notesBefore = w.host.callsOf('notifications.show').length
   await worker.emit('agent.status.changed', statusEvent('t3'))
@@ -650,7 +662,7 @@ test('Who restarts terminal sessions: Orca. The selection is not changed while a
   const worker = await w.mount()
   await w.rotator.tick()
   assert.deepEqual(selects(w), ['select claude c2'])
-  assert.match(lastNote(w), /Orca restarts your running Claude terminal sessions on it when its setting "When you switch accounts while Claude is running in terminals" is Always restart; otherwise they stay on the account they are on\.$/)
+  assert.match(lastNote(w), /Orca restarts your running Claude terminal sessions on it once their turn ends, unless its setting "When you switch accounts while Claude is running in terminals" is Never restart\.$/)
   assert.equal(/you do not need to|hands each one off/.test(lastNote(w)), false, lastNote(w))
   await worker.deactivate()
 })
@@ -2144,6 +2156,33 @@ test('the agent in the active terminal tab wins over the most recently changed o
   assert.equal((await worker.request('rotator.snapshot', {})).focused, 'codex')
 })
 
+test('the panel focus poll follows the renderer selection without terminal layouts or status changes', async () => {
+  const tabs = [
+    { id: 'split::leaf1', type: 'terminal', parentTabId: 'split', leafId: 'leaf1', terminal: 't1', agentStatus: { agentType: 'claude' } },
+    { id: 'split::leaf2', type: 'terminal', parentTabId: 'split', leafId: 'leaf2', terminal: 't2', agentStatus: { agentType: 'codex' } },
+    { id: 'chat', type: 'agent-session', agent: 'antigravity' },
+    { id: 'shell', type: 'terminal', terminal: 't3' }
+  ]
+  let selected = tabs[0]!
+  const worldWithTabs = world({
+    panes: [],
+    tails: {},
+    activeTerminals: [],
+    focusedTab: async () => focusedTabIn({ activeTabId: selected.id, activeTabType: selected.type, tabs })
+  })
+  const worker = await worldWithTabs.mount()
+  try {
+    for (const [tab, provider] of [
+      [tabs[0]!, 'claude'], [tabs[1]!, 'codex'], [tabs[2]!, 'antigravity'], [tabs[3]!, undefined]
+    ] as const) {
+      selected = tab
+      assert.deepEqual(await worker.request('rotator.focus', {}), provider ? { focused: provider } : {})
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('focus follows chats in chat mode and switches cleanly between terminal and chat in the same workspace', async () => {
   // Chat-only workspace: no terminal panes, two chats (codex older, claude newer).
   const chatOnly = world({
@@ -3380,9 +3419,11 @@ test('Auto: a turn that ends on a Low account moves that session, and says why',
   // Not at a limit: the account is not cooled, only set aside until its window ends.
   assert.equal(state.health['claude:c1'], undefined)
   assert.equal(state.leftLow?.['claude:c1']?.until, 1_000_000 + 3_600_000)
-  // The notification gives the reason and says Orca's restart prompt needs no action.
+  // The notification gives the reason and says the other sessions stay: Orca was asked to leave them.
   assert.match(lastNote(w), /^Claude: one is nearly at the end of its 5h window/)
-  assert.match(lastNote(w), /Orca may now offer to restart your running sessions: you do not need to\. They keep working on the account they are on, and Auto Hand-off hands each one off by itself between turns or when it is idle\./)
+  assert.deepEqual(w.keeps, ['claude c2'])
+  assert.match(lastNote(w), /Your running sessions keep working on the account they are on, and Auto Hand-off hands each one off by itself between turns or when it is idle\.$/)
+  assert.equal(/Orca (may now offer|restarts|could not)/.test(lastNote(w)), false, lastNote(w))
   await worker.deactivate()
 
   // 96 %: not Low, nothing happens.
@@ -3392,6 +3433,27 @@ test('Auto: a turn that ends on a Low account moves that session, and says why',
   await ok.rotator.tick()
   assert.deepEqual(selects(ok), [])
   await okWorker.deactivate()
+})
+
+test('a hand-off asks Orca to leave the other running sessions; when it cannot be asked, the note says Orca restarts them', async () => {
+  // Orca restarts every running Claude terminal session on the new account when the selection is
+  // changed from outside its window (Orca #41064), unless it is asked not to.
+  const asked = calm({ session: 97, weekly: 40 })
+  const worker = await asked.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(asked), ['select claude c2'])
+  assert.deepEqual(asked.keeps, ['claude c2'])
+  assert.match(lastNote(asked), /Your running sessions keep working on the account they are on/)
+  await worker.deactivate()
+
+  // No runtime client on this install: the `orca` CLI selects, and Orca restarts the others.
+  const not = calm({ session: 97, weekly: 40 }, { noKeepOption: true })
+  const second = await not.mount()
+  await second.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(not), ['select claude c2'])
+  assert.deepEqual(not.keeps, ['claude c2'])
+  assert.match(lastNote(not), /Orca could not be asked to leave your running Claude terminal sessions where they are: it restarts them on this account once their turn ends, unless its setting "When you switch accounts while Claude is running in terminals" is Never restart\.$/)
+  await second.deactivate()
 })
 
 test('Auto: the pace decides before the level does (fake clock)', async () => {
@@ -3461,7 +3523,8 @@ test('Auto: never in the middle of a turn; only the account for new launches cha
   assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'threshold', result: 'selected', from: 'claude:c1', to: 'claude:c2' })
   assert.match(state.history.at(-1)?.why ?? '', /^one is nearly at the end of its 5h window .*; new sessions start on two/)
   assert.match(lastNote(w), /^Claude: one is nearly at the end of its 5h window .* Only new sessions start on two@example\.test\./)
-  assert.match(lastNote(w), /Orca may now offer to restart your running sessions: you do not need to\. They keep working on the account they are on/)
+  assert.deepEqual(w.keeps, ['claude c2'])
+  assert.match(lastNote(w), /Your running sessions keep working on the account they are on/)
   // c2 is running Low too (t5 works there) a minute later: within the cooldown nothing changes again.
   later.session = 98
   w.advance(1 * MIN + 1000)
@@ -5513,6 +5576,8 @@ test('services that cannot resume a session (Codex): a running pane moves only a
   assert.equal(w.host.callsOf('agent.launch').length, 1)
   assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 'k1' }])
   assert.equal(stored(w).history.at(-1)?.result, 'handoff')
+  // Orca restarts no Codex session on a change of the account, so there is nothing to ask of it.
+  assert.deepEqual(w.keeps, [])
   await worker.deactivate()
 
   // Switch-back (Custom order) leaves a Codex pane on the lower account as well; new launches follow.
@@ -5529,10 +5594,12 @@ test('services that cannot resume a session (Codex): a running pane moves only a
   await back.rotator.tick()
   assert.equal(back.host.callsOf('agent.launch').length, 0)
   assert.equal(back.host.callsOf('terminal.close').length, 0)
-  // The note about Orca's restart prompt does not promise Codex what only Claude sessions get.
-  assert.match(restartNote(configFrom({}), 'claude'), /They keep working on the account they are on, and Auto Hand-off hands each one off by itself between turns or when it is idle\.$/)
+  // The note about the running sessions does not promise Codex what only Claude sessions get.
+  assert.match(restartNote(configFrom({}), 'claude', true), /^Your running sessions keep working on the account they are on, and Auto Hand-off hands each one off by itself between turns or when it is idle\.$/)
+  // Orca could not be asked to leave them (the `orca` CLI selected): it restarts them, and that is said.
+  assert.match(restartNote(configFrom({}), 'claude'), /^Orca could not be asked to leave your running Claude terminal sessions where they are: it restarts them on this account once their turn ends, unless its setting "When you switch accounts while Claude is running in terminals" is Never restart\.$/)
   assert.match(restartNote(configFrom({}), 'codex'), /They keep working on the account they are on\.$/)
-  assert.match(restartNote(configFrom({ timing: 'at-limit' }), 'claude'), /They keep working on the account they are on\.$/)
+  assert.match(restartNote(configFrom({ timing: 'at-limit' }), 'claude', true), /^Your running sessions keep working on the account they are on\.$/)
   await bw.deactivate()
 
   // A Claude pane Orca gives no session id for cannot be resumed either: no early move.
@@ -9911,6 +9978,9 @@ test('model window, "change the account": a session on that model leaves early; 
   assert.equal(state.history.at(-1)?.why, 'one is nearly at the end of its Fable window (5h 20 %, week 30 %, Fable 99 %, weekly resets in 24 h); handed off to two (5h 5 %, week 5 %, Fable 10 %, weekly resets in 24 h)')
   // The account is not cooled: it has room, for every other model.
   assert.equal(state.health['claude:c1'], undefined)
+  // Nor is it set aside as running low: only that model's window is, and a session on another
+  // model may still be handed off to it.
+  assert.equal(state.leftLow?.['claude:c1'], undefined)
   await worker.deactivate()
 
   const stays: [string, ReturnType<typeof at>][] = [
@@ -9930,6 +10000,70 @@ test('model window, "change the account": a session on that model leaves early; 
     assert.equal(quiet.host.callsOf('terminal.close').length, 0, what)
     await worker.deactivate()
   }
+})
+
+test("a session is not taken back to an account where its model's own limit is in force: at a turn end, and when idle", async () => {
+  // Custom order c1, c2. The session left c1 at its Fable limit and runs on c2. c1 is not cooled
+  // (it has room for every other model), so the order alone would take the session straight back.
+  const on = (models: Record<string, string> | undefined, sessionId = 's1') =>
+    world({
+      panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId }],
+      tails: { t1: [...fx.CLAUDE_TALKING_ABOUT_LIMITS] },
+      claudeUsage: { session: 5, weekly: 5 },
+      // (c1 has clearly more room than c2: going back is worth it by the numbers.)
+      inactiveClaude: { c2: { session: 60, weekly: 60 } },
+      settings: { chain: 'claude:c1, claude:c2' },
+      ...(models ? { models } : {}),
+      state: {
+        paneSeat: { t1: 'claude:c2' },
+        modelOut: { 'claude:c1': { fable: { until: 1_000_000 + 86_400_000, at: 1_000_000 + 86_400_000, sessionIds: ['s1'] } } }
+      }
+    })
+  const wentBack = async (w: ReturnType<typeof world>) => {
+    const worker = await w.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    w.advance(20 * MIN)
+    await w.rotator.tick()
+    const back = stored(w).history.some((h) => h.reason === 'switch_back' && h.result === 'resumed')
+    await worker.deactivate()
+    return back
+  }
+  // Fable stays on c2, as does the session that hit the limit when its current model is unreadable.
+  assert.equal(await wentBack(on(FABLE)), false)
+  assert.equal(await wentBack(on(undefined)), false)
+  // An unrelated session with no model reading, or one now known to use Sonnet, can go back.
+  assert.equal(await wentBack(on(undefined, 's2')), true)
+  assert.equal(await wentBack(on(SONNET)), true)
+})
+
+test("a session waiting for a model's limit is not continued on its own account while that limit is in force there", async () => {
+  // The wait's time has come (no reset time was known for it), but Fable is still used up on c1
+  // for three hours, and neither c2 (its bucket is full) nor c3 (its limit was hit too) has room.
+  const until = 1_000_000 + 180 * MIN
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: [...fx.CLAUDE_TALKING_ABOUT_LIMITS] },
+    claudeUsage: { session: 5, weekly: 5 },
+    inactiveClaude: { c2: { session: 5, weekly: 5, fable: 100 } },
+    state: {
+      paneSeat: { t1: 'claude:c1' },
+      waiting: [{ terminalId: 't1', workspaceId: 'w1', agent: 'claude', sessionId: 's1', fromSeat: 'claude:c1', model: 'fable', wakeAt: 1_000_000 - 1000 }],
+      modelOut: {
+        'claude:c1': { fable: { until, at: 1_000_000 + 86_400_000 } },
+        'claude:c3': { fable: { until: until + 120 * MIN, at: 1_000_000 + 86_400_000 } }
+      }
+    }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  // Nothing is typed into it, and it is not handed off: it waits for the first account to have
+  // room for Fable again, which is its own.
+  assert.deepEqual(w.typed, [])
+  assert.deepEqual(selects(w), [])
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(stored(w).waiting.length, 1)
+  assert.equal(stored(w).waiting[0]?.wakeAt, until)
+  await worker.deactivate()
 })
 
 test('a session known to run a model goes where that model has room: known first, then not known to be full, then anywhere; never waiting for a model it may not use', async () => {
@@ -9981,6 +10115,7 @@ test('a model\'s own limit marks that model on the account and does not cool the
   assert.equal(state.health['claude:c1'], undefined)
   const mark = state.modelOut?.['claude:c1']?.fable
   assert.ok(mark && mark.until > 1_000_000 && mark.resetKnown === true, JSON.stringify(state.modelOut))
+  assert.deepEqual(mark.sessionIds, ['s1'])
   const row = w.rotator.snapshot().seats.find((s) => s.key === 'claude:c1')!
   assert.equal(row.cooldownUntil, undefined)
   assert.deepEqual(row.modelOut, [{ name: 'fable', until: mark!.until }])

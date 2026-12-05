@@ -47,7 +47,8 @@ export type SeatUsage = {
   /** Every model's own weekly bucket in the reading (Claude `fableWeekly`, `opusWeekly`, …). A
    *  full one is that model used up on this account, not the account used up. */
   models?: ModelWindow[]
-  /** Codex `account/rateLimits/read`: false when ordinary work is blocked even if Spark/other buckets show 0 %. */
+  /** Codex: false when ordinary work is blocked, even if another bucket (Spark, `codex_bengalfox`)
+   *  shows 0 %. From Orca's reading, or from ChatGPT's usage endpoint. */
   ordinaryUsageAllowed?: boolean
   rateLimitReachedType?: string
   updatedAt?: number
@@ -68,8 +69,11 @@ export type Seat = {
    *  `system` for Claude's own login, or both when a managed account is that same login. Local
    *  Claude accounts only; never part of a snapshot. */
   liveKeys?: string[]
-  /** Managed CODEX_HOME directory for live `codex app-server` probing; never serialized in snapshots. */
+  /** The account's managed CODEX_HOME directory; never serialized in snapshots. */
   codexHome?: string
+  /** The paired Orca server this account is on; unset on this computer. A server's accounts are
+   *  other accounts under the same keys. Never part of a snapshot. */
+  server?: string
 }
 
 export type SignalKind = 'rate_limit' | 'model_cap' | 'api_error' | 'auth'
@@ -129,7 +133,7 @@ export type SeatHealth = {
 /** A model's own limit hit on an account (its banner): that model is used up there until `until`,
  *  for the sessions that run it, and the account is not cooled for it. `at`: when it was hit, so
  *  a newer reading that shows room in that model's bucket ends it. */
-export type ModelOut = { until: number; at: number; resetKnown?: boolean }
+export type ModelOut = { until: number; at: number; resetKnown?: boolean; sessionIds?: string[] }
 
 /** How long a strike counts, and how long an expired cooldown is remembered. */
 export const STRIKE_TTL_MS = 24 * 3_600_000
@@ -319,7 +323,8 @@ export type Config = {
   modelWindowPolicy: 'fallback-model' | 'rotate' | 'ignore'
   /** Per-workspace or per-terminal explicit account pins (`workspaceId|terminalId` -> `seatKey`). */
   pins: Record<string, string>
-  /** Accounts held out of rotation, by seat key (`~/.orca/oah/config.json` `heldOut`): nothing
+  /** Accounts held out of rotation (`~/.orca/oah/config.json` `heldOut`), by seat key on this
+   *  computer and `<server>|<seat key>` on a paired server (selector.ts `heldOutKey`): nothing
    *  the plugin decides ever picks one (selector.ts `heldOut`). Naming one by hand still works,
    *  and a session that runs on one leaves it when it runs out, like any other. */
   heldOut: string[]

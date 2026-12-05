@@ -202,6 +202,13 @@ test('oah hold and unhold: an account held out of rotation says so in status and
     assert.equal(none.code, 1)
     assert.match(none.stderr, /Usage: oah hold <account>/)
     assert.equal((await runCli(['hold', 'nobody'], client, { autoStart: false })).code, 1)
+
+    // An account Orca no longer lists can still be put back, by the key it is stored under:
+    // otherwise it could only be removed by editing config.json.
+    await runCli(['config', 'set', 'heldOut', '["claude:a1","claude:gone"]'], client, { autoStart: false })
+    const gone = await runCli(['unhold', 'claude:gone', '--json'], client, { autoStart: false })
+    assert.equal(gone.code, 0, gone.stderr)
+    assert.deepEqual(JSON.parse(gone.stdout).heldOut, ['claude:a1'])
   } finally {
     await daemon.stop()
     rmSync(dir, { recursive: true, force: true })
